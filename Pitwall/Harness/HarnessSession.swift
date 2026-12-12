@@ -280,7 +280,7 @@ final class HarnessSession: ObservableObject, Identifiable {
     private var generation = 0
 
     private func open(spawn: ChatLink.Start?) {
-        if Self.daemonIsOld { lastError = Self.oldDaemonMessage; return }
+        if Self.daemonIsOld { lastError = Self.oldDaemonMessage; loaded = true; return }
         connecting = true
         generation += 1
         let gen = generation
@@ -289,7 +289,7 @@ final class HarnessSession: ObservableObject, Identifiable {
             guard let self, gen == self.generation else { return }
             self.handle(e)
         }
-        if link == nil { connecting = false; lastError = "Couldn't reach the session daemon." }
+        if link == nil { connecting = false; loaded = true; lastError = "Couldn't reach the session daemon." }
     }
 
     private func handle(_ e: ChatLink.Event) {
@@ -301,8 +301,13 @@ final class HarnessSession: ObservableObject, Identifiable {
                 for l in engine.handshake(self) { link?.send(l) }
             }
             if alive { wantsStart = false; flushOutbox() } else if !outbox.isEmpty || wantsStart { start() }
+        case .caughtUp:
+            loaded = true
         case .line(let tag, let json):
             if tag != "e" { lines += 1 }
+            // The history replayed on opening is already there: it doesn't animate in.
+            let before = items.count
+            defer { if !loaded { for it in items.dropFirst(before) { arrived.insert(it.id) } } }
             guard let obj = try? JSONSerialization.jsonObject(with: json) as? [String: Any] else { return }
             if tag == "m" {
                 if obj["start"] != nil { running = true; lastError = nil }
@@ -311,6 +316,7 @@ final class HarnessSession: ObservableObject, Identifiable {
             }
             engine.ingest(tag: tag, json: obj, session: self)
         case .failed(let err):
+            loaded = true
             connecting = false
             link = nil
             lastError = err
@@ -453,6 +459,8 @@ final class HarnessSession: ObservableObject, Identifiable {
 
     /// Items whose arrival already animated (or that were there when the chat opened).
     var arrived = Set<String>()
+    /// The transcript has been read back from the log (the first connection caught up).
+    @Published private(set) var loaded = false
 
     /// A divider saying a loadout change happened and when it applies. A second
     /// change before anything else happens replaces the first.

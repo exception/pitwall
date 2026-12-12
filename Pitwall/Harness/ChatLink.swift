@@ -13,6 +13,8 @@ final class ChatLink {
         /// The daemon's ack: is the engine running, did this connection start it.
         case attached(alive: Bool, created: Bool)
         case line(tag: Character, json: Data)
+        /// The log so far has been delivered (all of it in the same batch).
+        case caughtUp
         case failed(String)
         case closed
     }
@@ -40,6 +42,8 @@ final class ChatLink {
             var buf = Data()
             var chunk = [UInt8](repeating: 0, count: 65536)
             var acked = false
+            var caughtUp = false
+            var ackedAt = Date()
             var batch: [Event] = []
             func flush() {
                 guard !batch.isEmpty else { return }
@@ -63,16 +67,27 @@ final class ChatLink {
                             continue
                         }
                         batch.append(.attached(alive: res.session?.alive ?? false, created: res.created ?? false))
+                        ackedAt = Date()
                         continue
                     }
                     guard line.count > 2, line[line.startIndex + 1] == 0x09 else { continue }
                     let tag = Character(UnicodeScalar(line[line.startIndex]))
                     batch.append(.line(tag: tag, json: line.subdata(in: (line.startIndex + 2)..<line.endIndex)))
                 }
-                // Replays arrive in big chunks: hand them over together.
+                // The replay comes in many chunks: hold them until the socket goes
+                // quiet, so the whole transcript lands in one update instead of
+                // visibly scrolling past. Live lines go as they come.
+                if acked && !caughtUp {
+                    var p = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                    let more = poll(&p, 1, 40) > 0
+                    if more && Date().timeIntervalSince(ackedAt) < 3 { continue }
+                    caughtUp = true
+                    batch.append(.caughtUp)
+                }
                 flush()
             }
             Darwin.close(fd)
+            if acked && !caughtUp { batch.append(.caughtUp) }
             batch.append(.closed)
             flush()
         }

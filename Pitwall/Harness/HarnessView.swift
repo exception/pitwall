@@ -712,7 +712,10 @@ struct ChatPane: View {
                     .padding(.horizontal, 28).padding(.vertical, 20)
                     .frame(maxWidth: 820)
                     .frame(maxWidth: .infinity)
+                    // Shown once the history is in, already at the bottom.
+                    .opacity(session.loaded ? 1 : 0)
                 }
+                .onChange(of: session.loaded) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
                 .modifier(StickToBottom(stuck: $atBottom) { proxy.scrollTo("bottom", anchor: .bottom) })
                 .onChange(of: session.items.count) { _, _ in
                     // Sending something pins the chat again.
