@@ -537,17 +537,6 @@ struct ChatPane: View {
                 }
                 .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
             }
-            if let err = session.lastError {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(err).font(.system(size: 12)).foregroundStyle(Color(ns: Theme.red))
-                        .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
-                    if err == HarnessSession.oldDaemonMessage {
-                        Button("Restart background service") { AppModel.restartDaemonAndRelaunch() }
-                            .buttonStyle(.action(.primary))
-                    }
-                }
-                .padding(.horizontal, 28)
-            }
             composer(record, agent)
         }
         .onAppear { focused = true }
@@ -614,6 +603,10 @@ struct ChatPane: View {
                 ActivityBar(activity: act, tint: AgentAvatar.color(a), tokens: session.turnTokens)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
+            if let err = session.lastError {
+                errorTab(err).zIndex(0)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
             VStack(alignment: .leading, spacing: 8) {
                 ZStack(alignment: .topLeading) {
                     if draft.isEmpty {
@@ -656,11 +649,37 @@ struct ChatPane: View {
             .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color(ns: Theme.tile)))
             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.primary.opacity(focused ? 0.16 : 0.08)))
             .shadow(color: .black.opacity(0.06), radius: 10, y: 3)
+            .zIndex(1)
         }
         .padding(.horizontal, 28).padding(.bottom, 18).padding(.top, 6)
         .animation(.spring(duration: 0.3, bounce: 0.15), value: session.activity == nil)
+        .animation(Motion.when(.spring(duration: 0.35, bounce: 0.18)), value: session.lastError)
         .frame(maxWidth: 876)
         .frame(maxWidth: .infinity)
+    }
+
+    /// A problem with the chat, as a glass tab tucked behind the top of the composer.
+    private func errorTab(_ err: String) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12)).foregroundStyle(Color(ns: Theme.red))
+            // A fixed colour: glass would pick a vibrant one from whatever is behind it.
+            Text(err).font(.system(size: 12))
+                .foregroundStyle(Color(ns: Theme.dynamic(light: Theme.hex(0x1D1F23), dark: Theme.hex(0xE8E9EC))))
+                .lineLimit(3).textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if err == HarnessSession.oldDaemonMessage {
+                Button("Restart") { AppModel.restartDaemonAndRelaunch() }
+                    .buttonStyle(.action(.primary))
+                    .help("Restart Pitwall's background service")
+            }
+        }
+        .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 10 + 16)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color(ns: Theme.red).opacity(0.10)))
+        .pitwallGlass(cornerRadius: 14)
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color(ns: Theme.red).opacity(0.28)))
+        .padding(.horizontal, 12)
+        .padding(.bottom, -16 - 4) // under the composer's top edge (and the stack's spacing)
     }
 
     private func loadoutMenu(_ r: HarnessSessionRecord?, _ a: HarnessAgent?) -> some View {

@@ -483,6 +483,20 @@ final class ControlServer {
                 // .common: keeps firing while an animation or tracking loop runs.
                 RunLoop.main.add(timer, forMode: .common)
                 return ok(.string(dir))
+            case "chaterror":
+                // Tests: show the old-daemon error in the open chat.
+                model.selectedSession?.lastError = HarnessSession.oldDaemonMessage
+                return ok()
+            case "newchat":
+                // Tests: what the sidebar's New chat button does.
+                model.newChat()
+                return ok()
+            case "window":
+                // Tests: "window 1000x600" resizes the main window; prints its size.
+                guard let w = NSApp.windows.first(where: { $0.windowController is MainWindowController }) else { return fail("no window") }
+                let p = text.split(separator: "x").compactMap { Double($0) }
+                if p.count == 2 { w.setContentSize(NSSize(width: p[0], height: p[1])) }
+                return ok(.string("\(Int(w.frame.width))x\(Int(w.frame.height))"))
             case "restartdaemon":
                 // Tests: what the "Restart background service" button does.
                 DispatchQueue.main.async { AppModel.restartDaemonAndRelaunch() }
