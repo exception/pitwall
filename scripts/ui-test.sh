@@ -399,6 +399,11 @@ PITWALL_FAKE_ARGV_LOG=$PWD/$OUT/argv.log exec python3 $PWD/scripts/fake-engine.p
   start_app
   $H ui mode harness >/dev/null
 
+  # 0. A chat error (here: the old background service) never makes the window grow.
+  $H ui window 1100x700 >/dev/null; $H ui newchat >/dev/null; sleep 1; $H ui chaterror >/dev/null; sleep 1.5
+  local WSIZE=$($H ui window)
+  check "chat error keeps the window size ($WSIZE)" '[[ ${WSIZE#*x} -lt 900 ]]'
+
   # 1. Claude asks before running a command; Allow lets it finish.
   echo $FIX/claude/04_permissions_allow_deny_always.jsonl > $FAKE/claude.fixture
   ID=$($H ui chat "--agent claude Use the Bash tool to run exactly: touch p_allow.txt")

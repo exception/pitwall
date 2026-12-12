@@ -211,6 +211,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         if harness, harnessHost == nil {
             let h = NSHostingView(rootView: HarnessView(model: model))
             h.translatesAutoresizingMaskIntoConstraints = false
+            // The window sizes Harness, never the other way round: by default the
+            // host reports the chat's full height as its own and the window grows to fit.
+            if #available(macOS 13.0, *) { h.sizingOptions = [] }
             content.addSubview(h, positioned: .above, relativeTo: canvas)
             NSLayoutConstraint.activate([
                 h.leadingAnchor.constraint(equalTo: content.leadingAnchor),
