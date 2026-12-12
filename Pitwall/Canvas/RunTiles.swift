@@ -425,7 +425,7 @@ struct RunView: View {
 
     private var wakeLine: String {
         guard let t = tile else { return "" }
-        let agent = controller?.agentTarget(for: tileID).flatMap { store.findTile($0)?.tile.displayName } ?? "the agent"
+        let agent = controller?.agentTarget(for: tileID).flatMap { store.findTile($0)?.tile.displayName ?? store.findChat($0)?.agent?.name } ?? "the agent"
         switch t.state {
         case .working: return "Wakes \(agent) when it finishes" + (t.waitNote.map { ": \($0)" } ?? "")
         case .done: return "Sent the result to \(agent) · closing"

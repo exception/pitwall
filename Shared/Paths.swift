@@ -2,10 +2,17 @@ import Foundation
 
 /// Filesystem locations shared by the app and the `pitwall` helper.
 enum PitwallPaths {
+    /// Unit tests never see the real Pitwall's files or sockets.
+    private static var testHome: URL? {
+        NSClassFromString("XCTestCase") == nil ? nil
+            : FileManager.default.temporaryDirectory.appendingPathComponent("pitwall-tests-\(getpid())", isDirectory: true)
+    }
+
     static var support: URL {
         if let override = ProcessInfo.processInfo.environment["PITWALL_HOME"], !override.isEmpty {
             return URL(fileURLWithPath: override, isDirectory: true)
         }
+        if let t = testHome { return t }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return base.appendingPathComponent("Pitwall", isDirectory: true)
     }
@@ -16,6 +23,7 @@ enum PitwallPaths {
         if let override = ProcessInfo.processInfo.environment["PITWALL_HOME"], !override.isEmpty {
             return URL(fileURLWithPath: override, isDirectory: true).appendingPathComponent("run", isDirectory: true)
         }
+        if let t = testHome { return t.appendingPathComponent("run", isDirectory: true) }
         return URL(fileURLWithPath: "/tmp/pitwall-\(getuid())", isDirectory: true)
     }
 
@@ -61,4 +69,6 @@ enum PitwallEnv {
     static let boardID = "PITWALL_BOARD_ID"
     static let appSocket = "PITWALL_SOCKET"
     static let helper = "PITWALL_CLI"
+    /// Set for a harness chat's Pitwall MCP server: the chat it serves.
+    static let chatID = "PITWALL_CHAT_ID"
 }

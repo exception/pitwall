@@ -1,0 +1,654 @@
+import Foundation
+
+/// Codex as a harness engine: `codex app-server` speaking JSON-RPC over stdio
+/// (see the spike report). One app-server per chat, one thread in it.
+///
+/// Everything sent and received is in the daemon's log, so this rebuilds its
+/// state (thread, turn, pending requests) by replaying it on reconnect.
+final class CodexEngine: ChatEngine {
+    let kind = EngineKind.codex
+
+    /// Until the app-server lists its own.
+    private(set) var models = CodexEngine.knownModels ?? [
+        ModelOption(id: "gpt-6.2-sol", label: "GPT-6.2-Sol", detail: "Fast, go-to model for coding and everyday work.", isDefault: true),
+        ModelOption(id: "gpt-6-luna", label: "GPT-6-Luna", detail: "Fast and affordable model for easier tasks."),
+    ]
+    /// The last list any Codex chat fetched, for pickers outside a chat (Settings).
+    static var knownModels: [ModelOption]?
+    let efforts = [
+        EngineOption(id: "low", label: "Low", detail: "Fast responses with lighter reasoning"),
+        EngineOption(id: "medium", label: "Medium", detail: "Balances speed and reasoning depth"),
+        EngineOption(id: "high", label: "High", detail: "Greater reasoning depth for complex problems"),
+        EngineOption(id: "xhigh", label: "Extra high", detail: "Extra high reasoning depth"),
+        EngineOption(id: "max", label: "Max", detail: "Maximum reasoning depth for the hardest problems"),
+    ]
+    /// Approval policy, named for what the user feels.
+    let permissionModes = [
+        EngineOption(id: "untrusted", label: "Ask", detail: "Asks before anything that isn't known to be safe"),
+        EngineOption(id: "on-request", label: "Auto in sandbox", detail: "Works freely inside a sandbox; asks to step outside it"),
+        EngineOption(id: "read-only", label: "Read only", detail: "Reads files; asks before any change"),
+    ]
+
+    private var threadID: String?
+    private var turnID: String?
+    /// Our requests waiting for a reply, by id: the method.
+    private var pending: [Int: String] = [:]
+    /// Messages typed before there was a thread, or while a turn runs.
+    /// A question the agent asked with request_user_input; the next message answers it.
+    private var question: (id: Any, ids: [String])?
+    /// Resuming failed; the next message starts a new thread first.
+    private var needsThread = false
+    /// Ids that can't collide with an earlier run of this chat.
+    private var nextID = Int(Date().timeIntervalSince1970 * 1000) % 1_000_000_000_000
+    private var outputAtTurnStart = 0
+    private var totalOutput = 0
+    private var streamedChars = 0
+
+    // MARK: Launch
+
+    func launch(_ s: HarnessSession, resume: Bool) -> ChatLink.Start {
+        // A fresh process knows no turn; replayed state is history.
+        turnID = nil
+        pending = [:]
+        return ChatLink.Start(argv: [HarnessSessions.binary("codex"), "app-server"], cwd: s.record?.cwd, env: s.agent?.env ?? [:])
+    }
+
+    func handshake(_ s: HarnessSession) -> [Data] {
+        let r = s.record
+        let a = s.agent
+        var out = [request("initialize", ["clientInfo": ["name": "pitwall", "title": "Pitwall", "version": Self.appVersion],
+                                         "capabilities": ["experimentalApi": true]]),
+                   line(["method": "initialized", "params": [String: Any]()])]
+        var params: [String: Any] = ["approvalsReviewer": "user"]
+        params.merge(policy(s.chosenPermissionMode)) { $1 }
+        if let cwd = r?.cwd { params["cwd"] = cwd }
+        params.merge(modelParams(s)) { $1 }
+        if let i = s.combinedInstructions { params["developerInstructions"] = i }
+        params["config"] = Self.threadConfig(s, skills: Self.knownSkills, integrations: LoadoutCatalog.integrations(cwd: r?.cwd))
+        _ = a
+        if let tid = r?.engineSessionID {
+            threadID = tid
+            params["threadId"] = tid
+            params["excludeTurns"] = true
+            out.append(request("thread/resume", params))
+        } else if let f = r?.forkedFrom {
+            params["threadId"] = f.engineSessionID
+            if let cut = f.cut { params["lastTurnId"] = cut }
+            params["excludeTurns"] = true
+            out.append(request("thread/fork", params))
+        } else {
+            out.append(request("thread/start", params))
+        }
+        out.append(request("model/list", [:]))
+        out.append(request("skills/list", ["cwds": [r?.cwd].compactMap { $0 }]))
+        return out
+    }
+
+    /// The model, or a local one through Codex's built-in Ollama provider.
+    private func modelParams(_ s: HarnessSession) -> [String: Any] {
+        if let local = s.agent?.local { return ["model": local.model, "modelProvider": local.provider] }
+        if let m = s.chosenModel { return ["model": m] }
+        return [:]
+    }
+
+    /// Codex has no "ask about everything" mode; untrusted is the closest.
+    private func policy(_ mode: String?) -> [String: Any] {
+        switch mode ?? "untrusted" {
+        case "on-request": return ["approvalPolicy": "on-request", "sandbox": "workspace-write"]
+        case "read-only": return ["approvalPolicy": "on-request", "sandbox": "read-only"]
+        default: return ["approvalPolicy": "untrusted", "sandbox": "workspace-write"]
+        }
+    }
+
+    private func turnPolicy(_ mode: String?) -> [String: Any] {
+        let p = policy(mode)
+        let sandbox: [String: Any] = p["sandbox"] as? String == "read-only"
+            ? ["type": "readOnly"] : ["type": "workspaceWrite", "networkAccess": false]
+        return ["approvalPolicy": p["approvalPolicy"]!, "sandboxPolicy": sandbox]
+    }
+
+    // MARK: Reading
+
+    func ingest(tag: Character, json o: [String: Any], session s: HarnessSession) {
+        if tag == "i" { return ingestSent(o, s) }
+        let method = o["method"] as? String
+        let params = o["params"] as? [String: Any] ?? [:]
+        // A reply to one of our requests.
+        if method == nil, let id = o["id"] as? Int {
+            return reply(id: id, result: o["result"] as? [String: Any], error: o["error"] as? [String: Any], s)
+        }
+        // A request from the server: approvals and questions.
+        if let method, o["id"] != nil {
+            return serverRequest(method, id: o["id"]!, params: params, s)
+        }
+        switch method {
+        case "thread/started":
+            if let t = params["thread"] as? [String: Any], let id = t["id"] as? String { gotThread(id, s) }
+        case "turn/started":
+            turnID = (params["turn"] as? [String: Any])?["id"] as? String
+            outputAtTurnStart = totalOutput
+            s.beginTurn()
+            if s.state != .waiting { s.setState(.working) }
+        case "turn/completed":
+            let t = params["turn"] as? [String: Any] ?? [:]
+            turnID = nil
+            let status = t["status"] as? String
+            if status == "failed", let err = (t["error"] as? [String: Any])?["message"] as? String {
+                s.append(ChatItem(id: "err-" + (t["id"] as? String ?? UUID().uuidString), kind: .notice(err, isError: true)))
+            }
+            let secs = (t["durationMs"] as? Double).map { $0 / 1000 }
+            s.append(ChatItem(id: "end-" + (t["id"] as? String ?? UUID().uuidString),
+                              kind: .turnEnd(TurnSummary(seconds: secs, costUSD: nil, interrupted: status == "interrupted",
+                                                         outputTokens: totalOutput - outputAtTurnStart))))
+            s.liveText = ""
+            s.setState(status == "failed" ? .error : status == "interrupted" ? .idle : .done)
+            if let last = s.items.last(where: { if case .assistant = $0.kind { return true }; return false }),
+               case .assistant(let text) = last.kind {
+                s.updateRecord { $0.preview = String(text.prefix(140)) }
+            }
+            flushQueue(s)
+        case "item/started":
+            itemStarted(params["item"] as? [String: Any] ?? [:], s)
+        case "item/completed":
+            itemCompleted(params["item"] as? [String: Any] ?? [:], s)
+        case "item/agentMessage/delta":
+            if let d = params["delta"] as? String { streamed(d, thinking: false, s) }
+        case "item/reasoning/summaryTextDelta", "item/reasoning/textDelta":
+            if let d = params["delta"] as? String { streamed(d, thinking: true, s) }
+        case "thread/tokenUsage/updated":
+            guard let u = params["tokenUsage"] as? [String: Any] else { return }
+            if let total = u["total"] as? [String: Any], let out = total["outputTokens"] as? Int {
+                totalOutput = out
+                s.turnTokens = max(0, out - outputAtTurnStart)
+                // Kept per thousand, for the token cap.
+                if let all = total["totalTokens"] as? Int, (s.record?.tokensUsed ?? 0) / 1000 != all / 1000 {
+                    s.updateRecord { $0.tokensUsed = all }
+                }
+            }
+            if let last = u["last"] as? [String: Any], let window = u["modelContextWindow"] as? Int, window > 0 {
+                let used = last["inputTokens"] as? Int ?? 0
+                let pct = min(100, Int((Double(used) / Double(window) * 100).rounded()))
+                if s.contextPct != pct { s.contextPct = pct; s.updateRecord { $0.contextPct = pct } }
+            }
+        case "serverRequest/resolved":
+            // Answered here, or by the server giving up on it.
+            if let rid = params["requestId"] { resolveAsk(Self.key(rid), answer: nil, s) }
+        case "thread/settings/updated":
+            if let m = (params["threadSettings"] as? [String: Any])?["model"] as? String { s.model = m }
+        case "error":
+            if let e = (params["error"] as? [String: Any])?["message"] as? String ?? params["message"] as? String {
+                s.append(ChatItem(id: "err-\(s.items.count)", kind: .notice(e, isError: true)))
+            }
+        case "warning":
+            break // Feature warnings; nothing the user can act on.
+        default:
+            break
+        }
+    }
+
+    private func streamed(_ d: String, thinking: Bool, _ s: HarnessSession) {
+        if s.liveThinking != thinking { s.liveThinking = thinking; s.liveText = "" }
+        s.liveText += d
+        streamedChars += d.count
+        s.turnTokens = max(s.turnTokens, totalOutput - outputAtTurnStart + streamedChars / 4)
+        if s.state != .waiting { s.setState(.working) }
+    }
+
+    private func gotThread(_ id: String, _ s: HarnessSession) {
+        threadID = id
+        if s.record?.engineSessionID != id { s.updateRecord { $0.engineSessionID = id } }
+        flushQueue(s)
+    }
+
+    private func reply(id: Int, result: [String: Any]?, error: [String: Any]?, _ s: HarnessSession) {
+        let method = pending.removeValue(forKey: id)
+        if let error {
+            let msg = error["message"] as? String ?? "Codex said no."
+            if method == "thread/resume" {
+                // The thread is gone (or never saved). The next message starts a new one;
+                // sending from here would send again on every replay of the log.
+                s.append(ChatItem(id: "err-\(id)", kind: .notice("Couldn't resume the Codex thread (\(msg)). Your next message starts a new one.", isError: true)))
+                s.updateRecord { $0.engineSessionID = nil }
+                threadID = nil
+                needsThread = true
+            } else if method != "model/list" && method != "skills/list" {
+                s.append(ChatItem(id: "err-\(id)", kind: .notice(msg, isError: true)))
+                if method == "turn/start" || method == "turn/steer" { s.setState(.error) }
+            }
+            return
+        }
+        switch method {
+        case "thread/start", "thread/resume", "thread/fork":
+            if let t = result?["thread"] as? [String: Any], let tid = t["id"] as? String { gotThread(tid, s) }
+            if let m = result?["model"] as? String { s.model = m }
+        case "model/list":
+            let data = result?["data"] as? [[String: Any]] ?? []
+            let list = data.compactMap { m -> ModelOption? in
+                guard let id = m["id"] as? String, m["hidden"] as? Bool != true else { return nil }
+                let detail = m["description"] as? String ?? ""
+                let efforts = (m["supportedReasoningEfforts"] as? [[String: Any]])?.compactMap { e -> EngineOption? in
+                    guard let id = e["reasoningEffort"] as? String else { return nil }
+                    return EngineOption(id: id, label: Self.effortLabel(id), detail: (e["description"] as? String) ?? "")
+                }
+                return ModelOption(id: id, label: m["displayName"] as? String ?? id, detail: detail,
+                                   isDefault: m["isDefault"] as? Bool ?? false,
+                                   isOlder: detail.hasPrefix("Previous") || detail.hasPrefix("Legacy"),
+                                   efforts: efforts, defaultEffort: m["defaultReasoningEffort"] as? String)
+            }
+            if !list.isEmpty { models = list; Self.knownModels = list }
+            if s.model == nil, let d = data.first(where: { $0["isDefault"] as? Bool == true })?["id"] as? String { s.model = d }
+        case "skills/list":
+            var seen = Set<String>()
+            let list = (result?["data"] as? [[String: Any]] ?? []).flatMap { $0["skills"] as? [[String: Any]] ?? [] }
+                .compactMap { k -> SkillInfo? in
+                    guard let name = k["name"] as? String, seen.insert(name).inserted else { return nil }
+                    return SkillInfo(name: name, description: k["shortDescription"] as? String ?? k["description"] as? String ?? "",
+                                     source: k["scope"] as? String ?? "codex")
+                }
+            if !list.isEmpty { Self.knownSkills = list }
+        default: break
+        }
+    }
+
+    // MARK: Items
+
+    private func itemStarted(_ item: [String: Any], _ s: HarnessSession) {
+        guard let id = item["id"] as? String else { return }
+        switch item["type"] as? String {
+        case "agentMessage":
+            s.liveThinking = false; s.liveText = ""; streamedChars = 0
+        case "reasoning":
+            s.liveThinking = true; s.liveText = ""
+        default:
+            if let call = Self.toolCall(item) { s.append(ChatItem(id: id, kind: .tool(call))) }
+        }
+        if s.state != .waiting { s.setState(.working) }
+    }
+
+    private func itemCompleted(_ item: [String: Any], _ s: HarnessSession) {
+        guard let id = item["id"] as? String else { return }
+        switch item["type"] as? String {
+        case "userMessage":
+            break // Shown from what we sent.
+        case "agentMessage":
+            let text = item["text"] as? String ?? ""
+            if !text.isEmpty { s.append(ChatItem(id: id, kind: .assistant(text))) }
+            s.liveText = ""
+        case "reasoning":
+            let summary = (item["summary"] as? [Any] ?? []).compactMap { $0 as? String ?? ($0 as? [String: Any])?["text"] as? String }
+            if !summary.isEmpty { s.append(ChatItem(id: id, kind: .thinking(summary.joined(separator: "\n\n")))) }
+            s.liveText = ""
+        case "contextCompaction":
+            s.append(ChatItem(id: id, kind: .notice("Codex compacted the conversation to save context.", isError: false)))
+        case "plan":
+            if let t = item["text"] as? String, !t.isEmpty { s.append(ChatItem(id: id, kind: .assistant(t))) }
+        default:
+            guard var call = Self.toolCall(item) else { return }
+            let status = item["status"] as? String
+            call.status = switch status {
+            case "failed": .failed
+            case "declined": .denied
+            default: .done
+            }
+            if let exit = item["exitCode"] as? Int, exit != 0 { call.status = .failed }
+            call.result = Self.result(item)
+            if case .tool(let old)? = s.item(id)?.kind { call.startedAt = old.startedAt }
+            s.append(ChatItem(id: id, kind: .tool(call)))
+        }
+    }
+
+    /// A Codex item as a tool row, named so the activity bar finds a verb.
+    static func toolCall(_ item: [String: Any]) -> ToolCall? {
+        switch item["type"] as? String {
+        case "commandExecution":
+            let actions = item["commandActions"] as? [[String: Any]] ?? []
+            let cmd = actions.compactMap { $0["command"] as? String }.joined(separator: " && ")
+            return ToolCall(name: "Shell", summary: cmd.isEmpty ? unwrapShell(item["command"] as? String ?? "") : cmd)
+        case "fileChange":
+            let changes = item["changes"] as? [[String: Any]] ?? []
+            let names = changes.compactMap { ($0["path"] as? String).map { ($0 as NSString).lastPathComponent } }
+            return ToolCall(name: "Edit", summary: names.joined(separator: ", "))
+        case "mcpToolCall":
+            let server = item["server"] as? String ?? "mcp"
+            let tool = item["tool"] as? String ?? "tool"
+            return ToolCall(name: "mcp__\(server)__\(tool)", summary: "\(server) › \(tool)")
+        case "dynamicToolCall":
+            return ToolCall(name: item["tool"] as? String ?? "Tool", summary: item["namespace"] as? String ?? "")
+        case "webSearch":
+            return ToolCall(name: "WebSearch", summary: item["query"] as? String ?? "")
+        case "collabAgentToolCall", "subAgentActivity":
+            return ToolCall(name: "Agent", summary: (item["prompt"] as? String).map { String($0.prefix(120)) } ?? "")
+        case "sleep":
+            let ms = item["durationMs"] as? Int ?? 0
+            return ToolCall(name: "Wait", summary: "\(ms / 1000)s")
+        case "imageView":
+            return ToolCall(name: "Read", summary: (item["path"] as? String).map { ($0 as NSString).lastPathComponent } ?? "image")
+        case "imageGeneration":
+            return ToolCall(name: "Image", summary: "")
+        default:
+            return nil
+        }
+    }
+
+    static func result(_ item: [String: Any]) -> String? {
+        switch item["type"] as? String {
+        case "commandExecution":
+            let out = item["aggregatedOutput"] as? String ?? ""
+            let code = item["exitCode"] as? Int
+            return out.isEmpty ? code.map { "exit \($0)" } : out
+        case "fileChange":
+            let changes = item["changes"] as? [[String: Any]] ?? []
+            return changes.map { c in "\(c["path"] as? String ?? "")\n\(c["diff"] as? String ?? "")" }.joined(separator: "\n")
+        case "mcpToolCall":
+            if let e = item["error"] as? [String: Any] { return e["message"] as? String }
+            if let r = item["result"] { return (try? JSONSerialization.data(withJSONObject: r, options: [.prettyPrinted])).map { String(decoding: $0, as: UTF8.self) } }
+            return nil
+        default:
+            return nil
+        }
+    }
+
+    /// `/bin/zsh -lc 'touch x'` → `touch x`.
+    static func unwrapShell(_ c: String) -> String {
+        for p in ["/bin/zsh -lc ", "/bin/bash -lc ", "bash -lc ", "zsh -lc "] where c.hasPrefix(p) {
+            var rest = String(c.dropFirst(p.count))
+            if rest.hasPrefix("'"), rest.hasSuffix("'"), rest.count >= 2 { rest = String(rest.dropFirst().dropLast()) }
+            return rest
+        }
+        return c
+    }
+
+    // MARK: Approvals and questions
+
+    private func serverRequest(_ method: String, id: Any, params p: [String: Any], _ s: HarnessSession) {
+        let key = Self.key(id)
+        let itemID = p["itemId"] as? String
+        var raw: [String: JSONValue] = ["method": .string(method)]
+        if let d = try? JSONSerialization.data(withJSONObject: ["id": id, "params": p]),
+           let v = try? JSONDecoder().decode([String: JSONValue].self, from: d) { raw.merge(v) { $1 } }
+        switch method {
+        case "item/commandExecution/requestApproval", "execCommandApproval":
+            let actions = p["commandActions"] as? [[String: Any]] ?? []
+            let cmd = actions.compactMap { $0["command"] as? String }.joined(separator: " && ")
+            let summary = cmd.isEmpty ? Self.unwrapShell(p["command"] as? String ?? "") : cmd
+            let decisions = p["availableDecisions"] as? [Any]
+            let always = decisions == nil || decisions!.contains { ($0 as? String) == "acceptForSession" }
+            ask(ChatItem(id: "ask-" + key, kind: .ask(PermissionAsk(requestID: key, toolUseID: itemID, tool: "Shell", summary: summary,
+                                                                    detail: p["reason"] as? String, raw: raw, canAlways: always))), s)
+        case "item/fileChange/requestApproval", "applyPatchApproval":
+            var summary = "Change files"
+            if let iid = itemID, case .tool(let t)? = s.item(iid)?.kind { summary = t.summary }
+            ask(ChatItem(id: "ask-" + key, kind: .ask(PermissionAsk(requestID: key, toolUseID: itemID, tool: "Edit", summary: summary,
+                                                                    detail: p["reason"] as? String, raw: raw, canAlways: true))), s)
+        case "item/permissions/requestApproval":
+            let perms = p["permissions"] as? [String: Any] ?? [:]
+            var wants: [String] = []
+            if (perms["network"] as? [String: Any])?["enabled"] as? Bool == true { wants.append("network access") }
+            if perms["fileSystem"] is [String: Any] { wants.append("more file access") }
+            ask(ChatItem(id: "ask-" + key, kind: .ask(PermissionAsk(requestID: key, toolUseID: nil, tool: "Codex",
+                                                                    summary: "Wants " + (wants.isEmpty ? "more permissions" : wants.joined(separator: " and ")),
+                                                                    detail: p["reason"] as? String, raw: raw, canAlways: true))), s)
+        case "item/tool/requestUserInput":
+            let qs = p["questions"] as? [[String: Any]] ?? []
+            question = (id, qs.compactMap { $0["id"] as? String })
+            // Questions with choices get the question card; a typed message still answers them.
+            let cards = qs.compactMap { q -> AskQuestion? in
+                guard let qid = q["id"] as? String, q["isSecret"] as? Bool != true,
+                      let opts = q["options"] as? [[String: Any]], !opts.isEmpty else { return nil }
+                return AskQuestion(id: qid, header: q["header"] as? String ?? "", text: q["question"] as? String ?? "",
+                                   options: opts.compactMap { o in
+                                       (o["label"] as? String).map { EngineOption(id: $0, label: $0, detail: o["description"] as? String ?? "") }
+                                   },
+                                   allowsOther: q["isOther"] as? Bool ?? true)
+            }
+            if !qs.isEmpty, cards.count == qs.count {
+                var a = PermissionAsk(requestID: key, toolUseID: nil, tool: "Codex", summary: cards[0].text,
+                                      detail: nil, raw: raw, canAlways: false)
+                a.questions = cards
+                ask(ChatItem(id: "ask-" + key, kind: .ask(a)), s)
+                return
+            }
+            // Plain text (decision 4): show the questions; the next message answers.
+            let text = qs.map { q -> String in
+                var t = "**\(q["question"] as? String ?? "")**"
+                let opts = (q["options"] as? [[String: Any]] ?? []).compactMap { $0["label"] as? String }
+                if !opts.isEmpty { t += "\n" + opts.map { "• " + $0 }.joined(separator: "\n") }
+                return t
+            }.joined(separator: "\n\n")
+            s.append(ChatItem(id: "q-" + key, kind: .assistant(text)))
+            s.setState(.waiting)
+        default:
+            // Something Pitwall doesn't know: the user can only say no, which unblocks the turn.
+            ask(ChatItem(id: "ask-" + key, kind: .ask(PermissionAsk(requestID: key, toolUseID: nil, tool: "Codex",
+                                                                    summary: method, detail: "Pitwall can't answer this request yet; deny it to let Codex continue.",
+                                                                    raw: raw, canAlways: false))), s)
+        }
+    }
+
+    private func ask(_ item: ChatItem, _ s: HarnessSession) {
+        s.append(item)
+        s.setState(.waiting)
+    }
+
+    private func resolveAsk(_ key: String, answer: PermissionAsk.Answer?, _ s: HarnessSession) {
+        var toolID: String?
+        s.update("ask-" + key) { item in
+            guard case .ask(var a) = item.kind else { return }
+            if let answer { a.answer = answer } else if a.answer == nil { a.answer = .expired }
+            item.kind = .ask(a)
+            toolID = a.toolUseID
+        }
+        if answer != nil, answer != .deny, let tid = toolID {
+            s.update(tid) { t in if case .tool(var c) = t.kind { c.startedAt = Date(); t.kind = .tool(c) } }
+        }
+        let open = s.items.contains { if case .ask(let a) = $0.kind { return a.answer == nil }; return false }
+        if !open && s.state == .waiting && question == nil { s.setState(.working) }
+    }
+
+    /// What this app sent, as the log recorded it.
+    private func ingestSent(_ o: [String: Any], _ s: HarnessSession) {
+        if let method = o["method"] as? String {
+            if let id = o["id"] as? Int { pending[id] = method }
+            let params = o["params"] as? [String: Any] ?? [:]
+            switch method {
+            case "turn/start", "turn/steer":
+                let input = params["input"] as? [[String: Any]] ?? []
+                let text = input.compactMap { $0["text"] as? String }.joined(separator: "\n")
+                s.append(ChatItem(id: "u-\(o["id"] ?? s.items.count)", kind: .user(text)))
+                if method == "turn/start" { s.beginTurn() }
+                s.setState(.working)
+            case "thread/resume", "thread/start":
+                needsThread = false
+                if let tid = params["threadId"] as? String { threadID = tid }
+            default: break
+            }
+            return
+        }
+        // Our reply to a server request.
+        guard let id = o["id"] else { return }
+        let key = Self.key(id)
+        let replies = ((o["result"] as? [String: Any])?["answers"] as? [String: Any] ?? [:])
+            .compactMapValues { ($0 as? [String: Any])?["answers"] as? [String] }
+        if s.item("q-" + key) != nil {
+            question = nil
+            s.append(ChatItem(id: "qa-" + key, kind: .user(replies.values.flatMap { $0 }.joined(separator: "\n"))))
+            s.setState(.working)
+            return
+        }
+        if case .ask(let a)? = s.item("ask-" + key)?.kind, a.isQuestion {
+            question = nil
+            s.update("ask-" + key) { item in
+                guard case .ask(var a) = item.kind else { return }
+                a.answers = replies
+                item.kind = .ask(a)
+            }
+            resolveAsk(key, answer: replies.values.contains { !$0.isEmpty } ? .allow : .deny, s)
+            return
+        }
+        let result = o["result"] as? [String: Any]
+        let decision = result?["decision"]
+        let answer: PermissionAsk.Answer
+        if let d = decision as? String {
+            answer = d == "accept" ? .allow : d == "acceptForSession" ? .allowAlways : .deny
+        } else if decision is [String: Any] {
+            answer = .allowAlways
+        } else if let perms = result?["permissions"] as? [String: Any] {
+            answer = perms.isEmpty ? .deny : (result?["scope"] as? String == "session" ? .allowAlways : .allow)
+        } else {
+            answer = .deny
+        }
+        resolveAsk(key, answer: answer, s)
+    }
+
+    // MARK: Writing
+
+    private func line(_ obj: [String: Any]) -> Data {
+        (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
+    }
+
+    private func request(_ method: String, _ params: [String: Any]) -> Data {
+        nextID += 1
+        return line(["id": nextID, "method": method, "params": params])
+    }
+
+    func message(_ text: String, session s: HarnessSession) -> [Data] {
+        if let q = question {
+            // The answer to the agent's question.
+            let ans = Dictionary(uniqueKeysWithValues: q.ids.map { ($0, ["answers": [text]]) })
+            return [line(["id": q.id, "result": ["answers": ans]])]
+        }
+        // Codex takes one turn at a time: hold it until this one ends (or the thread exists).
+        guard let tid = threadID, turnID == nil, s.state != .working, s.state != .waiting else {
+            s.queued.append(text)
+            if needsThread && s.running { return [threadStart(s)] }
+            return []
+        }
+        return [turnStart(text, thread: tid, s)]
+    }
+
+    private func threadStart(_ s: HarnessSession) -> Data {
+        var params: [String: Any] = ["approvalsReviewer": "user"]
+        params.merge(policy(s.chosenPermissionMode)) { $1 }
+        if let cwd = s.record?.cwd { params["cwd"] = cwd }
+        params.merge(modelParams(s)) { $1 }
+        if let i = s.combinedInstructions { params["developerInstructions"] = i }
+        params["config"] = Self.threadConfig(s, skills: Self.knownSkills, integrations: LoadoutCatalog.integrations(cwd: s.record?.cwd))
+        return request("thread/start", params)
+    }
+
+    private func turnStart(_ text: String, thread: String, _ s: HarnessSession) -> Data {
+        let r = s.record
+        let a = s.agent
+        var params: [String: Any] = ["threadId": thread, "input": [["type": "text", "text": text]]]
+        if a?.local == nil, let m = s.chosenModel { params["model"] = m }
+        if let e = s.chosenEffort { params["effort"] = e }
+        params.merge(turnPolicy(s.chosenPermissionMode)) { $1 }
+        _ = (r, a)
+        return request("turn/start", params)
+    }
+
+    private func flushQueue(_ s: HarnessSession) {
+        guard let tid = threadID, turnID == nil, !s.queued.isEmpty else { return }
+        // Queued messages go together as one turn.
+        let text = s.queued.joined(separator: "\n\n")
+        s.queued.removeAll()
+        s.deliver([turnStart(text, thread: tid, s)])
+    }
+
+    func steer(_ text: String, session s: HarnessSession) -> [Data]? {
+        guard let tid = threadID, let turn = turnID else { return nil }
+        return [request("turn/steer", ["threadId": tid, "expectedTurnId": turn, "input": [["type": "text", "text": text]]])]
+    }
+
+    func interrupt(_ s: HarnessSession) -> [Data] {
+        guard let tid = threadID, let turn = turnID else { return [] }
+        return [request("turn/interrupt", ["threadId": tid, "turnId": turn])]
+    }
+
+    func answer(_ ask: PermissionAsk, _ answer: PermissionAsk.Answer, session s: HarnessSession) -> [Data] {
+        let idObj: Any
+        switch ask.raw["id"] {
+        case .number(let d)?: idObj = d == d.rounded() ? Int(d) as Any : d
+        case .string(let v)?: idObj = v
+        default: return []
+        }
+        let method = ask.raw["method"].flatMap { if case .string(let m) = $0 { return m }; return nil } ?? ""
+        if ask.isQuestion {
+            // Skipped: no answers, so Codex carries on without them.
+            return [line(["id": idObj, "result": ["answers": [String: Any]()]])]
+        }
+        let known = ["item/commandExecution/requestApproval", "execCommandApproval", "item/fileChange/requestApproval",
+                     "applyPatchApproval", "item/permissions/requestApproval"]
+        if !known.contains(method) {
+            return [line(["id": idObj, "error": ["code": -32601, "message": "Pitwall can't answer \(method)."]])]
+        }
+        let result: [String: Any]
+        if method == "item/permissions/requestApproval" {
+            let requested = (try? JSONEncoder().encode(ask.raw["params"]))
+                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["permissions"] as? [String: Any] ?? [:]
+            switch answer {
+            case .allow: result = ["permissions": requested, "scope": "turn"]
+            case .allowAlways: result = ["permissions": requested, "scope": "session"]
+            case .deny, .expired: result = ["permissions": [String: Any]()]
+            }
+        } else {
+            let d = switch answer { case .allow: "accept"; case .allowAlways: "acceptForSession"; case .deny, .expired: "decline" }
+            result = ["decision": d]
+        }
+        return [line(["id": idObj, "result": result])]
+    }
+
+    func answerQuestions(_ ask: PermissionAsk, _ answers: [String: [String]], session s: HarnessSession) -> [Data] {
+        guard let q = question else { return [] }
+        return [line(["id": q.id, "result": ["answers": answers.mapValues { ["answers": $0] }]])]
+    }
+
+    func setModel(_ model: String, session s: HarnessSession) -> [Data] { [] }   // Goes with the next turn.
+    func setEffort(_ effort: String, session s: HarnessSession) -> [Data] { [] }
+    func setPermissionMode(_ mode: String, session s: HarnessSession) -> [Data] { [] }
+
+    // MARK: Helpers
+
+    /// A JSON-RPC id as a string key, whatever its type.
+    static func key(_ id: Any) -> String {
+        if let i = id as? Int { return String(i) }
+        if let s = id as? String { return s }
+        return "\(id)"
+    }
+
+    /// Skills Codex reported (skills/list), shared with pickers outside a chat.
+    static var knownSkills: [SkillInfo] = []
+
+    /// Per-thread config: strict integrations (Pitwall's own and the chosen ones;
+    /// the user's other Codex servers and ChatGPT apps off) and hidden skills.
+    /// Never skills/config/write: that edits the user's global config.
+    static func threadConfig(_ s: HarnessSession, skills: [SkillInfo], integrations: [IntegrationInfo]) -> [String: Any] {
+        var pitwall = s.pitwallIntegration
+        pitwall["type"] = nil
+        var servers: [String: Any] = ["pitwall": pitwall]
+        for i in integrations {
+            if s.integrationOn(i.name) {
+                let o = i.specObject
+                var c: [String: Any] = [:]
+                if let u = o["url"] { c["url"] = u } else {
+                    c["command"] = o["command"]
+                    if let a = o["args"] { c["args"] = a }
+                    if let e = o["env"] { c["env"] = e }
+                }
+                servers[i.name] = c
+            } else if i.source == "Codex config" {
+                servers[i.name] = ["enabled": false]
+            }
+        }
+        var config: [String: Any] = ["mcp_servers": servers, "features": ["apps": false]]
+        let off = s.skillsOff(in: skills)
+        if !off.isEmpty { config["skills"] = ["config": off.map { ["name": $0, "enabled": false] }] }
+        return config
+    }
+
+    static func effortLabel(_ id: String) -> String {
+        switch id { case "xhigh": "Extra high"; case "max": "Max"; default: id.capitalized }
+    }
+
+    static var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0" }
+}

@@ -1,3 +1,4 @@
+import SwiftUI
 import AppKit
 import QuartzCore
 
@@ -166,8 +167,16 @@ final class ControlServer {
             guard let id, let (b, t) = store.findTile(id) else { return nil }
             return CanvasController.freeSpot(in: b, size: CanvasController.defaultSize(.terminal), near: CGPoint(x: t.frame.maxX + 44, y: t.frame.minY))
         }
-        /// The asking tile's board (nil for the plain CLI: the current board).
-        func callerBoard(_ id: String?) -> String? { id.flatMap { store.findTile($0)?.board.id } }
+        /// The asking tile's (or harness chat's) board (nil for the plain CLI: the current board).
+        func callerBoard(_ id: String?) -> String? { id.flatMap { store.findTile($0)?.board.id ?? store.findChat($0)?.board.id } }
+        /// A harness chat asking through its Pitwall MCP server.
+        let chat = from.flatMap { store.findChat($0) }
+        /// Tiles a chat makes report back to it.
+        func adopt(_ id: String?) {
+            guard let chat, let id, !id.isEmpty else { return }
+            store.updateTile(id) { $0.delegatedBy = chat.chat.id }
+            ctl.model?.objectWillChange.send()
+        }
         /// Agents never move the user's view: their tiles land on their own
         /// board, without flying the camera or taking focus.
         func onCallerBoard<T>(_ body: () -> T) -> T { ctl.creating(on: callerBoard(from), quiet: from != nil, body) }
@@ -217,6 +226,7 @@ final class ControlServer {
             }
             let id = onCallerBoard { ctl.newTerminal(cwd: args["cwd"], command: cmd, at: at, name: args["title"]) }
             if let from { ctl.addLink(from: from, to: id, kind: .spawned) }
+            adopt(id)
             return ok(.string(id))
 
         case "agent.new":
@@ -224,6 +234,18 @@ final class ControlServer {
             if let n = Int(args["count"] ?? ""), n > 1 {
                 let ids = onCallerBoard { ctl.fanOut(task: args["task"] ?? "", repo: args["cwd"], agent: agent, count: min(n, 5)) }
                 return ok(.string(ids.joined(separator: ",")))
+            }
+            if let chat {
+                // Started by a harness agent: it gets the results, the tile says who asked.
+                guard !(args["task"] ?? "").isEmpty else { return fail("task required") }
+                let who = chat.agent?.name ?? "a harness agent"
+                let prompt = (args["task"] ?? "") + "\n\n(Started by Pitwall harness agent \"\(who)\". When you finish, your final message is sent back to it automatically; to ask it something, use the pitwall send_message tool with tile_id \(chat.chat.id).)"
+                let id = onCallerBoard {
+                    ctl.newAgent(task: args["task"] ?? "", repo: args["cwd"], worktree: args["worktree"] == "1",
+                                 agent: agent, at: nil, parent: nil, prompt: agent == .shell ? nil : prompt)
+                }
+                adopt(id)
+                return ok(.string(id))
             }
             let id = onCallerBoard {
                 ctl.newAgent(task: args["task"] ?? "", repo: args["cwd"], worktree: args["worktree"] == "1",
@@ -255,6 +277,7 @@ final class ControlServer {
         case "tile.watch":
             guard let cmd = args["command"], !cmd.isEmpty else { return fail("command required") }
             let id = onCallerBoard { ctl.newWatch(command: cmd, cwd: args["cwd"], at: near(from), from: from, autoSend: args["autosend"] == "1") }
+            adopt(id)
             return ok(.string(id))
 
         case "tile.wait":
@@ -267,6 +290,7 @@ final class ControlServer {
                 spec.runID.map { ctl.newRunWait(runID: $0, repo: spec.runRepo, note: args["then"], cwd: cwd, from: from) }
                     ?? ctl.newWait(spec, note: args["then"], cwd: cwd, from: from)
             }
+            adopt(id)
             let wake = from == nil ? "" : " When it finishes (success or failure) Pitwall will send you the result as a new message."
             let how = spec.runID == nil ? " (`\(spec.command)`)" : " (a live Run tile)"
             return ok(.string("Waiting on \(spec.label) in tile \(id)\(how).\(wake) End your turn now instead of polling; don't run gh run watch, sleep or polling loops yourself."))
@@ -331,16 +355,224 @@ final class ControlServer {
                 model.inboxOpen = false
                 model.searchOpen = false
                 model.pickerPoint = nil
-            case "sidebar": model.sidebarVisible = text != "hide"
             case "appearance": Prefs.shared.appearance = text
             case "devmode": Prefs.shared.devMode = text != "off"
             case "fullscreen": ctl.toggleFullScreen(text.isEmpty ? nil : text)
+            case "mode":
+                model.setMode(text == "code" ? .code : .harness)
+            case "chat":
+                // Tests: new harness chat (or the open one with "--same") and a message.
+                var msg = text
+                if msg.hasPrefix("--steer ") {
+                    // ⌘⏎ in the open chat: steer (Codex) or interrupt and send (Claude).
+                    guard let s = model.selectedSession else { return fail("no harness session") }
+                    s.interruptAndSend(String(msg.dropFirst(8)))
+                    return ok(.string(s.id))
+                }
+                if msg.hasPrefix("--open ") {
+                    // "--open <session id> [text]": select that chat, then send.
+                    let parts = msg.dropFirst(7).split(separator: " ", maxSplits: 1).map(String.init)
+                    guard let id = parts.first, model.harness.session(id) != nil else { return fail("no such chat") }
+                    model.selectSession(id)
+                    msg = parts.count > 1 ? parts[1] : ""
+                } else if msg.hasPrefix("--same ") {
+                    msg.removeFirst(7)
+                } else if msg.hasPrefix("--agent ") {
+                    // "--agent codex|claude": that engine's first agent, made if needed.
+                    let parts = msg.dropFirst(8).split(separator: " ", maxSplits: 1).map(String.init)
+                    guard let e = EngineKind(rawValue: parts.first ?? "") else { return fail("--agent claude|codex") }
+                    model.ensureHarness()
+                    let id = model.harness.agents.first { $0.engine == e }?.id ?? model.addAgent(engine: e)
+                    model.newChat(agentID: id)
+                    msg = parts.count > 1 ? parts[1] : ""
+                } else { model.newChat() }
+                guard let s = model.selectedSession else { return fail("no harness session") }
+                if msg.hasPrefix("--model ") {
+                    let parts = msg.dropFirst(8).split(separator: " ", maxSplits: 1).map(String.init)
+                    if let m = parts.first { s.setModel(m) }
+                    msg = parts.count > 1 ? parts[1] : ""
+                }
+                if !msg.isEmpty { s.send(msg) }
+                return ok(.string(s.id))
+            case "answer":
+                // Tests: answer the open chat's first pending approval: allow|always|deny.
+                guard let s = model.selectedSession,
+                      let ask = s.items.lazy.compactMap({ i -> PermissionAsk? in if case .ask(let a) = i.kind, a.answer == nil { return a }; return nil }).first
+                else { return fail("nothing to answer") }
+                s.answer(ask.requestID, text == "deny" ? .deny : text == "always" ? .allowAlways : .allow)
+            case "pick":
+                // Tests: answer the open chat's question: "label|label" per question, ";" between questions.
+                guard let s = model.selectedSession, let ask = s.openAsks.first(where: \.isQuestion), let qs = ask.questions
+                else { return fail("no open question") }
+                let parts = text.components(separatedBy: ";")
+                var out: [String: [String]] = [:]
+                for (i, q) in qs.enumerated() where i < parts.count { out[q.id] = parts[i].components(separatedBy: "|") }
+                s.answerQuestions(ask.requestID, out)
+            case "chatstate":
+                guard let s = model.selectedSession else { return fail("no harness session") }
+                return ok(.string("\(s.state.rawValue) running=\(s.running) items=\(s.items.count)"))
+            case "burst":
+                // Tests: "<dir> <count> <ms> [x y w h]" renders frames in-process on a timer
+                // (rect in window points, from the top left), for GIFs of animations.
+                let parts = text.split(separator: " ").map(String.init)
+                guard parts.count == 3 || parts.count == 7, let n = Int(parts[1]), let ms = Int(parts[2]),
+                      let v = ctl.canvas.window?.contentView
+                else { return fail("ui burst <dir> <count> <ms> [x y w h]") }
+                // "present:<dir>" draws the layer tree as it is mid-animation (Core
+                // Animation moves); views drawn by AppKit come out as they are.
+                let probe = parts[0].hasPrefix("probe:")
+                let present = probe || parts[0].hasPrefix("present:")
+                let dir = probe ? String(parts[0].dropFirst(6)) : present ? String(parts[0].dropFirst(8)) : parts[0]
+                var rect = v.bounds
+                if parts.count == 7 {
+                    let f = parts[3...].compactMap { Double($0) }
+                    rect = NSRect(x: f[0], y: v.isFlipped ? f[1] : v.bounds.height - f[1] - f[3], width: f[2], height: f[3])
+                }
+                try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+                var reps: [NSBitmapImageRep] = []
+                var states: [String] = []
+                var ticks = 0
+                let timer = Timer(timeInterval: Double(ms) / 1000, repeats: true) { t in
+                    ticks += 1
+                    // The window's content view can change mid-burst (mode switches): use the current one.
+                    if reps.count + states.count * (probe ? 1 : 0) < n, ticks < n * 4 {
+                        let cv = v.window?.contentView ?? v
+                        if probe {
+                            // Layer state only, no drawing: cheap enough to sample every frame.
+                            states.append(String(format: "t=%.3f ", CACurrentMediaTime()) + cv.subviews.map { sv -> String in
+                                let p = sv.layer?.presentation()
+                                return String(format: "%@ o=%.2f s=%.3f%@", (sv.className.components(separatedBy: "Pitwall").last ?? "").trimmingCharacters(in: .decimalDigits),
+                                              p?.opacity ?? -1, p?.transform.m11 ?? -1, sv.isHidden ? " hidden" : "")
+                            }.joined(separator: " | "))
+                            return
+                        }
+                        if present, let layer = cv.layer, let rep = NSBitmapImageRep(
+                            bitmapDataPlanes: nil, pixelsWide: Int(rect.width * 2), pixelsHigh: Int(rect.height * 2),
+                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+                           let ctx = NSGraphicsContext(bitmapImageRep: rep)?.cgContext {
+                            ctx.scaleBy(x: 2, y: 2)
+                            ctx.translateBy(x: -rect.minX, y: -rect.minY)
+                            if cv.isFlipped == false && !layer.isGeometryFlipped {
+                                // Layers draw with a bottom-left origin here; nothing to do.
+                            }
+                            (layer.presentation() ?? layer).render(in: ctx)
+                            reps.append(rep)
+                            // What each top-level view's layer is doing in this frame.
+                            let line = cv.subviews.map { sv -> String in
+                                let p = sv.layer?.presentation()
+                                return String(format: "%@ o=%.2f s=%.3f%@", sv.className.components(separatedBy: ".").last ?? "",
+                                              p?.opacity ?? -1, p?.transform.m11 ?? -1, sv.isHidden ? " hidden" : "")
+                            }.joined(separator: " | ")
+                            states.append(String(format: "t=%.3f ", CACurrentMediaTime()) + line)
+                        } else if let rep = cv.bitmapImageRepForCachingDisplay(in: rect) {
+                            cv.cacheDisplay(in: rect, to: rep)
+                            reps.append(rep)
+                        }
+                        return
+                    }
+                    t.invalidate()
+                    let done = reps
+                    if present { try? states.joined(separator: "\n").write(toFile: dir + "/layers.txt", atomically: true, encoding: .utf8) }
+                    DispatchQueue.global().async {
+                        for (k, r) in done.enumerated() {
+                            try? r.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: String(format: "%@/%03d.png", dir, k)))
+                        }
+                    }
+                }
+                // .common: keeps firing while an animation or tracking loop runs.
+                RunLoop.main.add(timer, forMode: .common)
+                return ok(.string(dir))
+            case "restartdaemon":
+                // Tests: what the "Restart background service" button does.
+                DispatchQueue.main.async { AppModel.restartDaemonAndRelaunch() }
+                return ok(.string("restarting"))
+            case "fork", "retry":
+                // Tests: "fork" forks the open chat through its last turn; "retry <model>"
+                // runs its last turn again with that model. Prints the new chat's id.
+                guard let s = model.selectedSession, let last = s.items.last(where: {
+                    if case .assistant = $0.kind { return true } else { return false } }) else { return fail("no reply to fork") }
+                let nid = args["action"] == "fork" ? s.fork(at: last.id) : s.retry(at: last.id, model: text.isEmpty ? nil : text)
+                guard let nid else { return fail("can't \(args["action"] ?? "") here") }
+                return ok(.string(nid))
+            case "schedule":
+                // Tests: "<cron> | <prompt>" schedules the open chat's agent into this
+                // chat and runs it now; "list" prints the schedules as JSON lines.
+                if text == "list" {
+                    return ok(.string(Scheduler.shared.schedules.map { s in
+                        "\(s.id) \(s.cron) runs=\(s.runs.map(\.outcome.rawValue).joined(separator: ","))" }.joined(separator: "\n")))
+                }
+                let parts = text.components(separatedBy: " | ")
+                guard parts.count == 2, Cron(parts[0]) != nil, let s = model.selectedSession, let a = s.agent else { return fail("ui schedule <cron> | <prompt>") }
+                var sc = Schedule(boardID: s.boardID, agentID: a.id, prompt: parts[1], cron: parts[0])
+                sc.target = .session
+                sc.sessionID = s.id
+                sc.lastOccurrence = Date()
+                Scheduler.shared.add(sc)
+                Scheduler.shared.runNow(sc.id)
+                return ok(.string(sc.id))
+            case "offscreen":
+                // Tests: "away|schedule <path.png>" draws a view in an offscreen window,
+                // so AppKit controls render for real and nothing appears on screen.
+                let parts = text.split(separator: " ", maxSplits: 1).map(String.init)
+                guard parts.count == 2 else { return fail("ui offscreen away|schedule <path>") }
+                let content: AnyView
+                let size: NSSize
+                switch parts[0] {
+                case "schedule":
+                    guard let s = model.selectedSession else { return fail("no chat") }
+                    content = AnyView(ScheduleEditor(session: s) {})
+                    size = NSSize(width: 380, height: 520)
+                default:
+                    content = AnyView(ScrollView { AwaySettings(prefs: .shared).padding(24) })
+                    size = NSSize(width: 600, height: 860)
+                }
+                let host = NSHostingView(rootView: content.background(Color(nsColor: .windowBackgroundColor)))
+                host.frame = NSRect(origin: .zero, size: size)
+                let w = NSWindow(contentRect: NSRect(x: -10000, y: -10000, width: size.width, height: size.height), styleMask: [.borderless], backing: .buffered, defer: false)
+                w.appearance = NSApp.effectiveAppearance
+                w.contentView = host
+                w.orderFrontRegardless()
+                host.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+                guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return fail("no bitmap") }
+                host.cacheDisplay(in: host.bounds, to: rep)
+                w.orderOut(nil)
+                guard let png = rep.representation(using: .png, properties: [:]), (try? png.write(to: URL(fileURLWithPath: parts[1]))) != nil else { return fail("couldn't write") }
+                return ok(.string(parts[1]))
             case "snapshot":
                 // Renders the window in-process (no screen-recording permission
                 // needed). Metal-backed terminals may come out blank.
-                guard !text.isEmpty, let v = ctl.canvas.window?.contentView,
+                guard !text.isEmpty, let win = ctl.canvas.window, let v = win.contentView,
                       let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return fail("ui snapshot <path.png>") }
                 v.cacheDisplay(in: v.bounds, to: rep)
+                // Open popovers are windows of their own: draw them on top where they sit.
+                let popovers = NSApp.windows.filter { $0 !== win && $0.isVisible && $0.className.contains("Popover") }
+                if !popovers.isEmpty, let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+                    NSGraphicsContext.saveGraphicsState()
+                    NSGraphicsContext.current = ctx
+                    for p in popovers {
+                        // The blur behind a popover caches as white; draw its SwiftUI
+                        // content over a solid fill instead.
+                        guard let root = p.contentView else { continue }
+                        func hosting(_ v: NSView) -> NSView? {
+                            if v.className.contains("HostingView") { return v }
+                            for sub in v.subviews { if let h = hosting(sub) { return h } }
+                            return nil
+                        }
+                        let pv = hosting(root) ?? root
+                        guard let prep = pv.bitmapImageRepForCachingDisplay(in: pv.bounds) else { continue }
+                        pv.cacheDisplay(in: pv.bounds, to: prep)
+                        let screen = p.convertToScreen(pv.convert(pv.bounds, to: nil))
+                        let rect = NSRect(origin: win.convertPoint(fromScreen: screen.origin), size: screen.size)
+                        NSColor(white: 0.16, alpha: 1).setFill()
+                        NSBezierPath(roundedRect: rect, xRadius: 10, yRadius: 10).fill()
+                        NSColor(white: 1, alpha: 0.12).setStroke()
+                        NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: 10, yRadius: 10).stroke()
+                        prep.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+                    }
+                    NSGraphicsContext.restoreGraphicsState()
+                }
                 guard let png = rep.representation(using: .png, properties: [:]),
                       (try? png.write(to: URL(fileURLWithPath: text))) != nil else { return fail("couldn't write \(text)") }
                 return ok(.string(text))
@@ -368,6 +600,81 @@ final class ControlServer {
                     w.sendEvent(e)
                 }
                 return ok(.string("\(loc.x),\(loc.y)"))
+            case "render":
+                // Tests: "model|perms|addagent <path.png>" draws a picker of the open chat
+                // as a popover would show it (popovers are separate windows; snapshots miss them).
+                let parts = text.split(separator: " ", maxSplits: 1).map(String.init)
+                guard parts.count == 2, let s = model.selectedSession else { return fail("ui render model|perms|addagent <path>") }
+                let r = s.record, a = s.agent
+                let view: AnyView
+                switch parts[0] {
+                case "model":
+                    view = AnyView(ModelPicker(engine: s.engine, model: r?.model ?? a?.model, effort: r?.effort ?? a?.effort,
+                                               resolved: s.model, busy: false, setModel: { _ in }, setEffort: { _ in }, close: {}))
+                case "agent":
+                    guard let aid = a?.id else { return fail("no agent") }
+                    view = AnyView(AgentPanel(model: model, agentID: aid))
+                case "perms":
+                    view = AnyView(PermissionPicker(engine: s.engine, mode: r?.permissionMode ?? a?.permissionMode ?? s.engine.permissionModes[0].id,
+                                                    set: { _ in }, close: {}))
+                default:
+                    view = AnyView(AddAgentPicker(add: { _ in }, close: {}))
+                }
+                let framed = view
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(nsColor: .windowBackgroundColor)))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.12)))
+                    .padding(16)
+                    .environment(\.colorScheme, NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .dark : .light)
+                let wrote = MainActor.assumeIsolated { () -> Bool in
+                    let renderer = ImageRenderer(content: framed)
+                    renderer.scale = 2
+                    guard let img = renderer.nsImage, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
+                          let png = rep.representation(using: .png, properties: [:]) else { return false }
+                    return (try? png.write(to: URL(fileURLWithPath: parts[1]))) != nil
+                }
+                guard wrote else { return fail("couldn't render") }
+                return ok(.string(parts[1]))
+            case "loadout":
+                // Tests: "<chat|agent|workspace> <skill|integration> <name> <on|off|default>" for the open chat.
+                let p = text.split(separator: " ").map(String.init)
+                guard p.count == 4, let s = model.selectedSession,
+                      let level = ["chat": LoadoutLevel.session, "agent": .agent, "workspace": .workspace][p[0]],
+                      p[1] == "skill" || p[1] == "integration" else { return fail("ui loadout <chat|agent|workspace> <skill|integration> <name> <on|off|default>") }
+                let v: Bool? = p[3] == "default" ? nil : p[3] == "on"
+                let field: WritableKeyPath<LoadoutFields, [String: Bool]?> = p[1] == "skill" ? \.skills : \.integrations
+                s.editLoadout(level, restart: true, note: (p[1] + p[2], v.map { "\(p[2]) \($0 ? "on" : "off")" } ?? "\(p[2]) back to default")) { f in
+                    var m = f[keyPath: field] ?? [:]
+                    m[p[2]] = v
+                    f[keyPath: field] = m.isEmpty ? nil : m
+                }
+            case "away":
+                // Tests: "on" / "off" (Away by hand), "tick", or "status" (the phone's status text).
+                if text == "status" { return ok(.string(AwayRelay.shared.statusText())) }
+                if text == "errors" {
+                    return ok(.string(AwayRelay.shared.allChannels.map { "\($0.id): \($0.lastError ?? "ok")" }.joined(separator: "\n")))
+                }
+                if text == "on" || text == "off" { Prefs.shared.awayManual = text == "on" }
+                AwayRelay.shared.tick()
+                return ok(.string(AwayRelay.shared.away ? "away" : "here"))
+            case "editagent":
+                // Tests: open the agent panel for the open chat's agent ("off" closes it).
+                model.editingAgentID = text == "off" ? nil : model.selectedSession?.agent?.id
+            case "agenticon":
+                // Tests: "<sf symbol>" for the open chat's agent ("off" = initials).
+                guard let aid = model.selectedSession?.agent?.id else { return fail("no agent") }
+                model.updateAgent(aid) { $0.icon = text == "off" ? nil : text }
+            case "agentlocal":
+                // Tests: "<ollama model>" runs the open chat's agent locally; "off" goes back.
+                guard let aid = model.selectedSession?.agent?.id else { return fail("no agent") }
+                model.updateAgent(aid) { $0.local = text == "off" ? nil : LocalModel(model: text) }
+            case "inboxkey":
+                // Tests: a key in the open Inbox ("a", "A", "d", "down", "return").
+                let codes: [String: UInt16] = ["down": 125, "up": 126, "return": 36, "a": 0, "A": 0, "d": 2]
+                guard let code = codes[text], let e = NSEvent.keyEvent(with: .keyDown, location: .zero,
+                    modifierFlags: text == "A" ? .shift : [], timestamp: 0, windowNumber: 0, context: nil,
+                    characters: text.lowercased(), charactersIgnoringModifiers: text == "A" ? "A" : text.lowercased(),
+                    isARepeat: false, keyCode: code) else { return fail("ui inboxkey a|A|d|up|down|return") }
+                if !InboxView.handleKey(e, model: model) { return fail("key not used") }
             case "press":
                 // Tests: press a visible button in a tile by its accessibility label.
                 let p = text.split(separator: " ", maxSplits: 1).map(String.init)
@@ -379,7 +686,7 @@ final class ControlServer {
                 }
                 guard let b = find(tv) else { return fail("no button \"\(p[1])\" in \(p[0])") }
                 b.performClick(nil)
-            default: return fail("ui dispatch|search|inbox|approve|close|sidebar|appearance|devmode|fullscreen|snapshot|click|press")
+            default: return fail("ui dispatch|search|inbox|approve|close|sidebar|appearance|devmode|fullscreen|mode|chat|answer|chatstate|snapshot|click|press")
             }
             return ok()
 
@@ -453,6 +760,7 @@ final class ControlServer {
             let repo = args["cwd"] ?? from.flatMap { store.findTile($0)?.tile.cwd } ?? ctl.defaultCwd
             guard let id = onCallerBoard({ ctl.newPR(repo: repo, ref: args["ref"].flatMap { $0.isEmpty ? nil : $0 }, from: from) }) else { return fail("not a git repository: \(repo)") }
             if let from, store.findTile(from)?.tile.kind == .agent { ctl.addLink(from: id, to: from) }
+            adopt(id)
             if args["explain"] == "1", let b = store.findTile(id)?.board, b.id != store.currentBoardID {
                 return ok(.string("\(id) (on board \(b.name); it starts checking CI when that board is opened. For a background CI wait use wait_for pr)"))
             }
@@ -462,6 +770,7 @@ final class ControlServer {
             guard let target = args["target"], !target.isEmpty else { return fail("target required") }
             guard let id = onCallerBoard({ ctl.open(target: target, at: near(from)) }) else { return fail("couldn't open \(target)") }
             if let from { ctl.addLink(from: from, to: id, kind: .spawned) }
+            adopt(id)
             return ok(.string(id))
 
         case "tile.close":
@@ -540,7 +849,20 @@ final class ControlServer {
             return ok()
 
         case "link.list":
+            if let chat {
+                // A chat's links: the tiles it started.
+                return ok(.array(store.delegated(by: chat.chat.id).map { t in
+                    guard case .object(var o) = describe(t) else { return describe(t) }
+                    o["relation"] = .string("started")
+                    return .object(o)
+                }))
+            }
             guard let id = req.tileID ?? from else { return fail("run this inside a Pitwall tile") }
+            // A tile a harness chat started can talk back to it.
+            let starter: [JSONValue] = store.findTile(id)?.tile.delegatedBy.flatMap { store.findChat($0) }.map { c in
+                [.object(["id": .string(c.chat.id), "kind": .string("harness"), "title": .string(c.agent?.name ?? "Harness agent"),
+                          "relation": .string("started you"), "agent_state": .string(c.chat.state.rawValue)])]
+            } ?? []
             let list = ctl.linkedTiles(of: id).map { (l, t) -> JSONValue in
                 var d = describe(t)
                 if case .object(var o) = d {
@@ -560,7 +882,7 @@ final class ControlServer {
                 }
                 return d
             }
-            return ok(.array(list + peers))
+            return ok(.array(starter + list + peers))
 
         case "link.send":
             guard let from, let to = req.tileID else { return fail("tile_id required") }

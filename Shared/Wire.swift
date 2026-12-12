@@ -8,9 +8,19 @@ import Foundation
 //   daemon -> client : raw PTY output bytes
 //   client -> daemon : frames  [u8 kind][u32 BE length][payload]
 //       kind 0 = input bytes, kind 1 = resize (u16 cols, u16 rows)
+//
+// For `chat` (a harness session: an engine process on pipes, not a PTY) the
+// connection switches to lines. Each line the daemon sends is a one-letter tag,
+// a tab, and a JSON line:
+//   o  the engine wrote it (kept in the session log)
+//   e  the engine wrote it, ephemeral (streaming deltas; not kept)
+//   i  someone sent it to the engine (kept)
+//   m  daemon meta: {"start":…} / {"exit":N} (kept)
+// The log is replayed from `fromLine` (counting o/i/m lines) before live lines.
+// Lines the client sends go to the engine's stdin as they are.
 
 struct DaemonRequest: Codable {
-    enum Op: String, Codable { case attach, observe, list, kill, info, ping, scrollback, shutdown }
+    enum Op: String, Codable { case attach, observe, list, kill, info, ping, scrollback, shutdown, chat }
     var op: Op
     var id: String?
     var cwd: String?
@@ -22,6 +32,11 @@ struct DaemonRequest: Codable {
     var cols: Int?
     var rows: Int?
     var maxBytes: Int?
+    /// chat: first log line to replay (0 = all).
+    var fromLine: Int?
+    /// chat: start the engine (argv) if it isn't running. Without it the
+    /// client only gets the log, and live lines if it is running.
+    var spawn: Bool?
 }
 
 struct SessionInfo: Codable, Equatable {

@@ -203,6 +203,7 @@ final class TileView: NSView {
         self.tile = tile
         titleField.stringValue = tile.displayName
         var sub: [String] = []
+        if let c = tile.delegatedBy, let name = Store.shared.findChat(c)?.agent?.name { sub.append("from " + name) }
         if let b = tile.branch { sub.append(b) }
         else if tile.isTerminalBacked || tile.kind == .remote, let cwd = tile.cwd { sub.append(Self.abbreviate(cwd)) }
         else if tile.kind == .browser, let t = tile.target { sub.append(t) }
@@ -833,7 +834,7 @@ final class StatusCardView: NSView {
         let s = NSMutableAttributedString()
         effectiveAppearance.performAsCurrentDrawingAppearance {
             if let p = portals.first {
-                let label = portals.count == 1 ? "◎ \(p.boardName)" : "◎ \(portals.count) boards"
+                let label = portals.count == 1 ? "◎ \(p.boardName)" : "◎ \(portals.count) workspaces"
                 s.append(NSAttributedString(string: label, attributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: p.color]))
                 if !footerText.isEmpty { s.append(NSAttributedString(string: "  ", attributes: [.font: font])) }
             }

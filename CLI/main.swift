@@ -27,7 +27,7 @@ pitwall — control Pitwall from the terminal
   pitwall tile key <id> <key>...            Press keys in a terminal (up, down, return, escape…)
   pitwall view <x> <y> <zoom> [seconds]     Move the canvas (world point at top-left)
   pitwall ui <action> [text]                Drive the interface (demos): dispatch, search, inbox, approve, close
-  pitwall board new <name> [--root DIR] | board switch <name> | board list
+  pitwall workspace new <name> [--root DIR] | workspace switch <name> | workspace list   (alias: board)
   pitwall portal <board> [task…] [--to TILE] [--no-worktree] [--from TILE]
                                             Open a portal from this agent to another board: a new
                                             agent there on the task, or the agent --to TILE
@@ -62,10 +62,12 @@ enum Control {
     }
     static var tileID: String? { ProcessInfo.processInfo.environment[PitwallEnv.tileID] }
     static var boardID: String? { ProcessInfo.processInfo.environment[PitwallEnv.boardID] }
+    /// Set when this helper serves a harness chat (its MCP server).
+    static var chatID: String? { ProcessInfo.processInfo.environment[PitwallEnv.chatID].flatMap { $0.isEmpty ? nil : $0 } }
 
     static func send(_ cmd: String, tile: String? = nil, args: [String: String] = [:], timeout: TimeInterval = 30) throws -> ControlResponse {
         var args = args
-        if let me = tileID { args["from"] = me }
+        if let me = tileID ?? chatID { args["from"] = me }
         let req = ControlRequest(cmd: cmd, tileID: tile ?? tileID, boardID: boardID, args: args)
         return try UnixSocket.roundTrip(socketPath, req, as: ControlResponse.self, timeout: timeout)
     }
@@ -301,8 +303,9 @@ case "view":
     guard rest.count == 3 || rest.count == 4 else { fputs("view <x> <y> <zoom>   (world point at the top-left, zoom 0.1–2)\n", stderr); exit(2) }
     do { exit(Control.printResult(try Control.send("view", args: ["x": rest[0], "y": rest[1], "zoom": rest[2], "duration": rest[safe: 3] ?? "0.32"]))) }
     catch { fputs("pitwall: \(error)\n", stderr); exit(1) }
-case "board":
-    let boardUsage = "board new <name> [--root DIR] | board switch <name> | board list\n"
+case "board", "workspace":
+    // Workspaces were called boards; both words work.
+    let boardUsage = "\(command) new <name> [--root DIR] | \(command) switch <name> | \(command) list\n"
     guard let sub = rest.first else { fputs(boardUsage, stderr); exit(2) }
     if sub == "list" {
         do { exit(Control.printResult(try Control.send("board.list"))) } catch { fputs("pitwall: \(error)\n", stderr); exit(1) }

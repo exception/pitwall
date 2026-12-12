@@ -59,6 +59,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         main = MainWindowController()
         control.controller = main.controller
         control.start()
+        AwayRelay.shared.start()
+        Scheduler.shared.start()
         NSApp.mainMenu = buildMenu()
         _ = Updater.shared  // starts scheduled update checks (release builds)
         main.showWindow(nil)
@@ -68,6 +70,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
         let nc = UNUserNotificationCenter.current()
         nc.delegate = self
+        // Approvals can be answered from the notification itself.
+        nc.setNotificationCategories([UNNotificationCategory(
+            identifier: "pw.approval",
+            actions: [UNNotificationAction(identifier: "pw.allow", title: "Allow once", options: []),
+                      UNNotificationAction(identifier: "pw.deny", title: "Deny", options: [.destructive])],
+            intentIdentifiers: [])])
         nc.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
 
@@ -86,6 +94,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler done: @escaping () -> Void) {
+        let info = response.notification.request.content.userInfo
+        if response.actionIdentifier == "pw.allow" || response.actionIdentifier == "pw.deny" {
+            let allow = response.actionIdentifier == "pw.allow"
+            if let p = info["pending"] as? String {
+                ApprovalCenter.shared.decide(p, allow ? .allow : .deny)
+            } else if let sid = info["chatSession"] as? String, let b = info["chatBoard"] as? String, let r = info["request"] as? String,
+                      let s = HarnessSessions.shared.session(sid, boardID: b) {
+                s.answer(r, allow ? .allow : .deny)
+            }
+            done()
+            return
+        }
+        if let sid = info["chatSession"] as? String, let b = info["chatBoard"] as? String {
+            main.showWindow(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            if b != Store.shared.currentBoardID { main.controller.switchBoard(b) }
+            main.controller.model?.setMode(.harness)
+            main.controller.model?.selectSession(sid)
+            done()
+            return
+        }
         if let id = response.notification.request.content.userInfo["tile"] as? String {
             main.showWindow(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -144,7 +173,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         ])
 
         menu("File", [
-            MenuAction("New Agent…", key: "n") { [weak self] in self?.main.showWindow(nil); model.focusDispatch() },
+            MenuAction("New Agent…", key: "n") { [weak self] in
+                self?.main.showWindow(nil)
+                if model.board.currentMode == .harness { model.newChat() } else { model.focusDispatch() }
+            },
             MenuAction("New Terminal", key: "t") { _ = ctl.newTerminal() },
             key(MenuAction("New Note", key: "n") { ctl.newNote() }, [.command, .shift]),
             key(MenuAction("New Browser", key: "b") { ctl.open(target: "http://localhost:3000") }, [.command, .shift]),
@@ -156,7 +188,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             MenuAction("Follow Pull Request") { ctl.newPR(repo: ctl.board.root ?? ctl.defaultCwd) },
             MenuAction("Open…", key: "o") { model.chooseFile { ctl.open(target: $0.path) } },
             .separator(),
-            key(MenuAction("Add Board…", key: "o") { model.addBoard() }, [.command, .shift]),
+            key(MenuAction("Add Workspace…", key: "o") { model.addBoard() }, [.command, .shift]),
             .separator(),
             MenuAction("Close Tile", key: "w") { if let id = ctl.focusedTileID { ctl.closeTile(id) } },
             key(MenuAction("Rename Tile…", key: "r") { if let id = ctl.focusedTileID { ctl.renameTile(id) } }, [.command, .shift]),
@@ -193,6 +225,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         menuNeedsUpdate(layouts)
 
         menu("View", [
+            MenuAction("Harness", key: "1") { model.setMode(.harness) },
+            MenuAction("Code", key: "2") { model.setMode(.code) },
+            .separator(),
             MenuAction("Zoom In", key: "=") { ctl.setZoom(min(CanvasView.maxZoom, ctl.canvas.viewport.zoom * 1.25)) },
             MenuAction("Zoom Out", key: "-") { ctl.setZoom(max(CanvasView.minZoom, ctl.canvas.viewport.zoom / 1.25)) },
             MenuAction("Actual Size", key: "0") { ctl.setZoom(1) },
@@ -204,7 +239,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             key(MenuAction("Tidy Up", key: "\\") { ctl.tidy() }, [.command, .shift]),
             layoutsItem,
             .separator(),
-            key(MenuAction("Toggle Sidebar", key: "s") { model.sidebarVisible.toggle() }, [.command, .control]),
             appearanceItem,
             .separator(),
             key(MenuAction("Dev Mode", key: "d") { Prefs.shared.devMode.toggle() }, [.command, .option]),
@@ -258,7 +292,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         menu.addItem(MenuAction("Inbox", key: "i") { [weak self] in self?.main.model.inboxOpen.toggle() })
         menu.addItem(.separator())
         for (i, b) in Store.shared.boards.enumerated() {
-            let item = MenuAction(b.name, key: i < 9 ? "\(i + 1)" : "") { ctl.switchBoard(b.id) }
+            let item = MenuAction(b.name, key: i < 9 ? "\(i + 1)" : "") { ctl.switchBoard(b.id) }.withMods([.command, .control])
             item.state = b.id == Store.shared.currentBoardID ? .on : .off
             let a = main.model.activity(on: b)
             if a.waiting > 0 { item.badge = NSMenuItemBadge(count: a.waiting) }
@@ -267,7 +301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             menu.addItem(item)
         }
         menu.addItem(.separator())
-        menu.addItem(MenuAction("Add Board…") { [weak self] in self?.main.model.addBoard() })
+        menu.addItem(MenuAction("Add Workspace…") { [weak self] in self?.main.model.addBoard() })
     }
 
     /// Symlinks the bundled helper to /usr/local/bin/pitwall (asks for permission via osascript).

@@ -5,33 +5,101 @@ import AppKit
 struct InboxView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var approvals = ApprovalCenter.shared
+    @ObservedObject var chats = HarnessSessions.shared
     private var selection: String? { model.inboxSelection }
 
-    enum ItemKind { case approval(ApprovalCenter.Pending), waiting, done, error }
+    enum ItemKind {
+        case approval(ApprovalCenter.Pending)
+        /// A harness chat's tool approval.
+        case chatAsk(HarnessSession, PermissionAsk)
+        case waiting, done, error
+    }
+    /// Where an item lives: a tile on the canvas or a harness chat.
+    enum Target { case tile(String), chat(board: String, session: String) }
     struct Item: Identifiable {
         let id: String
         let kind: ItemKind
-        let tile: Tile
+        let title: String
+        let since: Date
+        let message: String?
         let board: Board
+        let target: Target
     }
 
     static func items(model: AppModel) -> [Item] {
         var out: [Item] = []
         for p in ApprovalCenter.shared.pending {
-            if let (b, t) = model.store.findTile(p.tileID) { out.append(Item(id: "a-" + p.id, kind: .approval(p), tile: t, board: b)) }
+            if let (b, t) = model.store.findTile(p.tileID) { out.append(tileItem("a-" + p.id, .approval(p), t, b)) }
         }
         let pendingTiles = Set(ApprovalCenter.shared.pending.map(\.tileID))
         for b in model.store.boards {
             for t in b.tiles where t.kind != .subagent && !pendingTiles.contains(t.id) {
                 switch t.state {
-                case .waiting: out.append(Item(id: "w-" + t.id, kind: .waiting, tile: t, board: b))
-                case .error: out.append(Item(id: "e-" + t.id, kind: .error, tile: t, board: b))
-                case .done: out.append(Item(id: "d-" + t.id, kind: .done, tile: t, board: b))
+                case .waiting: out.append(tileItem("w-" + t.id, .waiting, t, b))
+                case .error: out.append(tileItem("e-" + t.id, .error, t, b))
+                case .done: out.append(tileItem("d-" + t.id, .done, t, b))
                 default: break
                 }
             }
+            out += chatItems(b, model: model)
+        }
+        // Approvals first, then questions, errors, finished; stable within each.
+        func rank(_ k: ItemKind) -> Int {
+            switch k { case .approval, .chatAsk: 0; case .waiting: 1; case .error: 2; case .done: 3 }
+        }
+        return out.enumerated().sorted { (rank($0.element.kind), $0.offset) < (rank($1.element.kind), $1.offset) }.map(\.element)
+    }
+
+    private static func tileItem(_ id: String, _ k: ItemKind, _ t: Tile, _ b: Board) -> Item {
+        Item(id: id, kind: k, title: t.displayName, since: t.stateSince, message: t.statusMessage, board: b, target: .tile(t.id))
+    }
+
+    private static func chatItems(_ b: Board, model: AppModel) -> [Item] {
+        guard let h = b.harness else { return [] }
+        var out: [Item] = []
+        // The chat on screen doesn't need a reminder.
+        let open = b.id == model.store.currentBoardID && b.currentMode == .harness && NSApp.isActive
+            ? h.selectedSessionID : nil
+        for r in h.sessions {
+            let agent = h.agent(r.agentID)?.name
+            let title = agent.map { "\($0) · \(r.displayTitle)" } ?? r.displayTitle
+            let target = Target.chat(board: b.id, session: r.id)
+            let live = HarnessSessions.shared.existing(r.id)
+            let asks = live?.items.compactMap { i -> PermissionAsk? in if case .ask(let a) = i.kind, a.answer == nil { return a }; return nil } ?? []
+            if !asks.isEmpty, let live {
+                for a in asks {
+                    out.append(Item(id: "c-" + r.id + "-" + a.requestID, kind: .chatAsk(live, a), title: title, since: r.lastActiveAt,
+                                    message: nil, board: b, target: target))
+                }
+                continue
+            }
+            guard r.id != open else { continue }
+            switch r.state {
+            case .waiting: out.append(Item(id: "cw-" + r.id, kind: .waiting, title: title, since: r.lastActiveAt, message: r.preview, board: b, target: target))
+            case .error: out.append(Item(id: "ce-" + r.id, kind: .error, title: title, since: r.lastActiveAt, message: r.preview, board: b, target: target))
+            case .done: out.append(Item(id: "cd-" + r.id, kind: .done, title: title, since: r.lastActiveAt, message: r.preview, board: b, target: target))
+            default: break
+            }
         }
         return out
+    }
+
+    static func go(_ item: Item, model: AppModel) {
+        switch item.target {
+        case .tile(let id): model.goTo(tileID: id)
+        case .chat(let board, let session): model.openChat(board: board, session: session)
+        }
+    }
+
+    static func markSeen(_ item: Item, model: AppModel) {
+        switch item.target {
+        case .tile(let id): model.controller?.setState(id, .idle)
+        case .chat(let board, let session):
+            model.store.update(board) { b in
+                guard let i = b.harness?.sessions.firstIndex(where: { $0.id == session }) else { return }
+                b.harness!.sessions[i].state = .idle
+            }
+        }
     }
 
     var body: some View {
@@ -94,17 +162,27 @@ struct InboxView: View {
         switch e.keyCode {
         case 125: model.inboxSelection = ids.isEmpty ? nil : ids[min(i + 1, ids.count - 1)]; return true   // ↓
         case 126: model.inboxSelection = ids.isEmpty ? nil : ids[max(i - 1, 0)]; return true               // ↑
-        case 36: if let it = list.first(where: { $0.id == model.inboxSelection }) { model.goTo(tileID: it.tile.id) }; return true // ↩
+        case 36: if let it = list.first(where: { $0.id == model.inboxSelection }) { go(it, model: model) }; return true // ↩
         case 53: model.inboxOpen = false; return true                                                      // esc
         default: break
         }
         guard e.modifierFlags.isDisjoint(with: [.command, .control, .option]),
               let c = e.charactersIgnoringModifiers?.lowercased(), c == "a" || c == "d",
-              let it = list.first(where: { $0.id == model.inboxSelection }), case .approval(let p) = it.kind else { return false }
+              let it = list.first(where: { $0.id == model.inboxSelection }) else { return false }
+        let shift = e.modifierFlags.contains(.shift)
         let next = list.firstIndex { $0.id == it.id }.flatMap { list.indices.contains($0 + 1) ? list[$0 + 1].id : nil }
-        if c == "d" { ApprovalCenter.shared.decide(p.id, .deny) }
-        else if e.modifierFlags.contains(.shift) && p.canAlwaysAllow { ApprovalCenter.shared.decide(p.id, .allowAlways) }
-        else { ApprovalCenter.shared.decide(p.id, .allow) }
+        switch it.kind {
+        case .approval(let p):
+            if c == "d" { ApprovalCenter.shared.decide(p.id, .deny) }
+            else if shift && p.canAlwaysAllow { ApprovalCenter.shared.decide(p.id, .allowAlways) }
+            else { ApprovalCenter.shared.decide(p.id, .allow) }
+        case .chatAsk(let s, let a):
+            // A question needs its choices; A/D don't make sense for it.
+            if a.isQuestion { return false }
+            s.answer(a.requestID, c == "d" ? .deny : shift && a.canAlways ? .allowAlways : .allow)
+        default:
+            return false
+        }
         model.inboxSelection = next
         return true
     }
@@ -119,9 +197,9 @@ private struct InboxRow: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Circle().fill(color).frame(width: 8, height: 8)
-                Text(item.tile.displayName).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                Text(item.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                 Spacer()
-                Text(item.tile.stateSince.elapsedShort).font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary)
+                Text(item.since.elapsedShort).font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary)
             }
             HStack(spacing: 6) {
                 RoundedRectangle(cornerRadius: 3).fill(Color(ns: Theme.boardColors[item.board.colorIndex % Theme.boardColors.count])).frame(width: 8, height: 8)
@@ -138,20 +216,50 @@ private struct InboxRow: View {
                     .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
                 if let d = p.detail { Text(d).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2) }
                 HStack(spacing: 6) {
-                    InboxButton(title: "Allow", style: .accent) { ApprovalCenter.shared.decide(p.id, .allow) }
-                    if p.canAlwaysAllow { InboxButton(title: "Always", style: .plain) { ApprovalCenter.shared.decide(p.id, .allowAlways) } }
-                    InboxButton(title: "Deny", style: .plain) { ApprovalCenter.shared.decide(p.id, .deny) }
-                    InboxButton(title: "Go to", style: .plain) { model.goTo(tileID: item.tile.id) }
+                    Button("Go to") { InboxView.go(item, model: model) }.buttonStyle(.action(.secondary))
+                    Spacer(minLength: 0)
+                    Button("Deny") { ApprovalCenter.shared.decide(p.id, .deny) }.buttonStyle(.action(.destructive))
+                    if p.canAlwaysAllow {
+                        Button("Always allow") { ApprovalCenter.shared.decide(p.id, .allowAlways) }.buttonStyle(.action(.secondary))
+                    }
+                    Button("Allow") { ApprovalCenter.shared.decide(p.id, .allow) }.buttonStyle(.action(.primary))
+                }
+            case .chatAsk(_, let a) where a.isQuestion:
+                Text(a.summary).font(.system(size: 12)).lineLimit(3)
+                if let opts = a.questions?.first?.options, !opts.isEmpty {
+                    Text(opts.map(\.label).joined(separator: " · ")).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
+                }
+                HStack(spacing: 6) {
+                    Spacer(minLength: 0)
+                    Button("Answer") { InboxView.go(item, model: model) }.buttonStyle(.action(.primary))
+                }
+            case .chatAsk(let s, let a):
+                Text(a.summary)
+                    .font(.system(size: 12, design: .monospaced))
+                    .lineLimit(4)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
+                if let d = a.detail, d != a.summary { Text(d).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2) }
+                HStack(spacing: 6) {
+                    Button("Go to") { InboxView.go(item, model: model) }.buttonStyle(.action(.secondary))
+                    Spacer(minLength: 0)
+                    Button("Deny") { s.answer(a.requestID, .deny) }.buttonStyle(.action(.destructive))
+                    if a.canAlways {
+                        Button("Always allow") { s.answer(a.requestID, .allowAlways) }.buttonStyle(.action(.secondary))
+                    }
+                    Button("Allow") { s.answer(a.requestID, .allow) }.buttonStyle(.action(.primary))
                 }
             default:
-                if let m = item.tile.statusMessage, !m.isEmpty {
+                if let m = item.message, !m.isEmpty {
                     Text(m).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(3)
                 }
                 HStack(spacing: 6) {
-                    InboxButton(title: "Go to", style: .primary) { model.goTo(tileID: item.tile.id) }
+                    Spacer(minLength: 0)
                     if case .done = item.kind {
-                        InboxButton(title: "Mark seen", style: .plain) { model.controller?.setState(item.tile.id, .idle) }
+                        Button("Mark seen") { InboxView.markSeen(item, model: model) }.buttonStyle(.action(.secondary))
                     }
+                    Button("Go to") { InboxView.go(item, model: model) }.buttonStyle(.action(.primary))
                 }
             }
         }
@@ -165,7 +273,7 @@ private struct InboxRow: View {
 
     private var color: Color {
         switch item.kind {
-        case .approval, .waiting: return Color(ns: Theme.amber)
+        case .approval, .chatAsk, .waiting: return Color(ns: Theme.amber)
         case .done: return Color(ns: Theme.blue)
         case .error: return Color(ns: Theme.red)
         }
@@ -174,28 +282,11 @@ private struct InboxRow: View {
     private var label: String {
         switch item.kind {
         case .approval(let p): return "Wants to use \(p.tool)"
+        case .chatAsk(_, let a): return a.isQuestion ? "Has a question" : "Wants to use \(a.tool)"
         case .waiting: return "Needs you"
         case .done: return "Finished"
         case .error: return "Error"
         }
-    }
-}
-
-private struct InboxButton: View {
-    enum Style { case accent, primary, plain }
-    let title: String
-    let style: Style
-    let action: () -> Void
-    var body: some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 12, weight: style == .plain ? .medium : .semibold))
-                .padding(.horizontal, 12).frame(height: 28)
-                .foregroundStyle(style == .accent ? Color(red: 0.1, green: 0.07, blue: 0.02) : (style == .primary ? Color(nsColor: .windowBackgroundColor) : .primary))
-                .background(Capsule().fill(style == .accent ? Color(ns: Theme.amber) : (style == .primary ? Color.primary : Color.primary.opacity(0.08))))
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
     }
 }
 

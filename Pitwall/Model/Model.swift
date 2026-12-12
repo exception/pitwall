@@ -97,6 +97,8 @@ struct Tile: Codable, Identifiable, Equatable {
     /// and what the agent planned to do next. The agent is woken when it ends.
     var waitLabel: String?
     var waitNote: String?
+    /// Started by (or for) a harness chat: its id. Results go back to that chat.
+    var delegatedBy: String?
     /// Run tiles: the run's repo (owner/name) when it isn't the cwd's; target is the run id.
     var runRepo: String?
     /// Remote Control host terminals: how new sessions get their folder
@@ -235,6 +237,12 @@ struct Board: Codable, Identifiable, Equatable {
     var viewport = Viewport()
     /// Named arrangements of this board's tiles.
     var layouts: [SavedLayout]?
+    /// Harness or Code, remembered per workspace. nil (older boards) = Code.
+    var mode: WorkspaceMode?
+    /// The workspace's harness agents and their sessions.
+    var harness: HarnessData?
+
+    var currentMode: WorkspaceMode { mode ?? .code }
 
     func tile(_ id: String) -> Tile? { tiles.first { $0.id == id } }
     func members(of frameID: String) -> [Tile] { tiles.filter { $0.frameGroupID == frameID } }

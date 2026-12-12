@@ -33,7 +33,7 @@ extension Notification.Name {
 
 struct SettingsView: View {
     enum Section: String, CaseIterable, Identifiable {
-        case appearance, canvas, agents, notifications, terminal
+        case appearance, canvas, agents, notifications, away, terminal
         var id: String { rawValue }
         var title: String {
             switch self {
@@ -41,6 +41,7 @@ struct SettingsView: View {
             case .canvas: return "Canvas & Motion"
             case .agents: return "Agents"
             case .notifications: return "Notifications"
+            case .away: return "Away"
             case .terminal: return "Terminal"
             }
         }
@@ -50,6 +51,7 @@ struct SettingsView: View {
             case .canvas: return "square.grid.3x3.fill"
             case .agents: return "sparkle"
             case .notifications: return "bell.badge.fill"
+            case .away: return "antenna.radiowaves.left.and.right"
             case .terminal: return "terminal.fill"
             }
         }
@@ -59,6 +61,7 @@ struct SettingsView: View {
             case .canvas: return Color(red: 0.15, green: 0.46, blue: 0.92)
             case .agents: return Color(ns: Theme.amber)
             case .notifications: return Color(red: 0.89, green: 0.27, blue: 0.33)
+            case .away: return Color(red: 0.16, green: 0.62, blue: 0.56)
             case .terminal: return Color(white: 0.25)
             }
         }
@@ -131,6 +134,7 @@ struct SettingsView: View {
         case .canvas: canvas
         case .agents: agents
         case .notifications: notifications
+        case .away: AwaySettings(prefs: prefs)
         case .terminal: terminal
         }
     }
@@ -207,6 +211,15 @@ struct SettingsView: View {
                 }
             }
             Card {
+                Text("Chats").font(.system(size: 13, weight: .semibold))
+                Text("What new Harness chats start on. An agent's own defaults, and each chat's picker, win over these.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                ForEach(EngineKind.allCases) { e in
+                    Divider()
+                    ChatDefaultRow(engine: e, prefs: prefs)
+                }
+            }
+            Card {
                 Row("New worktree by default", "Each new agent works on its own branch in .worktrees/.") { Toggle("", isOn: $prefs.worktreeByDefault).labelsHidden().toggleStyle(.switch) }
                 Divider()
                 Row("Detect blocking prompts", "Read an agent's screen for questions like folder trust, even without hooks.") { Toggle("", isOn: $prefs.detectPrompts).labelsHidden().toggleStyle(.switch) }
@@ -215,9 +228,9 @@ struct SettingsView: View {
                 Divider()
                 Row("Sub-agent tiles", "Show Claude's sub-agents as small linked tiles.") { Toggle("", isOn: $prefs.showSubagents).labelsHidden().toggleStyle(.switch) }
                 Divider()
-                Row("Agents can open portals", "Let agents start or reach an agent on another board (another repo) with open_portal. You can always open one from a tile's menu.") { Toggle("", isOn: $prefs.agentPortals).labelsHidden().toggleStyle(.switch) }
+                Row("Agents can open portals", "Let agents start or reach an agent in another workspace (another repo) with open_portal. You can always open one from a tile's menu.") { Toggle("", isOn: $prefs.agentPortals).labelsHidden().toggleStyle(.switch) }
                 Divider()
-                Row("Show spend", "What each agent has cost so far, on its tile and in the board's total.") { Toggle("", isOn: $prefs.showCost).labelsHidden().toggleStyle(.switch) }
+                Row("Show spend", "What each agent has cost so far, on its tile and in the workspace's total.") { Toggle("", isOn: $prefs.showCost).labelsHidden().toggleStyle(.switch) }
             }
         }
     }
@@ -286,7 +299,7 @@ struct SettingsView: View {
 
 // MARK: - Building blocks
 
-private struct Card<Content: View>: View {
+struct Card<Content: View>: View {
     @ViewBuilder var content: Content
     var body: some View {
         VStack(alignment: .leading, spacing: 12) { content }
@@ -297,7 +310,7 @@ private struct Card<Content: View>: View {
     }
 }
 
-private struct Row<Control: View>: View {
+struct Row<Control: View>: View {
     let title: String
     var subtitle: String?
     var symbol: String?
@@ -474,5 +487,44 @@ private struct TerminalPreview: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 10).fill(Color(ns: Theme.terminalBG)))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.08)))
+    }
+}
+
+/// One engine's default model and effort for new chats.
+private struct ChatDefaultRow: View {
+    let engine: EngineKind
+    @ObservedObject var prefs: Prefs
+
+    var body: some View {
+        let e = HarnessSessions.engine(engine)
+        let key = engine.rawValue
+        let model = prefs.chatModels[key]
+        let current = e.models.first { $0.id == model }
+        let efforts = e.efforts(for: model)
+        let effort = prefs.chatEfforts[key]
+        let level = effort.flatMap { id in efforts.firstIndex { $0.id == id } }.map { $0 + 1 }
+        HStack {
+            Text(engine.label).font(.system(size: 13))
+            Spacer()
+            PickerPill {
+                Text(current?.label ?? (model ?? "Engine default"))
+                if let level { EffortMeter(level: level, of: efforts.count) }
+            } content: { close in
+                VStack(alignment: .leading, spacing: 0) {
+                    ModelPicker(engine: e, model: model, effort: effort, resolved: nil, busy: false,
+                                setModel: { prefs.chatModels[key] = $0 }, setEffort: { prefs.chatEfforts[key] = $0 }, close: close)
+                    if model != nil || effort != nil {
+                        Divider()
+                        Button("Use the engine's default") {
+                            prefs.chatModels[key] = nil
+                            prefs.chatEfforts[key] = nil
+                            close()
+                        }
+                        .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Color(ns: Theme.blue))
+                        .padding(12)
+                    }
+                }
+            }
+        }
     }
 }

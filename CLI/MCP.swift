@@ -10,7 +10,37 @@ final class MCPServer {
         let handler: ([String: Any]) throws -> String
     }
 
+    /// A harness chat gets the canvas tools that make sense without a tile of
+    /// its own, plus start_agent to hand work to wall agents.
+    private static let chatTools: Set<String> = [
+        "start_agent", "list_tiles", "list_boards", "list_links", "send_message", "read_tile", "open",
+        "open_terminal", "watch_command", "wait_for", "follow_pr", "search_terminals", "close_tile",
+    ]
+
+    private var visibleTools: [Tool] {
+        Control.chatID == nil ? tools.filter { $0.name != "start_agent" } : tools.filter { Self.chatTools.contains($0.name) }
+    }
+
+    private static let tileInstructions = "Pitwall is the infinite canvas this agent's terminal lives on. Use set_status to keep the user informed, open to show files or dev servers, open_terminal to start helpers, watch_command to run tests or builds you want the user to see, and follow_pr to track CI on your pull request. To work with another repo, use list_boards and open_portal. To wait on CI, a deploy or a rollout, call wait_for and end your turn: Pitwall wakes you with the result, so never block on gh run watch, sleep or polling loops."
+
+    private static let chatInstructions = "You are a Pitwall harness agent. Pitwall also has a canvas (the wall) of terminals and agents. To hand off a substantial, separable piece of work, call start_agent: it starts a Claude Code or Codex agent on the wall, in its own git worktree by default, and Pitwall sends you its result as a new message when it finishes a turn. Then end your turn instead of polling. Talk to agents you started with send_message, check them with list_links and read_tile. Use open to show the user files or dev servers on the wall, and wait_for for CI, deploys or rollouts (end your turn; the result comes back as a message)."
+
     private lazy var tools: [Tool] = [
+        Tool(name: "start_agent",
+             description: "Start an agent on the Pitwall wall to do a task in parallel: Claude Code or Codex, in a fresh git worktree of the repo by default. It works on its own; when it finishes a turn (or fails), Pitwall sends you its status and the end of its output as a new message, so end your turn after starting it. Reply or give it more work with send_message. Returns the tile id.",
+             schema: ["type": "object", "properties": [
+                "task": ["type": "string", "description": "The complete task: what to do, where, and what done looks like. The agent doesn't see this conversation."],
+                "agent": ["type": "string", "enum": ["claude", "codex"], "description": "Which agent (default claude)."],
+                "cwd": ["type": "string", "description": "Repository or folder (absolute). Defaults to this chat's folder."],
+                "worktree": ["type": "boolean", "description": "Work in its own git worktree and branch (default true). Use false only for read-only tasks."],
+             ], "required": ["task"]]) { a in
+            var args: [String: String] = ["task": a["task"] as? String ?? "",
+                                          "cwd": a["cwd"] as? String ?? FileManager.default.currentDirectoryPath,
+                                          "agent": a["agent"] as? String ?? "claude"]
+            args["worktree"] = (a["worktree"] as? Bool ?? true) ? "1" : "0"
+            let id = try self.call("agent.new", args: args)
+            return "Started wall agent in tile \(id). Pitwall sends you its result when it finishes a turn; end your turn now instead of polling."
+        },
         Tool(name: "list_tiles",
              description: "List the tiles on the Pitwall canvas board this agent runs in (or another board): id, kind, title, cwd, agent status, branch.",
              schema: ["type": "object", "properties": [
@@ -173,18 +203,18 @@ final class MCPServer {
                     "protocolVersion": (params["protocolVersion"] as? String) ?? "2025-06-18",
                     "capabilities": ["tools": [:]],
                     "serverInfo": ["name": "pitwall", "version": "0.1.0"],
-                    "instructions": "Pitwall is the infinite canvas this agent's terminal lives on. Use set_status to keep the user informed, open to show files or dev servers, open_terminal to start helpers, watch_command to run tests or builds you want the user to see, and follow_pr to track CI on your pull request. To work with another repo, use list_boards and open_portal. To wait on CI, a deploy or a rollout, call wait_for and end your turn: Pitwall wakes you with the result, so never block on gh run watch, sleep or polling loops.",
+                    "instructions": Control.chatID == nil ? Self.tileInstructions : Self.chatInstructions,
                 ])
             case "ping":
                 respond(id, result: [:])
             case "tools/list":
-                respond(id, result: ["tools": tools.map {
+                respond(id, result: ["tools": visibleTools.map {
                     ["name": $0.name, "description": $0.description, "inputSchema": $0.schema]
                 }])
             case "tools/call":
                 let name = params["name"] as? String ?? ""
                 let args = params["arguments"] as? [String: Any] ?? [:]
-                guard let tool = tools.first(where: { $0.name == name }) else {
+                guard let tool = visibleTools.first(where: { $0.name == name }) else {
                     respond(id, error: (-32602, "unknown tool \(name)")); continue
                 }
                 do {

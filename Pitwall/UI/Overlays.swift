@@ -9,11 +9,7 @@ struct SidebarView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Spacer()
-                SidebarToggle(model: model)
-            }
-            .frame(height: 18) // traffic lights live on the left
+            Color.clear.frame(height: 18) // the title bar row: traffic lights and the mode switch
             VStack(alignment: .leading, spacing: 2) {
                 ForEach(model.store.boards) { b in
                     BoardRow(board: b, selected: b.id == model.store.currentBoardID, activity: model.activity(on: b), portalTo: model.portalPeers(of: b)) {
@@ -22,14 +18,14 @@ struct SidebarView: View {
                     .contextMenu {
                         Button("Rename…") { renameBoard(b) }
                         if model.store.boards.count > 1 {
-                            Button("Remove board") { model.controller?.removeBoard(b.id) }
+                            Button("Remove workspace") { model.controller?.removeBoard(b.id) }
                         }
                     }
                 }
                 Button(action: model.addBoard) {
                     HStack(spacing: 10) {
                         Image(systemName: "plus").frame(width: 22, height: 22)
-                        Text("Add board…")
+                        Text("Add workspace…")
                         Spacer()
                     }
                     .padding(.horizontal, 10).padding(.vertical, 6)
@@ -37,10 +33,10 @@ struct SidebarView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("Add a board for a project folder (⇧⌘O)")
+                .help("Add a workspace for a project folder (⇧⌘O)")
             }
             Divider().padding(.horizontal, 8)
-            Text("On this board")
+            Text("In this workspace")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 10)
@@ -70,7 +66,7 @@ struct SidebarView: View {
 
     private func renameBoard(_ b: Board) {
         let alert = NSAlert()
-        alert.messageText = "Rename board"
+        alert.messageText = "Rename workspace"
         let field = NSTextField(string: b.name)
         field.frame = NSRect(x: 0, y: 0, width: 260, height: 24)
         alert.accessoryView = field
@@ -139,7 +135,9 @@ struct BoardRow: View {
         HStack(spacing: 2) {
             Image(systemName: symbol).font(.system(size: 9, weight: .heavy))
             Text("\(n)").font(.system(size: 11, weight: .bold).monospacedDigit())
+                .contentTransition(.numericText(value: Double(n)))
         }
+        .animation(Motion.when(.spring(duration: 0.3, bounce: 0.2)), value: n)
         .foregroundStyle(Color(ns: c))
         .padding(.horizontal, 6)
         .frame(minHeight: 18)
@@ -149,6 +147,8 @@ struct BoardRow: View {
     private func count(_ n: Int, _ c: NSColor, text: Color) -> some View {
         Text("\(n)")
             .font(.system(size: 11, weight: .bold).monospacedDigit())
+            .contentTransition(.numericText(value: Double(n)))
+            .animation(Motion.when(.spring(duration: 0.3, bounce: 0.2)), value: n)
             .foregroundStyle(text)
             .padding(.horizontal, n > 9 ? 5 : 0)
             .frame(minWidth: 18, minHeight: 18)
@@ -223,22 +223,17 @@ struct WorktreeButton: View {
     }
 }
 
-struct SidebarToggle: View {
+// MARK: - Title bar row
+
+/// Right of the traffic lights in both modes. It never moves when the mode changes.
+struct ModeBar: View {
     @ObservedObject var model: AppModel
-    @State private var hover = false
+
     var body: some View {
-        Button { model.sidebarVisible.toggle() } label: {
-            Image(systemName: "sidebar.left")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(hover ? .primary : .secondary)
-                .frame(width: 28, height: 24)
-                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.primary.opacity(hover ? 0.08 : 0)))
-                .contentShape(Rectangle())
+        HStack(spacing: 6) {
+            ModeSwitch(model: model).frame(width: 148)
         }
-        .buttonStyle(.plain)
-        .onHover { hover = $0 }
-        .help(model.sidebarVisible ? "Hide sidebar (⌃⌘S)" : "Show sidebar (⌃⌘S)")
-        .accessibilityLabel(model.sidebarVisible ? "Hide sidebar" : "Show sidebar")
+        .frame(height: 26)
     }
 }
 
@@ -250,10 +245,6 @@ struct ToolbarPill: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            if !model.sidebarVisible {
-                SidebarToggle(model: model)
-                Divider().frame(height: 16)
-            }
             Text(model.board.name).fontWeight(.semibold)
             let agents = model.board.tiles.filter { $0.kind == .agent }.count
             if agents > 0 { Text("· \(agents) agent\(agents == 1 ? "" : "s")").foregroundStyle(.secondary) }
@@ -719,6 +710,12 @@ struct ToastStack: View {
             ForEach(model.toasts) { t in ToastView(toast: t, model: model) }
         }
         .frame(width: 310, alignment: .topTrailing)
+        // In Harness mode, stay clear of the loadout column.
+        .padding(.trailing, model.board.currentMode == .harness && model.loadoutOpen && model.selectedSession != nil ? 300 : 0)
+        .animation(.snappy, value: model.loadoutOpen)
+        // The open Inbox already lists them, in the same corner.
+        .opacity(model.inboxOpen ? 0 : 1)
+        .allowsHitTesting(!model.inboxOpen)
         .animation(.spring(response: 0.3, dampingFraction: 0.85), value: model.toasts)
     }
 }
@@ -728,6 +725,10 @@ struct ToastView: View {
     @ObservedObject var model: AppModel
 
     var isPermission: Bool {
+        if let sid = toast.chatSessionID {
+            // Allow/Deny buttons only for permission asks; a question opens the chat.
+            return HarnessSessions.shared.existing(sid)?.openAsks.contains { !$0.isQuestion } == true
+        }
         if let id = toast.tileID, ApprovalCenter.shared.pending(for: id) != nil { return true }
         return toast.body.localizedCaseInsensitiveContains("permission")
     }
@@ -742,16 +743,19 @@ struct ToastView: View {
                     .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Dismiss")
             }
             Text(toast.body).foregroundStyle(.secondary).lineLimit(3)
-            if toast.tileID != nil {
+            if toast.tileID != nil || toast.chatSessionID != nil {
                 HStack(spacing: 6) {
-                    if isPermission {
-                        ToastButton(title: "Approve", primary: true, accent: true) { model.answer(toast, allow: true) }
-                        ToastButton(title: "Deny", primary: false) { model.answer(toast, allow: false) }
-                    }
                     if toast.portalID != nil {
-                        ToastButton(title: "Jump", primary: true, accent: true) { model.jump(toast) }
+                        Spacer(minLength: 0)
+                        Button("Jump") { model.jump(toast) }.buttonStyle(.action(.primary))
+                    } else if isPermission {
+                        Button("Go to") { model.goTo(toast) }.buttonStyle(.action(.secondary))
+                        Spacer(minLength: 0)
+                        Button("Deny") { model.answer(toast, allow: false) }.buttonStyle(.action(.destructive))
+                        Button("Allow") { model.answer(toast, allow: true) }.buttonStyle(.action(.primary))
                     } else {
-                        ToastButton(title: "Go to", primary: !isPermission, accent: !isPermission && toast.kind == .attention) { model.goTo(toast) }
+                        Spacer(minLength: 0)
+                        Button("Go to") { model.goTo(toast) }.buttonStyle(.action(.primary))
                     }
                 }
             }
@@ -768,24 +772,6 @@ struct ToastView: View {
         case .error: return Color(ns: Theme.red)
         case .info: return Color(ns: Theme.blue)
         }
-    }
-}
-
-struct ToastButton: View {
-    let title: String
-    let primary: Bool
-    var accent = false
-    let action: () -> Void
-    var body: some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 12, weight: primary ? .semibold : .medium))
-                .frame(maxWidth: .infinity, minHeight: 30)
-                .foregroundStyle(accent ? Color(red: 0.10, green: 0.07, blue: 0.02) : (primary ? Color(nsColor: .windowBackgroundColor) : Color.primary))
-                .background(Capsule().fill(accent ? Color(ns: Theme.amber) : (primary ? Color.primary : Color.primary.opacity(0.08))))
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
     }
 }
 

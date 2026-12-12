@@ -45,6 +45,21 @@ final class Prefs: ObservableObject {
     @Published var detectPrompts: Bool { didSet { d.set(detectPrompts, forKey: "detectPrompts") } }
     @Published var imageGallery: Bool { didSet { d.set(imageGallery, forKey: "imageGallery") } }
 
+    // MARK: Harness
+    /// Default model and effort for new chats, by engine ("claude", "codex"). Missing = the engine's own.
+    @Published var chatModels: [String: String] { didSet { d.set(chatModels, forKey: "chatModels") } }
+    @Published var chatEfforts: [String: String] { didSet { d.set(chatEfforts, forKey: "chatEfforts") } }
+
+    // MARK: Away
+    /// Away turned on by hand: requests go to the phone at once.
+    @Published var awayManual: Bool { didSet { d.set(awayManual, forKey: "awayManual") } }
+    /// No input for this long counts as away.
+    @Published var awayIdleMinutes: Double { didSet { d.set(awayIdleMinutes, forKey: "awayIdleMinutes") } }
+    /// A request unanswered this long goes to the phone even if you're here.
+    @Published var awayUnansweredMinutes: Double { didSet { d.set(awayUnansweredMinutes, forKey: "awayUnansweredMinutes") } }
+    /// "Finished" messages for chats and wall agents while away.
+    @Published var awayDoneNotices: Bool { didSet { d.set(awayDoneNotices, forKey: "awayDoneNotices") } }
+
     // MARK: Terminal
     @Published var fontFamily: String { didSet { d.set(fontFamily, forKey: "fontFamily"); NotificationCenter.default.post(name: .pitwallTerminalConfig, object: nil) } }
     /// Report the terminal as xterm-256color instead of xterm-ghostty, for
@@ -76,6 +91,12 @@ final class Prefs: ObservableObject {
         fontFamily = d.string(forKey: "fontFamily") ?? ""
         fontSize = d.object(forKey: "fontSize") as? Double ?? 13
         compatTerm = b("compatTerm", false)
+        chatModels = d.dictionary(forKey: "chatModels") as? [String: String] ?? [:]
+        chatEfforts = d.dictionary(forKey: "chatEfforts") as? [String: String] ?? [:]
+        awayManual = b("awayManual", false)
+        awayIdleMinutes = d.object(forKey: "awayIdleMinutes") as? Double ?? 5
+        awayUnansweredMinutes = d.object(forKey: "awayUnansweredMinutes") as? Double ?? 3
+        awayDoneNotices = b("awayDoneNotices", true)
     }
 
     /// Animations are on only if enabled here and macOS Reduce Motion is off.
