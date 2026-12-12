@@ -5,14 +5,20 @@ import AppKit
 extension HarnessSession {
     var canMoveToWall: Bool { record?.engineSessionID != nil }
 
+    /// Remote Control needs Claude Code's interactive mode, which a chat's
+    /// headless engine isn't, so "continue on phone" goes through the terminal.
+    var canContinueOnPhone: Bool { canMoveToWall && engine.kind == .claude && agent?.local == nil }
+
     /// Ends the chat's engine and opens the conversation in a terminal tile.
-    func moveToWall() {
+    /// `remote`: with Remote Control on, so it also shows in the Claude app.
+    func moveToWall(remote: Bool = false) {
         guard let r = record, let sid = r.engineSessionID, let model = AppModel.current, let c = model.controller else { return }
-        let command: String
+        var command: String
         switch engine.kind {
         case .claude: command = ClaudeIntegration.resumeCommand(launchedWith: nil, session: sid, transcript: nil)
         case .codex: command = "codex resume " + shellQuote(sid)
         }
+        if remote, engine.kind == .claude { command += " --remote-control " + shellQuote(r.displayTitle) }
         // The chat's engine stops; the next message here resumes it again.
         let id = self.id
         DispatchQueue.global().async { Sessions.kill(id) }
@@ -28,7 +34,9 @@ extension HarnessSession {
             c.hookedTiles.insert(t.id)
         }
         let tid = c.addTile(t)
-        append(ChatItem(id: "moved-\(tid)", kind: .divider("Moved to the wall as a terminal · sending here picks it back up")))
+        append(ChatItem(id: "moved-\(tid)", kind: .divider(remote
+            ? "On your phone through Remote Control (a terminal on the wall) · sending here picks it back up"
+            : "Moved to the wall as a terminal · sending here picks it back up")))
         updateRecord { $0.movedToTile = tid }
     }
 

@@ -408,6 +408,25 @@ final class ControlServer {
                 var out: [String: [String]] = [:]
                 for (i, q) in qs.enumerated() where i < parts.count { out[q.id] = parts[i].components(separatedBy: "|") }
                 s.answerQuestions(ask.requestID, out)
+            case "keys":
+                // Tests: key events into whatever has focus in this window (the composer, say).
+                guard let w = ctl.canvas.window else { return fail("no window") }
+                for ch in text {
+                    for type in [NSEvent.EventType.keyDown, .keyUp] {
+                        if let e = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                    windowNumber: w.windowNumber, context: nil, characters: String(ch),
+                                                    charactersIgnoringModifiers: String(ch), isARepeat: false, keyCode: 0) { w.sendEvent(e) }
+                    }
+                }
+            case "deletechat":
+                // Tests: what "Delete Chat…" does once confirmed (the open chat, or an id).
+                guard let id = text.isEmpty ? model.harness.selectedSessionID : text, model.harness.session(id) != nil
+                else { return fail("no such chat") }
+                model.deleteChat(id)
+                return ok(.string(model.harness.selectedSessionID ?? ""))
+            case "chatdraft":
+                guard let r = model.selectedSession?.record else { return fail("no harness session") }
+                return ok(.string(r.draft ?? ""))
             case "chatstate":
                 guard let s = model.selectedSession else { return fail("no harness session") }
                 return ok(.string("\(s.state.rawValue) running=\(s.running) items=\(s.items.count)"))
@@ -595,8 +614,18 @@ final class ControlServer {
                 // 100%, from its top-left; negative y is the header), delivered
                 // through this window only.
                 let p = text.split(separator: " ").map(String.init)
+                // "window <x> <y>": points from the window's top-left (Harness mode has no tiles).
+                if p.count == 3, p[0] == "window", let x = Double(p[1]), let y = Double(p[2]), let w = ctl.canvas.window {
+                    let loc = CGPoint(x: x, y: (w.contentView?.bounds.height ?? 0) - y)
+                    for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                        guard let e = NSEvent.mouseEvent(with: type, location: loc, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                         windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { continue }
+                        w.sendEvent(e)
+                    }
+                    return ok(.string("\(loc.x),\(loc.y)"))
+                }
                 guard p.count == 3, let tv = ctl.tileViews[p[0]], let x = Double(p[1]), let y = Double(p[2]),
-                      let w = ctl.canvas.window else { return fail("ui click <tile> <x> <y>") }
+                      let w = ctl.canvas.window else { return fail("ui click <tile|window> <x> <y>") }
                 let c = tv.content
                 let zoom = c.bounds.width > 0 ? c.bounds.width / max(tv.tile.frame.width, 1) : 1
                 let local = CGPoint(x: x * zoom, y: c.isFlipped ? y * zoom : c.bounds.height - y * zoom)

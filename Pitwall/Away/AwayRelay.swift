@@ -42,6 +42,8 @@ final class AwayRelay: ObservableObject {
     }
 
     private var sent: [String: Sent] = [:]
+    /// Messages about a chat (cards, notices, approvals): a reply to one goes to that chat.
+    var chatRefs: [MessageRef: String] = [:]
     private var tokens: [String: String] = [:]
     private var firstSeen: [String: Date] = [:]
     private var lastStates: [String: AgentState] = [:]
@@ -58,10 +60,8 @@ final class AwayRelay: ObservableObject {
         NotificationCenter.default.addObserver(forName: HarnessSession.finished, object: nil, queue: .main) { [weak self] n in
             guard let self, let s = n.object as? HarnessSession else { return }
             self.computeAway()
-            guard self.away, Prefs.shared.awayDoneNotices, let c = Store.shared.findChat(s.id) else { return }
-            var text = "✓ \(c.agent?.name ?? "Agent") · \(c.chat.displayTitle) finished."
-            if let p = c.chat.preview, !p.isEmpty { text += "\n\n" + String(p.prefix(600)) }
-            for ch in self.readyChannels { ch.send(text, buttons: []) { _ in } }
+            guard self.away, Prefs.shared.awayDoneNotices, Store.shared.findChat(s.id) != nil else { return }
+            self.sendChatNotice(s.id)
         }
         for c in allChannels {
             c.onEvent = { [weak self, weak c] e in
@@ -118,7 +118,7 @@ final class AwayRelay: ObservableObject {
         for (key, _) in open where firstSeen[key] == nil { firstSeen[key] = now }
         // Answered on the Mac (or gone): say so on the phone.
         for (key, s) in sent where open[key] == nil {
-            if !s.resolvedHere { for r in s.refs { channel(r.channel)?.edit(r, text: s.headline + "\n\nAnswered on the Mac.") } }
+            if !s.resolvedHere { for r in s.refs { channel(r.channel)?.edit(r, text: s.headline + "\n\n" + AwayFormat.italic("Answered on the Mac.")) } }
             sent[key] = nil
             tokens[s.token] = nil
         }
@@ -157,24 +157,26 @@ final class AwayRelay: ObservableObject {
                 let relay = live.resolved(\.awayRelay)?.value ?? true
                 for a in live.openAsks {
                     let key = "c:\(r.id):\(a.requestID)"
-                    let head = "\(agent) · \(b.name)"
+                    let place = AwayFormat.literal("\(b.name) · \(r.displayTitle)")
                     if let qs = a.questions {
-                        var text = "❓ " + head + "\n"
+                        let head = "❓ " + AwayFormat.bold("\(agent) asks") + "\n" + place
+                        var text = head + "\n\n"
                         var buttons: [[ChannelButton]] = []
                         if qs.count == 1, let q = qs.first {
-                            text += q.text + (q.allowsOther ? "\n\nTap a choice, or reply to this message to answer in words." : "")
+                            text += AwayFormat.literal(q.text)
+                            if q.allowsOther { text += "\n\n" + AwayFormat.italic("Tap a choice, or reply to this message to answer in your own words.") }
                             buttons = q.options.enumerated().map { [ChannelButton(label: $0.element.label, data: "T:o\($0.offset)")] }
                         } else {
-                            text += qs.map { "• " + $0.text }.joined(separator: "\n") + "\n\nSeveral questions: answer them on the Mac."
+                            text += qs.map { "• " + AwayFormat.literal($0.text) }.joined(separator: "\n")
+                                + "\n\n" + AwayFormat.italic("Several questions: answer them on the Mac.")
                         }
                         out[key] = Request(target: .chat(board: b.id, session: r.id, request: a.requestID, questions: qs),
-                                           text: text, headline: "❓ " + head, buttons: buttons, relay: relay)
+                                           text: text, headline: head, buttons: buttons, relay: relay)
                     } else {
-                        let what = Self.describe(tool: a.tool, summary: a.summary)
+                        let head = Self.approvalHead(agent: agent, place: place, tool: a.tool, summary: a.summary)
                         out[key] = Request(target: .chat(board: b.id, session: r.id, request: a.requestID, questions: nil),
-                                           text: "🔐 \(head)\n\(what)\n\nAllow once or deny. Always allow stays on the Mac.",
-                                           headline: "🔐 \(head)\n\(what)",
-                                           buttons: [[ChannelButton(label: "Allow once", data: "T:a"), ChannelButton(label: "Deny", data: "T:d")]],
+                                           text: head, headline: head,
+                                           buttons: Self.approvalButtons(always: a.canAlways, chat: r.id),
                                            relay: relay)
                     }
                 }
@@ -182,28 +184,38 @@ final class AwayRelay: ObservableObject {
         }
         for p in ApprovalCenter.shared.pending {
             guard let (b, t) = store.findTile(p.tileID) else { continue }
-            let head = "\(t.displayName) · \(b.name) (wall)"
-            let what = Self.describe(tool: p.tool, summary: p.summary)
+            let head = Self.approvalHead(agent: t.displayName, place: AwayFormat.literal("\(b.name) · on the wall"), tool: p.tool, summary: p.summary)
             out["w:" + p.id] = Request(target: .wall(pending: p.id, tile: p.tileID),
-                                       text: "🔐 \(head)\n\(what)\n\nAllow once or deny. Always allow stays on the Mac.",
-                                       headline: "🔐 \(head)\n\(what)",
-                                       buttons: [[ChannelButton(label: "Allow once", data: "T:a"), ChannelButton(label: "Deny", data: "T:d")]],
+                                       text: head, headline: head,
+                                       buttons: Self.approvalButtons(always: p.canAlwaysAllow, chat: nil),
                                        relay: b.harness?.defaults?.awayRelay ?? true)
         }
         return out
     }
 
-    /// One line, as typed: commands verbatim, files by path. File contents,
-    /// diffs and env values never leave the Mac.
-    static func describe(tool: String, summary: String) -> String {
+    /// An approval: who wants to do what, and where. Commands verbatim, files
+    /// by path. File contents, diffs and env values never leave the Mac.
+    static func approvalHead(agent: String, place: String, tool: String, summary: String) -> String {
         let s = String(summary.prefix(600))
-        switch tool {
-        case "Bash", "commandExecution", "Shell", "shell": return "Run: " + s
-        case "Write": return "Write file: " + s
-        case "Edit", "MultiEdit", "fileChange", "NotebookEdit": return "Edit: " + s
-        case "WebFetch": return "Fetch: " + s
-        default: return tool.hasPrefix("mcp__") ? "Use \(tool.split(separator: "__").dropFirst().joined(separator: " › ")): " + s : "\(tool): " + s
+        let (verb, body): (String, String) = switch tool {
+        case "Bash", "commandExecution", "Shell", "shell": ("wants to run", AwayFormat.code(s))
+        case "Write": ("wants to create a file", AwayFormat.code(s))
+        case "Edit", "MultiEdit", "fileChange", "NotebookEdit": ("wants to edit", AwayFormat.code(s))
+        case "WebFetch": ("wants to fetch", AwayFormat.code(s))
+        default:
+            tool.hasPrefix("mcp__")
+                ? ("wants to use " + tool.split(separator: "__").dropFirst().joined(separator: " › "), s.isEmpty ? "" : AwayFormat.code(s))
+                : ("wants to use " + tool, s.isEmpty ? "" : AwayFormat.code(s))
         }
+        return "🔐 " + AwayFormat.bold("\(agent) \(verb)") + "\n" + place + (body.isEmpty ? "" : "\n" + body)
+    }
+
+    static func approvalButtons(always: Bool, chat: String?) -> [[ChannelButton]] {
+        var top = [ChannelButton(label: "Allow once", data: "T:a")]
+        if always { top.append(ChannelButton(label: "Always allow", data: "T:A")) }
+        var rows = [top, [ChannelButton(label: "Deny", data: "T:d")]]
+        if let chat { rows[1].append(ChannelButton(label: "⚙︎ Chat", data: "c|\(chat)|card")) }
+        return rows
     }
 
     private func post(key: String, _ req: Request) {
@@ -217,6 +229,7 @@ final class AwayRelay: ObservableObject {
             c.send(req.text, buttons: buttons) { [weak self] ref in
                 guard let self, let ref, self.sent[key] != nil else { return }
                 self.sent[key]?.refs.append(ref)
+                if case .chat(_, let session, _, _) = req.target { self.chatRefs[ref] = session }
             }
         }
         s.refs = []
@@ -244,20 +257,29 @@ final class AwayRelay: ObservableObject {
                 return
             }
             guard sender == owner(of: c) else { return }
-            if t.lowercased() == "status" || t.lowercased() == "/status" {
-                c.send(statusText(), buttons: []) { _ in }
+            switch t.lowercased().split(separator: "@").first.map(String.init) ?? "" {
+            case "status", "/status": c.send(statusText(), buttons: []) { _ in }
+            case "chats", "/chats": sendChatList(via: c)
+            case "help", "/help", "/start":
+                c.send(AwayFormat.bold("Pitwall") + "\n/chats: your chats, to change model, effort or permissions, or stop one\n/status: what's working and what's waiting\n\n"
+                       + AwayFormat.italic("Reply to any message about a chat to send it a message."), buttons: []) { _ in }
+            default: break
             }
         case .button(let data, let sender, let ref, let ackID):
             guard sender == owner(of: c) else { if let ackID { c.acknowledge(ackID, text: "Only the paired account can answer.") }; return }
+            if data.hasPrefix("c|") {
+                chatControl(data, ref: ref, via: c, ackID: ackID)
+                return
+            }
             let parts = data.split(separator: ":").map(String.init)
             guard parts.count == 2, let key = tokens[parts[0]], let s = sent[key] else {
                 if let ackID { c.acknowledge(ackID, text: "Already answered.") }
-                c.edit(ref, text: "This request is no longer open.")
+                c.edit(ref, text: AwayFormat.italic("This request is no longer open."))
                 return
             }
             if Date().timeIntervalSince(s.sentAt) > Self.expiry {
                 if let ackID { c.acknowledge(ackID, text: "Expired") }
-                for r in s.refs { channel(r.channel)?.edit(r, text: s.headline + "\n\nExpired: answer it on the Mac.") }
+                for r in s.refs { channel(r.channel)?.edit(r, text: s.headline + "\n\n" + AwayFormat.italic("Expired: answer it on the Mac.")) }
                 sent[key]?.resolvedHere = true
                 return
             }
@@ -265,12 +287,13 @@ final class AwayRelay: ObservableObject {
             apply(key, s, action: parts[1], text: nil, via: c)
         case .reply(let text, let sender, let to):
             guard sender == owner(of: c) else { return }
-            guard let (key, s) = sent.first(where: { $0.value.refs.contains(to) }) else { return }
-            guard Date().timeIntervalSince(s.sentAt) <= Self.expiry else { return }
-            if case .chat(_, _, _, let qs?) = s.target, qs.count == 1 {
+            if let (key, s) = sent.first(where: { $0.value.refs.contains(to) }), Date().timeIntervalSince(s.sentAt) <= Self.expiry,
+               case .chat(_, _, _, let qs?) = s.target, qs.count == 1 {
                 apply(key, s, action: "text", text: text, via: c)
+            } else if let sid = chatRefs[to] {
+                sendToChat(sid, text, via: c)
             } else {
-                c.send("Replies answer questions. For this one use the buttons, or the Mac.", buttons: []) { _ in }
+                c.send(AwayFormat.italic("Replies go to a chat: reply to a message about one, or use /chats."), buttons: []) { _ in }
             }
         }
     }
@@ -289,19 +312,19 @@ final class AwayRelay: ObservableObject {
                 live.answerQuestions(request, [q.id: [answer]])
                 outcome = "Answered “\(answer)”"
             } else {
-                let allow = action == "a"
-                live.answer(request, allow ? .allow : .deny)
-                outcome = allow ? "Allowed" : "Denied"
+                let answer: PermissionAsk.Answer = action == "A" ? .allowAlways : action == "a" ? .allow : .deny
+                live.answer(request, answer)
+                outcome = answer == .allowAlways ? "Always allowed" : answer == .allow ? "Allowed" : "Denied"
             }
             live.append(ChatItem(id: "away-\(request)", kind: .divider("\(outcome) from \(c.title) at \(time)")))
         case .wall(let pending, let tile):
-            let allow = action == "a"
-            ApprovalCenter.shared.decide(pending, allow ? .allow : .deny)
-            outcome = allow ? "Allowed" : "Denied"
+            let d: ApprovalCenter.Decision = action == "A" ? .allowAlways : action == "a" ? .allow : .deny
+            ApprovalCenter.shared.decide(pending, d)
+            outcome = d == .allowAlways ? "Always allowed" : d == .allow ? "Allowed" : "Denied"
             Timelines.shared.add(tile, .message, "\(outcome) from \(c.title)")
         }
         sent[key]?.resolvedHere = true
-        for r in s.refs { channel(r.channel)?.edit(r, text: s.headline + "\n\n✓ \(outcome) by you at \(time) (\(c.title))") }
+        for r in s.refs { channel(r.channel)?.edit(r, text: s.headline + "\n\n" + AwayFormat.bold("✓ \(outcome)") + " · \(time)") }
     }
 
     // MARK: Done notices and status
@@ -321,12 +344,9 @@ final class AwayRelay: ObservableObject {
         guard away, Prefs.shared.awayDoneNotices, !lastStates.isEmpty else { return }
         for (key, s) in now where key.hasPrefix("t:") && s == .done && (lastStates[key] == .working || lastStates[key] == .waiting) {
             var text = ""
-            if key.hasPrefix("c:"), let c = Store.shared.findChat(String(key.dropFirst(2))) {
-                text = "✓ \(c.agent?.name ?? "Agent") · \(c.chat.displayTitle) finished."
-                if let p = c.chat.preview, !p.isEmpty { text += "\n\n" + String(p.prefix(600)) }
-            } else if key.hasPrefix("t:"), let (b, t) = Store.shared.findTile(String(key.dropFirst(2))) {
-                text = "✓ \(t.displayName) · \(b.name) (wall) finished."
-                if let m = t.statusMessage, !m.isEmpty { text += "\n\n" + String(m.prefix(600)) }
+            if let (b, t) = Store.shared.findTile(String(key.dropFirst(2))) {
+                text = "✓ " + AwayFormat.bold("\(t.displayName) finished") + "\n" + AwayFormat.literal("\(b.name) · on the wall")
+                if let m = t.statusMessage, !m.isEmpty { text += "\n\n" + AwayFormat.literal(String(m.prefix(600))) }
             }
             guard !text.isEmpty else { continue }
             for c in readyChannels { c.send(text, buttons: []) { _ in } }
@@ -345,10 +365,10 @@ final class AwayRelay: ObservableObject {
                 if t.state == .working { working.append(name) } else if t.state == .waiting { waiting.append(name) }
             }
         }
-        if working.isEmpty && waiting.isEmpty { return "Nothing is working or waiting." }
+        if working.isEmpty && waiting.isEmpty { return AwayFormat.italic("Nothing is working or waiting.") }
         var out = ""
-        if !waiting.isEmpty { out += "Waiting on you:\n" + waiting.map { "• " + $0 }.joined(separator: "\n") }
-        if !working.isEmpty { out += (out.isEmpty ? "" : "\n\n") + "Working:\n" + working.map { "• " + $0 }.joined(separator: "\n") }
+        if !waiting.isEmpty { out += AwayFormat.bold("Waiting on you") + "\n" + waiting.map { "• " + AwayFormat.literal($0) }.joined(separator: "\n") }
+        if !working.isEmpty { out += (out.isEmpty ? "" : "\n\n") + AwayFormat.bold("Working") + "\n" + working.map { "• " + AwayFormat.literal($0) }.joined(separator: "\n") }
         return out
     }
 
@@ -365,7 +385,8 @@ final class AwayRelay: ObservableObject {
         }
         pairing = nil
         lastNote[c.id] = "Paired"
-        c.send("Pitwall is paired. Approvals and questions come here while you're away. Reply “status” any time.", buttons: []) { _ in }
+        c.send("✓ " + AwayFormat.bold("Pitwall is paired") + "\nApprovals and questions come here while you're away.\n\n/chats: change a chat's model, effort or permissions\n/status: what's working and waiting\n"
+               + AwayFormat.italic("Reply to a message about a chat to send it a message."), buttons: []) { _ in }
     }
 
     func unpair(_ c: AwayChannel) {

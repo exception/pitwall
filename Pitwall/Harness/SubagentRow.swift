@@ -48,11 +48,12 @@ struct SubagentRow: View {
                     Rectangle().fill(Color.primary.opacity(0.1)).frame(width: 1.5)
                 }
                 .padding(.leading, 9).padding(.top, 10)
-                .transition(.opacity.combined(with: .move(edge: .top)))
+                .transition(.opacity)
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
         .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.035)))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
             .strokeBorder(Color(ns: needsYou ? Theme.amber : Theme.blue).opacity(needsYou ? 0.5 : running ? 0.25 : 0)))
         .needsHalo(needsYou)

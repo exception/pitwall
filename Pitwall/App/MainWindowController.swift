@@ -178,9 +178,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             canvas.topAnchor.constraint(equalTo: content.topAnchor),
             canvas.bottomAnchor.constraint(equalTo: content.bottomAnchor),
 
-            sidebar.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 6),
-            sidebar.topAnchor.constraint(equalTo: content.topAnchor, constant: 6),
-            sidebar.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -6),
+            // Flush to the window's edges, like Harness mode's sidebar.
+            sidebar.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            sidebar.topAnchor.constraint(equalTo: content.topAnchor),
+            sidebar.bottomAnchor.constraint(equalTo: content.bottomAnchor),
 
             toolbar.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: 20).withPriority(.defaultHigh),
             toolbar.leadingAnchor.constraint(greaterThanOrEqualTo: modeBar.trailingAnchor, constant: 16),

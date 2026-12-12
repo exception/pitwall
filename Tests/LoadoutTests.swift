@@ -160,10 +160,12 @@ final class AgentTemplateTests: XCTestCase {
 
 final class AwayTests: XCTestCase {
     func testWhatLeavesTheMac() {
-        XCTAssertEqual(AwayRelay.describe(tool: "Bash", summary: "git push"), "Run: git push")
-        XCTAssertEqual(AwayRelay.describe(tool: "Edit", summary: "Sources/App.swift"), "Edit: Sources/App.swift")
-        XCTAssertEqual(AwayRelay.describe(tool: "mcp__sentry__search_issues", summary: "x"), "Use sentry › search_issues: x")
-        XCTAssertEqual(AwayRelay.describe(tool: "Bash", summary: String(repeating: "a", count: 900)).count, 605)
+        let run = AwayRelay.approvalHead(agent: "Claude", place: "Home · Fix", tool: "Bash", summary: "git push")
+        XCTAssertEqual(AwayFormat.plain(run), "🔐 Claude wants to run\nHome · Fix\ngit push")
+        XCTAssertEqual(AwayFormat.plain(AwayRelay.approvalHead(agent: "C", place: "P", tool: "mcp__sentry__search_issues", summary: "x")),
+                       "🔐 C wants to use sentry › search_issues\nP\nx")
+        // Commands are capped; nothing else of the file leaves the Mac.
+        XCTAssertLessThan(AwayRelay.approvalHead(agent: "C", place: "P", tool: "Bash", summary: String(repeating: "a", count: 900)).count, 700)
     }
 
     func testTokensAreOneTimeAndUnguessable() {

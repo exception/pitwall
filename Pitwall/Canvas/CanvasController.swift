@@ -768,7 +768,14 @@ final class CanvasController: NSObject {
         guard id != store.currentBoardID else { return }
         // A tween still running would write this board's viewport into the next one.
         canvas.cancelCamera()
+        // You stay in the mode you're in (Harness or Code); callers that want
+        // the other one (opening a chat, showing a tile) set it after.
+        let mode = board.currentMode
         store.currentBoardID = id
+        if board.currentMode != mode {
+            if mode == .harness { AppModel.current?.ensureHarness() }
+            store.update { $0.mode = mode }
+        }
         store.scheduleSave()
         reconcile()   // parks this board's full-screen tile and restores the other's
     }

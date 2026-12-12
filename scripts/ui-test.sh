@@ -498,6 +498,19 @@ for c in json.load(sys.stdin):
   sleep 2
   check "phone message edited after the answer" 'curl -s http://127.0.0.1:$TG/_log | grep -q editMessageText'
   check "done notice sent" 'curl -s http://127.0.0.1:$TG/_log | grep -q "finished"'
+  check "messages are formatted (HTML)" 'curl -s http://127.0.0.1:$TG/_log | grep -q "\"parse_mode\": \"HTML\""'
+  check "Always allow offered" 'curl -s http://127.0.0.1:$TG/_log | grep -q "Always allow"'
+  # /chats lists the chat; its card changes the model; a reply to the card goes to the chat.
+  curl -s -X POST http://127.0.0.1:$TG/_push -d "{\"message\":{\"message_id\":200,\"from\":{\"id\":777},\"chat\":{\"id\":777},\"text\":\"/chats\"}}" >/dev/null
+  sleep 2
+  check "/chats lists the chat" 'curl -s http://127.0.0.1:$TG/_log | grep -q "c|$ID|card"'
+  curl -s -X POST http://127.0.0.1:$TG/_push -d "{\"callback_query\":{\"id\":\"cq3\",\"from\":{\"id\":777},\"data\":\"c|$ID|model|haiku\",\"message\":{\"message_id\":300,\"chat\":{\"id\":777}}}}" >/dev/null
+  sleep 2
+  check "model changed from the phone" 'curl -s http://127.0.0.1:$TG/_log | grep -q "Model: Haiku"'
+  curl -s -X POST http://127.0.0.1:$TG/_push -d "{\"message\":{\"message_id\":301,\"from\":{\"id\":777},\"chat\":{\"id\":777},\"text\":\"hello from the phone\",\"reply_to_message\":{\"message_id\":300}}}" >/dev/null
+  sleep 3
+  check "reply went to the chat" 'grep -q "hello from the phone" $PITWALL_HOME/chats/$ID.log'
+  curl -s http://127.0.0.1:$TG/_log > $OUT/away-telegram.json   # what the phone got, to read
   [[ -n ${AWAY_DEBUG:-} ]] && { curl -s http://127.0.0.1:$TG/_log | python3 -m json.tool | cut -c1-160 | tail -40; $H ui chatstate; tail -c 1500 $PITWALL_HOME/chats/$ID.log; }
   $H ui away off >/dev/null
   unset PITWALL_CLAUDE_BIN PITWALL_TELEGRAM_API

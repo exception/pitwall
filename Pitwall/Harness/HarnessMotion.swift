@@ -79,17 +79,32 @@ struct Caret: View {
     }
 }
 
-/// Tracks whether a scroll view sits at its bottom, so a streaming reply only
-/// follows when you were already there (macOS 15; earlier always follows).
-struct BottomTracker: ViewModifier {
-    @Binding var atBottom: Bool
+/// Keeps a chat pinned to its bottom while it grows, until you scroll up
+/// yourself; scrolling back down pins it again. Growth and your scrolling are
+/// told apart by whether the content's height changed (macOS 15; earlier
+/// always follows).
+struct StickToBottom: ViewModifier {
+    @Binding var stuck: Bool
+    let follow: () -> Void
+
+    struct Geo: Equatable {
+        var offset: CGFloat
+        var content: CGFloat
+        var container: CGFloat
+        var nearBottom: Bool { offset + container >= content - 48 }
+    }
 
     func body(content: Content) -> some View {
         if #available(macOS 15.0, *) {
-            content.onScrollGeometryChange(for: Bool.self) { g in
-                g.contentOffset.y + g.containerSize.height >= g.contentSize.height - 48
-            } action: { _, now in
-                atBottom = now
+            content.onScrollGeometryChange(for: Geo.self) { g in
+                Geo(offset: g.contentOffset.y, content: g.contentSize.height, container: g.containerSize.height)
+            } action: { old, new in
+                if new.content != old.content || new.container != old.container {
+                    // Something arrived or grew (or the composer did): follow if pinned.
+                    if stuck, !new.nearBottom { follow() }
+                } else if new.offset != old.offset {
+                    stuck = new.nearBottom
+                }
             }
         } else {
             content

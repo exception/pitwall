@@ -31,6 +31,7 @@ final class ClaudeEngine: ChatEngine {
     let permissionModes = [
         EngineOption(id: "default", label: "Ask", detail: "Asks before editing files or running commands"),
         EngineOption(id: "acceptEdits", label: "Accept edits", detail: "Edits files on its own; asks before commands"),
+        EngineOption(id: "auto", label: "Auto", detail: "Works on its own; a safety check stops risky actions and asks you"),
         EngineOption(id: "plan", label: "Plan", detail: "Reads and plans; changes nothing"),
     ]
 
@@ -199,7 +200,8 @@ final class ClaudeEngine: ChatEngine {
                     let name = b["name"] as? String ?? "Tool"
                     let input = b["input"] as? [String: Any] ?? [:]
                     s.append(ChatItem(id: tid, kind: .tool(ToolCall(name: name, summary: Self.summary(name, input),
-                                                                    detail: input["description"] as? String))))
+                                                                    detail: input["description"] as? String,
+                                                                    diffs: FileDiff.claude(tool: name, input: input)))))
                     s.liveText = ""
                 default: break
                 }
@@ -208,6 +210,8 @@ final class ClaudeEngine: ChatEngine {
         case "user":
             // Tool results.
             guard let msg = o["message"] as? [String: Any], let blocks = msg["content"] as? [[String: Any]] else { return }
+            // An edit's result carries the real patch, with line numbers.
+            let patch = (o["tool_use_result"] as? [String: Any] ?? o["toolUseResult"] as? [String: Any]).flatMap(FileDiff.claudeResult)
             for b in blocks where b["type"] as? String == "tool_result" {
                 guard let tid = b["tool_use_id"] as? String else { continue }
                 let isError = b["is_error"] as? Bool ?? false
@@ -215,6 +219,9 @@ final class ClaudeEngine: ChatEngine {
                 s.update(tid) { item in
                     guard case .tool(var t) = item.kind else { return }
                     t.result = text
+                    if let patch, blocks.count == 1 { t.diffs = patch }
+                    // A failed edit changed nothing.
+                    if isError { t.diffs = nil }
                     // A background subagent's call returns at once; it's done when the subagent is.
                     if t.sub?.status == .running && !isError { item.kind = .tool(t); return }
                     t.status = isError ? (text.contains("denied") || text.contains("said no") || text.contains("rejected") ? .denied : .failed) : .done
@@ -267,6 +274,7 @@ final class ClaudeEngine: ChatEngine {
             if let text = o["result"] as? String, !text.isEmpty {
                 s.updateRecord { $0.preview = String(text.prefix(140)) }
             }
+            flushQueue(s)
         default: break
         }
     }
@@ -286,7 +294,8 @@ final class ClaudeEngine: ChatEngine {
                 let name = b["name"] as? String ?? "Tool"
                 let input = b["input"] as? [String: Any] ?? [:]
                 s.append(ChatItem(id: tid, kind: .tool(ToolCall(name: name, summary: Self.summary(name, input),
-                                                                detail: input["description"] as? String)), parent: parent))
+                                                                detail: input["description"] as? String,
+                                                                diffs: FileDiff.claude(tool: name, input: input))), parent: parent))
             default: break
             }
         }
@@ -344,7 +353,29 @@ final class ClaudeEngine: ChatEngine {
     }
 
     func message(_ text: String, session s: HarnessSession) -> [Data] {
-        [line(["type": "user", "message": ["role": "user", "content": text], "parent_tool_use_id": NSNull(), "session_id": ""])]
+        // Claude reads a message sent mid-turn only after the turn; hold it in
+        // the queue so it shows as waiting rather than as sent.
+        if s.running, s.state == .working || s.state == .waiting {
+            s.queued.append(text)
+            return []
+        }
+        return [userLine(text)]
+    }
+
+    private func userLine(_ text: String) -> Data {
+        // Attached images go as image blocks; the text keeps the list of paths.
+        let images = Attachments.split(text).files.filter(Attachments.isImage).compactMap(Attachments.claudeImageBlock)
+        let content: Any = images.isEmpty ? text : images + [["type": "text", "text": text]]
+        return line(["type": "user", "message": ["role": "user", "content": content], "parent_tool_use_id": NSNull(), "session_id": ""])
+    }
+
+    /// The turn ended: what was queued goes as one message. (The queue lives
+    /// only in memory, so replaying the log never resends it.)
+    private func flushQueue(_ s: HarnessSession) {
+        guard !s.queued.isEmpty else { return }
+        let text = s.queued.joined(separator: "\n\n")
+        s.queued.removeAll()
+        s.deliver([userLine(text)])
     }
 
     func interrupt(_ s: HarnessSession) -> [Data] { [control(["subtype": "interrupt"])] }

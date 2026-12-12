@@ -9,7 +9,7 @@ struct SidebarView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Color.clear.frame(height: 18) // the title bar row: traffic lights and the mode switch
+            Color.clear.frame(height: 30) // the title bar row: traffic lights and the mode switch (as in Harness)
             VStack(alignment: .leading, spacing: 2) {
                 ForEach(model.store.boards) { b in
                     BoardRow(board: b, selected: b.id == model.store.currentBoardID, activity: model.activity(on: b), portalTo: model.portalPeers(of: b)) {
@@ -59,9 +59,12 @@ struct SidebarView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 12)
-        .frame(width: 256)
+        .frame(width: 264)
         .frame(maxHeight: .infinity, alignment: .top)
-        .pitwallGlass(cornerRadius: 22)
+        // The same sidebar as Harness mode: solid, full height, a hairline at its edge.
+        .background(Color(ns: Theme.dynamic(light: Theme.hex(0xF4F5F7), dark: Theme.hex(0x16171A))))
+        .overlay(alignment: .trailing) { Divider().opacity(0.6) }
+        .ignoresSafeArea()
     }
 
     private func renameBoard(_ b: Board) {
@@ -231,7 +234,7 @@ struct ModeBar: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            ModeSwitch(model: model).frame(width: 148)
+            ModeSwitch(model: model).frame(width: 176)
         }
         .frame(height: 26)
     }

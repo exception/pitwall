@@ -307,7 +307,7 @@ final class CodexEngine: ChatEngine {
         case "fileChange":
             let changes = item["changes"] as? [[String: Any]] ?? []
             let names = changes.compactMap { ($0["path"] as? String).map { ($0 as NSString).lastPathComponent } }
-            return ToolCall(name: "Edit", summary: names.joined(separator: ", "))
+            return ToolCall(name: "Edit", summary: names.joined(separator: ", "), diffs: FileDiff.codex(changes))
         case "mcpToolCall":
             let server = item["server"] as? String ?? "mcp"
             let tool = item["tool"] as? String ?? "tool"
@@ -539,12 +539,19 @@ final class CodexEngine: ChatEngine {
     private func turnStart(_ text: String, thread: String, _ s: HarnessSession) -> Data {
         let r = s.record
         let a = s.agent
-        var params: [String: Any] = ["threadId": thread, "input": [["type": "text", "text": text]]]
+        var params: [String: Any] = ["threadId": thread, "input": Self.input(text)]
         if a?.local == nil, let m = s.chosenModel { params["model"] = m }
         if let e = s.chosenEffort { params["effort"] = e }
         params.merge(turnPolicy(s.chosenPermissionMode)) { $1 }
         _ = (r, a)
         return request("turn/start", params)
+    }
+
+    /// A message as Codex input: its text (with the attachment list, so the
+    /// agent knows the paths) and each attached image as a local image.
+    static func input(_ text: String) -> [[String: Any]] {
+        let images = Attachments.split(text).files.filter(Attachments.isImage)
+        return [["type": "text", "text": text]] + images.map { ["type": "localImage", "path": $0] }
     }
 
     private func flushQueue(_ s: HarnessSession) {
@@ -557,7 +564,7 @@ final class CodexEngine: ChatEngine {
 
     func steer(_ text: String, session s: HarnessSession) -> [Data]? {
         guard let tid = threadID, let turn = turnID else { return nil }
-        return [request("turn/steer", ["threadId": tid, "expectedTurnId": turn, "input": [["type": "text", "text": text]]])]
+        return [request("turn/steer", ["threadId": tid, "expectedTurnId": turn, "input": Self.input(text)])]
     }
 
     func interrupt(_ s: HarnessSession) -> [Data] {

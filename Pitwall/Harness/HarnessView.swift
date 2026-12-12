@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 import UserNotifications
 
 // MARK: - Model actions
@@ -162,6 +163,32 @@ extension AppModel {
         harnessFocusToken += 1
     }
 
+    /// Deletes a chat: stops its engine, forgets it, and removes its transcript.
+    /// The engine's own conversation (Claude's session file, Codex's thread) stays.
+    func deleteChat(_ id: String) {
+        guard let rec = harness.session(id) else { return }
+        HarnessSessions.shared.existing(id)?.shutDown()
+        HarnessSessions.shared.forget(id)
+        toasts.removeAll { $0.chatSessionID == id }
+        store.update { b in
+            guard var h = b.harness else { return }
+            h.sessions.removeAll { $0.id == id }
+            if h.selectedSessionID == id {
+                // The agent's next most recent chat, or nothing.
+                h.selectedSessionID = h.sessions(of: rec.agentID).first?.id
+            }
+            b.harness = h
+        }
+        DispatchQueue.global().async {
+            Sessions.kill(id)
+            let fm = FileManager.default
+            try? fm.removeItem(at: PitwallPaths.support.appendingPathComponent("chats/\(id).log"))
+            try? fm.removeItem(at: PitwallPaths.support.appendingPathComponent("chats/\(id).stderr"))
+            Attachments.remove(chat: id)
+            try? fm.removeItem(at: PitwallPaths.support.appendingPathComponent("chat-mcp/\(id).json"))
+        }
+    }
+
     var selectedSession: HarnessSession? {
         guard let id = harness.selectedSessionID else { return nil }
         return HarnessSessions.shared.session(id, boardID: board.id)
@@ -201,36 +228,45 @@ struct ModeSwitch: View {
     @ObservedObject private var prefs = Prefs.shared
     @Namespace private var pill
 
+    /// Lighter than what's behind it in dark mode (the canvas, the glass
+    /// sidebar), white in light mode, so the selection reads as raised on both.
+    private static let thumb = Theme.dynamic(light: Theme.hex(0xFFFFFF), dark: Theme.hex(0x45474D))
+
     var body: some View {
-        HStack(spacing: 0) {
-            seg("Harness", .harness, "⌘1")
-            seg("Code", .code, "⌘2")
+        HStack(spacing: 2) {
+            seg("Harness", "bubble.left.and.bubble.right.fill", .harness, "⌘1")
+            seg("Code", "square.grid.2x2.fill", .code, "⌘2")
         }
         .padding(2)
         .background(Capsule().fill(Color.primary.opacity(0.07)))
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5))
     }
 
-    private func seg(_ title: String, _ m: WorkspaceMode, _ key: String) -> some View {
+    private func seg(_ title: String, _ icon: String, _ m: WorkspaceMode, _ key: String) -> some View {
         let on = model.board.currentMode == m
         return Button {
             model.setMode(m)
         } label: {
-            Text(title)
-                .font(.system(size: 12, weight: .semibold))
-                .frame(maxWidth: .infinity).frame(height: 22)
-                .foregroundStyle(on ? Color.primary : Color.secondary)
-                .background {
-                    if on {
-                        Capsule().fill(Color(ns: Theme.tile))
-                            .shadow(color: .black.opacity(0.18), radius: 2, y: 1)
-                            .matchedGeometryEffect(id: "pill", in: pill)
-                    }
+            HStack(spacing: 5) {
+                Image(systemName: icon).font(.system(size: 10, weight: .semibold))
+                Text(title).font(.system(size: 12, weight: on ? .semibold : .medium))
+            }
+            .frame(maxWidth: .infinity).frame(height: 22)
+            .foregroundStyle(on ? Color.primary : Color.secondary)
+            .background {
+                if on {
+                    Capsule().fill(Color(ns: Self.thumb))
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5))
+                        .shadow(color: .black.opacity(0.22), radius: 1.5, y: 1)
+                        .matchedGeometryEffect(id: "pill", in: pill)
                 }
-                .contentShape(Capsule())
+            }
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .help("\(title) mode (\(key))")
         .accessibilityLabel("\(title) mode")
+        .accessibilityAddTraits(on ? .isSelected : [])
     }
 }
 
@@ -265,6 +301,8 @@ struct HarnessSidebar: View {
     @ObservedObject private var chats = HarnessSessions.shared
     @ObservedObject private var approvals = ApprovalCenter.shared
     @State private var addingAgent = false
+    @State private var deleting: HarnessSessionRecord?
+    @State private var pickingWorkspace = false
     @Namespace private var rows
 
     var body: some View {
@@ -358,6 +396,7 @@ struct HarnessSidebar: View {
         .animation(Motion.when(.spring(duration: 0.3, bounce: 0.12)), value: needIDs)
         .frame(width: 264)
         .frame(maxHeight: .infinity, alignment: .top)
+        .modifier(DeleteChatAlert(chat: $deleting, model: model))
         .background(Color(ns: Theme.dynamic(light: Theme.hex(0xF4F5F7), dark: Theme.hex(0x16171A))))
     }
 
@@ -383,13 +422,7 @@ struct HarnessSidebar: View {
     }
 
     private var workspaceMenu: some View {
-        Menu {
-            ForEach(model.store.boards) { b in
-                Button(b.name) { model.controller?.switchBoard(b.id) }
-            }
-            Divider()
-            Button("Add workspace…") { model.addBoard() }
-        } label: {
+        Button { pickingWorkspace.toggle() } label: {
             HStack(spacing: 10) {
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(Color(ns: Theme.boardColors[model.board.colorIndex % Theme.boardColors.count]))
@@ -401,12 +434,22 @@ struct HarnessSidebar: View {
                         .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                 }
                 Spacer()
+                // Something elsewhere needs you or is running.
+                let others = model.store.boards.filter { $0.id != model.board.id }
+                if others.contains(where: { b in model.activity(on: b).waiting > 0 || (b.harness?.sessions.contains { $0.needsYou == true || $0.state == .waiting } ?? false) }) {
+                    Circle().fill(Color(ns: Theme.amber)).frame(width: 7, height: 7).help("Another workspace needs you")
+                }
                 Image(systemName: "chevron.up.chevron.down").font(.system(size: 10)).foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 6)
+            .padding(.horizontal, 6).padding(.vertical, 4)
+            .background(HoverFill(selected: pickingWorkspace))
             .contentShape(Rectangle())
         }
-        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+        .buttonStyle(.plain)
+        .accessibilityLabel("Workspace \(model.board.name)")
+        .popover(isPresented: $pickingWorkspace, arrowEdge: .bottom) {
+            WorkspacePicker(model: model, close: { pickingWorkspace = false })
+        }
     }
 
     private func header(_ title: String, count: Int) -> some View {
@@ -462,6 +505,28 @@ struct HarnessSidebar: View {
         .buttonStyle(.plain)
         .matchedGeometryEffect(id: r.id, in: rows)
         .accessibilityLabel("\(r.displayTitle), \(r.state.label)")
+        .contextMenu {
+            Button("Delete Chat…", role: .destructive) { deleting = r }
+        }
+    }
+}
+
+/// Asks before a chat goes; it can't be brought back.
+struct DeleteChatAlert: ViewModifier {
+    @Binding var chat: HarnessSessionRecord?
+    let model: AppModel
+
+    func body(content: Content) -> some View {
+        content.alert("Delete “\(chat?.displayTitle ?? "chat")”?",
+                      isPresented: Binding(get: { chat != nil }, set: { if !$0 { chat = nil } }),
+                      presenting: chat) { r in
+            Button("Delete", role: .destructive) { withAnimation(Motion.when(.snappy)) { model.deleteChat(r.id) } }
+            Button("Cancel", role: .cancel) {}
+        } message: { r in
+            Text(r.state == .working || r.state == .waiting
+                 ? "It's still working; deleting stops it. The conversation is removed from Pitwall."
+                 : "The conversation is removed from Pitwall. This can't be undone.")
+        }
     }
 }
 
@@ -488,12 +553,56 @@ struct ChatPane: View {
     @FocusState private var focused: Bool
     /// Items from here on arrived while the chat was open (they animate in).
     @State private var floor: Int
+    /// Pinned to the bottom (new output scrolls into view) until you scroll up.
     @State private var atBottom = true
+    /// Files to send with the next message (copies in the chat's folder).
+    @State private var files: [URL]
+    @State private var dropping = false
+    @State private var pasteMonitor: Any?
 
     init(model: AppModel, session: HarnessSession) {
         self.model = model
         self.session = session
         _floor = State(initialValue: session.items.count)
+        _draft = State(initialValue: session.record?.draft ?? "")
+        _files = State(initialValue: session.pendingFiles)
+    }
+
+    private func attach(_ urls: [URL]) {
+        let new = urls.filter { u in !files.contains(u) }
+        guard !new.isEmpty else { return }
+        withAnimation(Motion.when(.snappy)) { files += new }
+        session.pendingFiles = files
+        focused = true
+    }
+
+    private func chooseFiles() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.prompt = "Attach"
+        guard panel.runModal() == .OK else { return }
+        attach(panel.urls.compactMap { Attachments.importFile($0, chat: session.id) })
+    }
+
+    /// ⌘V with an image or files on the pasteboard attaches them; text pastes as usual.
+    private func installPasteMonitor() {
+        guard pasteMonitor == nil else { return }
+        pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
+            guard focused, e.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+                  e.charactersIgnoringModifiers == "v",
+                  let urls = Attachments.fromPasteboard(.general, chat: session.id) else { return e }
+            attach(urls)
+            return nil
+        }
+    }
+
+    /// Keeps the unsent text with the chat, so it's there when you come back.
+    private func saveDraft() {
+        let d = draft.isEmpty ? nil : draft
+        guard session.record != nil, session.record?.draft != d else { return }
+        session.updateRecord { $0.draft = d }
     }
 
     var body: some View {
@@ -512,9 +621,6 @@ struct ChatPane: View {
                                 .arrive(item.id, in: session, eligible: item.arrives && (session.position(of: item.id) ?? 0) >= floor)
                                 .id(item.id)
                         }
-                        ForEach(Array(session.queued.enumerated()), id: \.offset) { i, text in
-                            QueuedBubble(text: text, session: session, index: i).id("queued-\(i)")
-                        }
                         if !session.liveText.isEmpty {
                             (session.liveThinking ? AnyView(ThinkingView(text: session.liveText, live: true)) : AnyView(MessageText(text: session.liveText, streaming: true)))
                                 .id("live")
@@ -525,22 +631,76 @@ struct ChatPane: View {
                     .frame(maxWidth: 820)
                     .frame(maxWidth: .infinity)
                 }
-                .modifier(BottomTracker(atBottom: $atBottom))
+                .modifier(StickToBottom(stuck: $atBottom) { proxy.scrollTo("bottom", anchor: .bottom) })
                 .onChange(of: session.items.count) { _, _ in
-                    // Follow only if you were at the bottom, or you just sent something.
-                    let mine: Bool = { if case .user? = session.items.last?.kind { return true }; return false }()
-                    guard atBottom || mine else { return }
-                    withAnimation(Motion.when(Motion.ease(0.28))) { proxy.scrollTo("bottom", anchor: .bottom) }
+                    // Sending something pins the chat again.
+                    if case .user? = session.items.last?.kind { atBottom = true }
+                    if atBottom { proxy.scrollTo("bottom", anchor: .bottom) }
                 }
                 .onChange(of: session.liveText.count / 40) { _, _ in
                     if atBottom { proxy.scrollTo("bottom", anchor: .bottom) }
                 }
                 .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
+                .overlay(alignment: .bottom) {
+                    if !atBottom {
+                        Button {
+                            atBottom = true
+                            withAnimation(Motion.when(Motion.ease(0.28))) { proxy.scrollTo("bottom", anchor: .bottom) }
+                        } label: {
+                            Image(systemName: "arrow.down").font(.system(size: 12, weight: .semibold))
+                                .frame(width: 30, height: 30)
+                                .background(Circle().fill(Color(ns: Theme.tile)))
+                                .overlay(Circle().strokeBorder(Color.primary.opacity(0.12)))
+                                .shadow(color: .black.opacity(0.15), radius: 6, y: 2)
+                        }
+                        .buttonStyle(.plain).help("Scroll to the latest").accessibilityLabel("Scroll to bottom")
+                        .padding(.bottom, 10)
+                        .transition(.opacity.combined(with: .scale(scale: 0.8)))
+                    }
+                }
+                .animation(Motion.when(Motion.ease(0.18)), value: atBottom)
             }
             composer(record, agent)
         }
         .onAppear { focused = true }
         .onChange(of: model.harnessFocusToken) { _, _ in focused = true }
+        .onDisappear {
+            saveDraft()
+            session.pendingFiles = files
+            if let m = pasteMonitor { NSEvent.removeMonitor(m); pasteMonitor = nil }
+        }
+        .onAppear(perform: installPasteMonitor)
+        .onDrop(of: [.fileURL, .image], isTargeted: $dropping) { providers in
+            for p in providers {
+                if p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                    _ = p.loadObject(ofClass: URL.self) { url, _ in
+                        guard let url, let copy = Attachments.importFile(url, chat: session.id) else { return }
+                        DispatchQueue.main.async { attach([copy]) }
+                    }
+                } else {
+                    _ = p.loadObject(ofClass: NSImage.self) { img, _ in
+                        guard let img = img as? NSImage, let copy = Attachments.importImage(img, chat: session.id) else { return }
+                        DispatchQueue.main.async { attach([copy]) }
+                    }
+                }
+            }
+            return true
+        }
+        .overlay {
+            if dropping {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color(ns: Theme.blue), style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color(ns: Theme.blue).opacity(0.06)))
+                    .overlay(Label("Drop to attach", systemImage: "paperclip").font(.system(size: 14, weight: .semibold)).foregroundStyle(Color(ns: Theme.blue)))
+                    .padding(10)
+                    .allowsHitTesting(false)
+            }
+        }
+        // Saved a moment after typing stops too, so quitting doesn't lose it.
+        .task(id: draft) {
+            try? await Task.sleep(for: .milliseconds(800))
+            if !Task.isCancelled { saveDraft() }
+        }
     }
 
     private func header(_ r: HarnessSessionRecord?, _ a: HarnessAgent?) -> some View {
@@ -570,6 +730,14 @@ struct ChatPane: View {
                 }
                 .buttonStyle(.plain).foregroundStyle(.secondary).help("This conversation is running in a terminal on the wall")
             } else if session.canMoveToWall {
+                if session.canContinueOnPhone {
+                    Button { session.moveToWall(remote: true) } label: {
+                        Image(systemName: "iphone").font(.system(size: 13)).foregroundStyle(.secondary).frame(width: 28, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Continue on your phone: opens this conversation with Remote Control, so it shows in the Claude app")
+                    .accessibilityLabel("Continue on phone")
+                }
                 Button { session.moveToWall() } label: {
                     Image(systemName: "terminal").font(.system(size: 12.5)).foregroundStyle(.secondary).frame(width: 28, height: 24)
                 }
@@ -607,7 +775,25 @@ struct ChatPane: View {
                 errorTab(err).zIndex(0)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
+            if !session.queued.isEmpty {
+                QueueTray(session: session, edit: { i in
+                    // Back into the composer to change it.
+                    let t = session.queued[i]
+                    session.dropQueued(i)
+                    draft = draft.isEmpty ? t : t + "\n" + draft
+                    focused = true
+                })
+                .zIndex(0)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
             VStack(alignment: .leading, spacing: 8) {
+                if !files.isEmpty {
+                    AttachmentStrip(files: files.map(\.path), removable: { i in
+                        withAnimation(Motion.when(.snappy)) { _ = files.remove(at: i) }
+                        session.pendingFiles = files
+                    }, thumb: 56)
+                    .padding(.top, 4)
+                }
                 ZStack(alignment: .topLeading) {
                     if draft.isEmpty {
                         Text("Message \(a?.name ?? "the agent")…").foregroundStyle(.tertiary).padding(.top, 1).allowsHitTesting(false)
@@ -626,6 +812,12 @@ struct ChatPane: View {
                 }
                 .font(.system(size: 14))
                 HStack(spacing: 8) {
+                    Button(action: chooseFiles) {
+                        Image(systemName: "paperclip").font(.system(size: 13)).foregroundStyle(.secondary)
+                            .frame(width: 26, height: 24).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).help("Attach files, images or videos (or paste or drop them)")
+                    .accessibilityLabel("Attach")
                     loadoutMenu(r, a)
                     Spacer()
                     Text(busy ? (session.engine.kind == .codex ? "⏎ queue · ⌘⏎ steer" : "⏎ queue · ⌘⏎ interrupt") : "⏎ send · ⇧⏎ new line").font(.system(size: 11)).foregroundStyle(.tertiary)
@@ -640,9 +832,9 @@ struct ChatPane: View {
                     Button { submit() } label: {
                         Image(systemName: "arrow.up").font(.system(size: 12, weight: .bold)).foregroundStyle(.white)
                             .frame(width: 26, height: 26)
-                            .background(Circle().fill(draft.isEmpty ? Color.secondary.opacity(0.4) : Color(ns: Theme.blue)))
+                            .background(Circle().fill(draft.isEmpty && files.isEmpty ? Color.secondary.opacity(0.4) : Color(ns: Theme.blue)))
                     }
-                    .buttonStyle(.plain).disabled(draft.isEmpty).accessibilityLabel("Send")
+                    .buttonStyle(.plain).disabled(draft.isEmpty && files.isEmpty).accessibilityLabel("Send")
                 }
             }
             .padding(14)
@@ -654,6 +846,7 @@ struct ChatPane: View {
         .padding(.horizontal, 28).padding(.bottom, 18).padding(.top, 6)
         .animation(.spring(duration: 0.3, bounce: 0.15), value: session.activity == nil)
         .animation(Motion.when(.spring(duration: 0.35, bounce: 0.18)), value: session.lastError)
+        .animation(Motion.when(.spring(duration: 0.3, bounce: 0.12)), value: session.queued)
         .frame(maxWidth: 876)
         .frame(maxWidth: .infinity)
     }
@@ -752,9 +945,13 @@ struct ChatPane: View {
     private func submit() { submit(interrupt: false) }
 
     private func submit(interrupt: Bool) {
-        let t = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { return }
+        let typed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.isEmpty || !files.isEmpty else { return }
+        let t = Attachments.compose(typed, files)
         draft = ""
+        files = []
+        session.pendingFiles = []
+        saveDraft()
         if interrupt { session.interruptAndSend(t) } else { session.send(t) }
     }
 }
@@ -851,7 +1048,7 @@ struct ThinkingView: View {
             if open || live {
                 Text(text).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(live ? 4 : nil)
                     .padding(.leading, 18)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .transition(.opacity)
             }
         }
     }
@@ -866,11 +1063,17 @@ struct ChatItemView: View {
         case .user(let t) where WallMessage(t) != nil:
             WallMessageCard(message: WallMessage(t)!)
         case .user(let t):
+            let parts = Attachments.split(t)
             HStack {
                 Spacer(minLength: 80)
-                Text(t).font(.system(size: 14)).textSelection(.enabled)
-                    .padding(.horizontal, 14).padding(.vertical, 9)
-                    .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color(ns: Theme.blue).opacity(0.14)))
+                VStack(alignment: .trailing, spacing: 6) {
+                    if !parts.files.isEmpty { AttachmentStrip(files: parts.files, thumb: 120) }
+                    if !parts.text.isEmpty {
+                        Text(parts.text).font(.system(size: 14)).textSelection(.enabled)
+                            .padding(.horizontal, 14).padding(.vertical, 9)
+                            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color(ns: Theme.blue).opacity(0.14)))
+                    }
+                }
             }
         case .assistant(let t):
             MessageText(text: t)
@@ -939,7 +1142,7 @@ struct ToolRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Button { if call.result != nil { withAnimation(Motion.when(Motion.ease(0.26))) { open.toggle() } } } label: {
+            Button { if expandable { withAnimation(Motion.when(.spring(duration: 0.3, bounce: 0))) { open.toggle() } } } label: {
                 HStack(spacing: 8) {
                     icon
                     Text(call.name).font(.system(size: 12, weight: .semibold))
@@ -947,7 +1150,7 @@ struct ToolRow: View {
                         .lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 0)
                     trailing
-                    if call.result != nil {
+                    if expandable {
                         Chevron(open: open).foregroundStyle(.tertiary)
                     }
                 }
@@ -962,12 +1165,19 @@ struct ToolRow: View {
                         .buttonStyle(.action(.secondary))
                 }
             }
-            if open, let r = call.result {
-                Text(r.prefix(4000)).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                    .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color(ns: Theme.terminalBG)))
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+            if open {
+                Group {
+                    if let d = call.diffs, call.status != .failed {
+                        DiffView(diffs: d)
+                    } else if let r = call.result {
+                        Text(r.prefix(4000)).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(Color(ns: Theme.terminalBG)))
+                    }
+                }
+                // Grows in place: the row's edge opens and the content fades in under it.
+                .transition(.opacity.animation(Motion.when(Motion.ease(0.18))))
             }
         }
         .padding(.horizontal, 12).padding(.vertical, pending ? 12 : 8)
@@ -975,9 +1185,12 @@ struct ToolRow: View {
             .fill(pending ? Color(ns: Theme.dynamic(light: Theme.hex(0xFFF4DE), dark: Theme.hex(0x2B2314))) : Color.primary.opacity(0.035)))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
             .strokeBorder(Color(ns: Theme.amber).opacity(pending ? 0.5 : 0)))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .needsHalo(pending, cornerRadius: 10)
         .animation(Motion.when(Motion.ease(0.22)), value: pending)
     }
+
+    private var expandable: Bool { call.result != nil || (call.diffs != nil && call.status != .failed) }
 
     @ViewBuilder private var trailing: some View {
         if pending {
@@ -985,6 +1198,9 @@ struct ToolRow: View {
         } else {
             if ask?.answer == .allowAlways {
                 Text("Always allowed").font(.system(size: 11)).foregroundStyle(.tertiary)
+            }
+            if let d = call.diffs, call.status != .failed, !open {
+                DiffCounts(added: d.reduce(0) { $0 + $1.added }, removed: d.reduce(0) { $0 + $1.removed })
             }
             if call.status == .running {
                 ElapsedText(since: call.startedAt).font(.system(size: 11)).monospacedDigit().foregroundStyle(.tertiary)
@@ -994,8 +1210,11 @@ struct ToolRow: View {
 
     private func approval(_ ask: PermissionAsk) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            // The row truncates; the decision needs the whole command.
-            if ask.summary.count > 60 || ask.summary.contains("\n") {
+            // An edit is decided on what it changes.
+            if let d = call.diffs {
+                DiffView(diffs: d, maxLines: 200)
+            } else if ask.summary.count > 60 || ask.summary.contains("\n") {
+                // The row truncates; the decision needs the whole command.
                 Text(ask.summary).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
                     .padding(10).frame(maxWidth: .infinity, alignment: .leading)
                     .background(RoundedRectangle(cornerRadius: 8).fill(Color(ns: Theme.terminalBG)))
@@ -1085,36 +1304,51 @@ struct AskCard: View {
     }
 }
 
-/// A message waiting for the agent's turn to end.
-struct QueuedBubble: View {
-    let text: String
+/// Messages waiting for the agent's turn to end, tucked behind the top of the
+/// composer: clearly not sent yet, and each can go now, be edited or dropped.
+struct QueueTray: View {
     @ObservedObject var session: HarnessSession
-    let index: Int
+    let edit: (Int) -> Void
 
     var body: some View {
-        HStack {
-            Spacer(minLength: 80)
-            VStack(alignment: .trailing, spacing: 6) {
-                Text(text).font(.system(size: 14)).textSelection(.enabled)
-                    .padding(.horizontal, 14).padding(.vertical, 10)
-                    .background(RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.22), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
-                    .foregroundStyle(.secondary)
-                HStack(spacing: 10) {
-                    Label("Queued · sends when this turn ends", systemImage: "clock")
-                        .font(.system(size: 11)).foregroundStyle(.tertiary)
-                    Button("Send now") { session.sendQueuedNow(index) }
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "clock").font(.system(size: 10, weight: .semibold))
+                Text(session.queued.count == 1 ? "Queued · sends when this turn ends" : "\(session.queued.count) queued · sent together when this turn ends")
+                Spacer()
+            }
+            .font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+            ForEach(Array(session.queued.enumerated()), id: \.offset) { i, text in
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    let parts = Attachments.split(text)
+                    HStack(spacing: 6) {
+                        if !parts.files.isEmpty {
+                            Label("\(parts.files.count)", systemImage: "paperclip").font(.system(size: 11)).foregroundStyle(.secondary)
+                        }
+                        Text(parts.text).font(.system(size: 13)).lineLimit(2).truncationMode(.tail)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Button(session.engine.kind == .codex ? "Steer now" : "Send now") { session.sendQueuedNow(i) }
                         .buttonStyle(.plain).font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Color(ns: Theme.blue))
-                        .help("Add it to the running turn")
-                    Button { session.dropQueued(index) } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)) }
-                        .buttonStyle(.plain).foregroundStyle(.tertiary)
-                        .help("Don't send it")
-                        .accessibilityLabel("Remove queued message")
+                        .help(session.engine.kind == .codex ? "Add it to the running turn" : "Stop this turn and send it")
+                    Button { edit(i) } label: { Image(systemName: "pencil").font(.system(size: 11)) }
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
+                        .help("Edit").accessibilityLabel("Edit queued message")
+                    Button { session.dropQueued(i) } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)) }
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
+                        .help("Don't send it").accessibilityLabel("Remove queued message")
                 }
+                .padding(.horizontal, 10).padding(.vertical, 7)
+                .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.18), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
             }
         }
-        .transition(.opacity)
+        .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 10 + 16)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.primary.opacity(0.05)))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.primary.opacity(0.08)))
+        .padding(.horizontal, 12)
+        .padding(.bottom, -16 - 4) // under the composer's top edge
     }
 }
 

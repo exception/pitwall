@@ -77,8 +77,8 @@ protocol AwayChannel: AnyObject {
     func send(_ text: String, buttons: [[ChannelButton]], done: @escaping (MessageRef?) -> Void)
     /// The last failure talking to the service, for Settings.
     var lastError: String? { get set }
-    /// Replaces the text and removes the buttons.
-    func edit(_ ref: MessageRef, text: String)
+    /// Replaces the text and the buttons (none removes them).
+    func edit(_ ref: MessageRef, text: String, buttons: [[ChannelButton]])
     /// Tells the app the button press landed (Telegram's spinner, Slack's ack).
     func acknowledge(_ ackID: String, text: String?)
 }
@@ -214,21 +214,36 @@ final class TelegramChannel: AwayChannel {
         }
     }
 
+    private static func keyboard(_ buttons: [[ChannelButton]]) -> [String: Any] {
+        ["inline_keyboard": buttons.map { row in row.map { ["text": $0.label, "callback_data": $0.data] } }]
+    }
+
+    /// Text in the relay's markup, as HTML; if Telegram refuses the markup, as plain text.
+    private func formatted(_ method: String, _ base: [String: Any], _ text: String, done: @escaping ([String: Any]?) -> Void) {
+        var p = base
+        p["text"] = AwayFormat.telegramHTML(text)
+        p["parse_mode"] = "HTML"
+        call(method, p) { [weak self] o in
+            guard o == nil, let self else { done(o); return }
+            var plain = base
+            plain["text"] = AwayFormat.plain(text)
+            self.call(method, plain, done: done)
+        }
+    }
+
     func send(_ text: String, buttons: [[ChannelButton]], done: @escaping (MessageRef?) -> Void) {
         guard let chat = config().chatID else { done(nil); return }
-        var p: [String: Any] = ["chat_id": chat, "text": text, "disable_web_page_preview": true]
-        if !buttons.isEmpty {
-            p["reply_markup"] = ["inline_keyboard": buttons.map { row in row.map { ["text": $0.label, "callback_data": $0.data] } }]
-        }
-        call("sendMessage", p) { [id] o in
+        var p: [String: Any] = ["chat_id": chat, "disable_web_page_preview": true]
+        if !buttons.isEmpty { p["reply_markup"] = Self.keyboard(buttons) }
+        formatted("sendMessage", p, text) { [id] o in
             let mid = ((o?["result"] as? [String: Any])?["message_id"]).map { "\($0)" }
             done(mid.map { MessageRef(channel: id, chat: chat, id: $0) })
         }
     }
 
-    func edit(_ ref: MessageRef, text: String) {
-        call("editMessageText", ["chat_id": ref.chat, "message_id": Int(ref.id) ?? 0, "text": text,
-                                 "reply_markup": ["inline_keyboard": [[String: Any]]()]])
+    func edit(_ ref: MessageRef, text: String, buttons: [[ChannelButton]]) {
+        formatted("editMessageText", ["chat_id": ref.chat, "message_id": Int(ref.id) ?? 0, "disable_web_page_preview": true,
+                                      "reply_markup": Self.keyboard(buttons)], text) { _ in }
     }
 
     func acknowledge(_ ackID: String, text: String?) {
@@ -380,12 +395,12 @@ final class SlackChannel: NSObject, AwayChannel, URLSessionWebSocketDelegate {
     }
 
     private func blocks(_ text: String, _ buttons: [[ChannelButton]]) -> [[String: Any]] {
-        var b: [[String: Any]] = [["type": "section", "text": ["type": "mrkdwn", "text": text, "verbatim": true]]]
+        var b: [[String: Any]] = [["type": "section", "text": ["type": "mrkdwn", "text": AwayFormat.slack(text), "verbatim": true]]]
         for (i, row) in buttons.enumerated() {
             b.append(["type": "actions", "block_id": "pw-\(i)", "elements": row.enumerated().map { j, btn -> [String: Any] in
                 var e: [String: Any] = ["type": "button", "action_id": "pw-\(i)-\(j)", "value": btn.data,
                                         "text": ["type": "plain_text", "text": String(btn.label.prefix(75))]]
-                if btn.data.hasSuffix(":a") { e["style"] = "primary" } else if btn.data.hasSuffix(":d") { e["style"] = "danger" }
+                if btn.data.hasSuffix(":a") { e["style"] = "primary" } else if btn.data.hasSuffix(":d") || btn.data.hasSuffix("|stop") { e["style"] = "danger" }
                 return e
             }])
         }
@@ -396,7 +411,7 @@ final class SlackChannel: NSObject, AwayChannel, URLSessionWebSocketDelegate {
         let post: (String) -> Void = { [weak self] channel in
             guard let self else { return }
             self.call("chat.postMessage", token: Self.botToken,
-                      ["channel": channel, "text": text, "blocks": self.blocks(text, buttons)]) { o in
+                      ["channel": channel, "text": AwayFormat.plain(text), "blocks": self.blocks(text, buttons)]) { o in
                 done((o?["ts"] as? String).map { MessageRef(channel: self.id, chat: channel, id: $0) })
             }
         }
@@ -409,14 +424,16 @@ final class SlackChannel: NSObject, AwayChannel, URLSessionWebSocketDelegate {
         }
     }
 
-    func edit(_ ref: MessageRef, text: String) {
-        call("chat.update", token: Self.botToken, ["channel": ref.chat, "ts": ref.id, "text": text, "blocks": blocks(text, [])])
+    func edit(_ ref: MessageRef, text: String, buttons: [[ChannelButton]]) {
+        call("chat.update", token: Self.botToken, ["channel": ref.chat, "ts": ref.id, "text": AwayFormat.plain(text), "blocks": blocks(text, buttons)])
     }
 
     func acknowledge(_ ackID: String, text: String?) {}
 }
 
 extension AwayChannel {
+    func edit(_ ref: MessageRef, text: String) { edit(ref, text: text, buttons: []) }
+
     /// Polling timeouts are quiet; any other failure is kept to show in Settings.
     func noteResult(_ method: String, ok: Bool, _ o: [String: Any]?, _ err: Error?) {
         if ok {

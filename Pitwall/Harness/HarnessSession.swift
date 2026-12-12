@@ -45,6 +45,8 @@ struct ToolCall: Equatable {
     var startedAt = Date()
     /// Set when this call started a subagent.
     var sub: Subagent?
+    /// What an edit changed, file by file.
+    var diffs: [FileDiff]?
 }
 
 /// A tool waiting for the user's yes or no.
@@ -186,6 +188,8 @@ final class HarnessSession: ObservableObject, Identifiable {
     @Published var liveText = ""
     /// Messages waiting for the turn to end (engines that take one turn at a time).
     @Published var queued: [String] = []
+    /// Files picked for the next message, kept while you look at another chat.
+    var pendingFiles: [URL] = []
     @Published var liveThinking = false
     @Published var state: AgentState = .idle
     @Published var running = false
@@ -315,6 +319,17 @@ final class HarnessSession: ObservableObject, Identifiable {
         }
     }
 
+    /// The chat is being deleted: stop following it and don't start it again.
+    func shutDown() {
+        outbox.removeAll()
+        queued.removeAll()
+        wantsStart = false
+        generation += 1
+        link?.close()
+        link = nil
+        running = false
+    }
+
     /// Starts (or resumes) the engine; queued lines go once it's up.
     private func start() {
         guard !connecting else { return }
@@ -365,7 +380,8 @@ final class HarnessSession: ObservableObject, Identifiable {
         // An engine may hold the message until it's ready; it still has to be running.
         if out.isEmpty { if outputSink == nil && (link == nil || !running) { wantsStart = true; start() } } else { deliver(out) }
         if record?.title == nil {
-            updateRecord { $0.title = ClaudeIntegration.name(fromTask: t) }
+            let words = Attachments.split(t).text
+            updateRecord { $0.title = words.isEmpty ? "Attachment" : ClaudeIntegration.name(fromTask: words) }
         }
     }
 

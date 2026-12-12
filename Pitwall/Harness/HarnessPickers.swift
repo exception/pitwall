@@ -218,6 +218,7 @@ struct PermissionPicker: View {
         case "default", "untrusted": return "hand.raised"
         case "acceptEdits", "on-request": return "bolt.shield"
         case "plan", "read-only": return "eye"
+        case "auto": return "sparkles"
         default: return "lock.shield"
         }
     }

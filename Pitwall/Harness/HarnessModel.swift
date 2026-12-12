@@ -80,6 +80,8 @@ struct HarnessSessionRecord: Codable, Identifiable, Equatable {
     var movedToTile: String?
     /// Continued from a terminal tile (its name).
     var fromTile: String?
+    /// Text typed in the composer but not sent yet.
+    var draft: String?
 
     var displayTitle: String { (title?.isEmpty == false ? title : nil) ?? "New chat" }
 }
