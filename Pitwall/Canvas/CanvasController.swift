@@ -729,7 +729,7 @@ final class CanvasController: NSObject {
 
     /// The rect a full-screen tile fills: the canvas area beside the sidebar.
     private var fullScreenRect: CGRect {
-        let left: CGFloat = (model?.sidebarVisible ?? true) ? 272 : 10
+        let left: CGFloat = 272
         return CGRect(x: left, y: 34, width: canvas.bounds.width - left - 10, height: canvas.bounds.height - 44)
     }
 
@@ -842,6 +842,9 @@ final class CanvasController: NSObject {
         m.addItem(MenuAction("Put in a frame") { [weak self] in self?.newFrame(around: [id]) })
         if t.isTerminalBacked {
             m.addItem(MenuAction("Restart session") { [weak self] in self?.restartSession(id) })
+        }
+        if canMoveToChat(t) {
+            m.addItem(MenuAction("Continue as a chat") { [weak self] in self?.moveToChat(id) })
         }
         if let name = t.follows, t.state == .working {
             m.addItem(MenuAction("Stop \(name)") { [weak self] in self?.stopFollowed(id) })
@@ -983,21 +986,38 @@ final class CanvasController: NSObject {
     /// Delivers a message from one tile's agent to a linked (or portaled) tile's agent.
     @discardableResult
     func sendMessage(from: String, to: String, text: String) -> Result<Delivery, PortalError> {
+        // To a harness chat: only from tiles it started; it reads it as a new message.
+        if let c = store.findChat(to) {
+            guard let src = store.findTile(from)?.tile, src.delegatedBy == to else {
+                return .failure(PortalError("Only tiles that harness agent started can message it."))
+            }
+            guard let s = HarnessSessions.shared.session(to, boardID: c.board.id) else { return .failure(PortalError("That chat is gone.")) }
+            var msg = AgentMessage(from: from, fromName: src.displayName, text: text)
+            if [.logs, .pr, .run].contains(src.kind) { msg.noReply = true }
+            s.send(Self.format(msg))
+            return .success(.delivered)
+        }
         guard let (b, target) = store.findTile(to) else { return .failure(PortalError("No such tile")) }
-        guard let route = Portals.route(from: from, to: to, boards: store.boards, portals: store.portals) else {
+        let chatSource = store.findChat(from)
+        if chatSource != nil, target.delegatedBy != from {
+            return .failure(PortalError("You can message only the wall agents you started (see list_links)."))
+        }
+        let route = chatSource == nil ? Portals.route(from: from, to: to, boards: store.boards, portals: store.portals) : nil
+        guard chatSource != nil || route != nil else {
             return .failure(PortalError("Those tiles aren't linked. Ask the user to connect them on the canvas, or use open_portal for an agent on another board."))
         }
         guard target.kind == .agent || hookedTiles.contains(to) else { return .failure(PortalError("\(target.displayName) isn't running an agent.")) }
         let srcInfo = store.findTile(from)
         let source = srcInfo?.tile
-        var fromName = source?.displayName ?? from
+        var fromName = chatSource.map { ($0.agent?.name ?? "Harness agent") + " (harness)" } ?? source?.displayName ?? from
         switch route {
-        case .link(let link, let lb):
+        case .link(let link, let lb)?:
             store.update(lb.id) { bb in if let i = bb.links.firstIndex(where: { $0.id == link.id }) { bb.links[i].lastActivity = Date() } }
             if lb.id == board.id { canvas.linksView.pulse(link: link, fromTile: from, text: text) }
-        case .portal(let p):
+        case .portal(let p)?:
             if let sb = srcInfo?.board { fromName += " (\(sb.name))" }
             portalTransit(p, from: from, to: to)
+        case nil: break
         }
         var msg = AgentMessage(from: from, fromName: fromName, text: text)
         if [.logs, .pr, .run].contains(source?.kind) { msg.noReply = true }
@@ -1080,6 +1100,12 @@ final class CanvasController: NSObject {
             if let message { $0.statusMessage = message }
         }
         if changed && s == .waiting { notifyAttention(id) }
+        // Agents without hooks (Codex) report to their harness chat when they stop.
+        if changed, s == .done || s == .error, t.delegatedBy != nil, t.kind == .agent, !hookedTiles.contains(id),
+           t.state == .working {
+            let tail = t.sessionID.flatMap { Sessions.scrollback($0, bytes: 6000) }.map(Sessions.plain) ?? ""
+            reportToChat(id, result: String(tail.suffix(2500)), failed: s == .error)
+        }
         // It no longer needs you: drop its "needs you" toasts.
         if changed && t.state == .waiting && s != .waiting { model?.toasts.removeAll { $0.tileID == id && $0.kind == .attention } }
         if changed { model?.objectWillChange.send(); updateAttentionBadge() }
@@ -1106,6 +1132,10 @@ final class CanvasController: NSObject {
             c.title = t.displayName
             c.body = t.statusMessage ?? "Needs your input"
             c.userInfo = ["tile": id]
+            if let p = ApprovalCenter.shared.pending(for: id) {
+                c.userInfo["pending"] = p.id
+                c.categoryIdentifier = "pw.approval"
+            }
             UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "pw-\(id)-\(Date().timeIntervalSince1970)", content: c, trigger: nil))
             NSApp.requestUserAttention(.informationalRequest)
         }
@@ -1263,6 +1293,7 @@ final class CanvasController: NSObject {
     /// Pipeline links: send a finished turn's result downstream.
     func handOff(from tileID: String, result: String) {
         guard let (b, src) = store.findTile(tileID) else { return }
+        if src.delegatedBy != nil { reportToChat(tileID, result: result) }
         for link in b.links where link.from == tileID && link.isHandoff {
             let recent = (handoffLog[link.id] ?? []).filter { Date().timeIntervalSince($0) < 600 }
             guard recent.count < 4 else {
@@ -1275,6 +1306,25 @@ final class CanvasController: NSObject {
             if case .failure(let err) = sendMessage(from: tileID, to: link.to, text: text) {
                 model?.toast(.init(kind: .error, title: "Couldn't hand off", body: err.message, tileID: link.to))
             }
+        }
+    }
+
+    /// A wall agent a harness chat started finished a turn: send the chat its result.
+    func reportToChat(_ tileID: String, result: String, failed: Bool = false) {
+        guard let src = store.findTile(tileID)?.tile, let chatID = src.delegatedBy, store.findChat(chatID) != nil else { return }
+        let key = "chat:" + tileID
+        let recent = (handoffLog[key] ?? []).filter { Date().timeIntervalSince($0) < 600 }
+        guard recent.count < 6 else {
+            model?.toast(.init(kind: .info, title: "Reports paused", body: "\(src.displayName) reported back 6 times in 10 minutes.", tileID: tileID))
+            return
+        }
+        handoffLog[key] = recent + [Date()]
+        var text = "Wall agent \"\(src.displayName)\" (tile \(tileID)) \(failed ? "stopped with an error" : "finished its turn")."
+        if let br = src.branch { text += " Its work is on branch \(br)\(src.worktree.map { " in \($0)" } ?? "")." }
+        let r = result.trimmingCharacters(in: .whitespacesAndNewlines)
+        text += r.isEmpty ? " It left no final message; read_tile shows its output." : " Its result:\n\n" + String(r.suffix(4000))
+        if case .failure(let err) = sendMessage(from: tileID, to: chatID, text: text) {
+            model?.toast(.init(kind: .error, title: "Couldn't report back", body: err.message, tileID: tileID))
         }
     }
 
@@ -1716,7 +1766,7 @@ final class CanvasController: NSObject {
         for id in nr where !markedNotRunning.contains(id) && !store.portals(of: id).isEmpty {
             markedNotRunning.insert(id)
             guard let t = store.findTile(id)?.tile, !(t.statusMessage?.hasPrefix("Starts when you open") ?? false) else { continue }
-            store.updateTile(id) { $0.state = .idle; $0.statusMessage = "Not running (Pitwall restarted). Open its board to restart it." }
+            store.updateTile(id) { $0.state = .idle; $0.statusMessage = "Not running (Pitwall restarted). Open its workspace to restart it." }
             model?.objectWillChange.send()
         }
     }

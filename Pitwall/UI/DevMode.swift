@@ -246,7 +246,7 @@ struct DevHUD: View {
                     row("Zoom", String(format: "%.0f%%  (%.0f, %.0f)", s.zoom * 100, s.origin.x, s.origin.y))
                     row("Tiles", "\(s.visibleTiles)/\(s.tiles) visible · \(s.liveTerminals) term")
                     row("Frames · links", "\(s.frames) · \(s.links)")
-                    row("Boards", "\(s.boards)")
+                    row("Workspaces", "\(s.boards)")
                     row("Focused", s.focused)
                 }
                 group("Agents") {

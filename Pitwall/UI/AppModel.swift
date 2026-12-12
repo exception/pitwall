@@ -11,6 +11,9 @@ struct Toast: Identifiable, Equatable {
     var tileID: String?
     /// Portal toasts: the button jumps through this portal.
     var portalID: String? = nil
+    /// Harness chat toasts: the chat they're about.
+    var chatBoardID: String? = nil
+    var chatSessionID: String? = nil
 }
 
 struct BoardActivity: Equatable {
@@ -91,6 +94,8 @@ enum ImageAttachments {
 
 /// UI state shared by the SwiftUI overlays.
 final class AppModel: ObservableObject {
+    /// The window's model, for views deep in the harness that act on the wall.
+    static weak var current: AppModel?
     weak var controller: CanvasController?
     let store = Store.shared
 
@@ -126,24 +131,30 @@ final class AppModel: ObservableObject {
     /// A tile is filling the window; canvas chrome steps aside.
     @Published var fullScreen = false
     @Published var inboxOpen = false
+    /// Bumped to put the cursor in the harness composer.
+    @Published var harnessFocusToken = 0
+    /// The agent whose panel is open in the harness sidebar.
+    @Published var editingAgentID: String?
+    /// The loadout column beside a harness chat.
+    @Published var loadoutOpen = UserDefaults.standard.object(forKey: "loadoutOpen") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(loadoutOpen, forKey: "loadoutOpen") }
+    }
     @Published var searchOpen = false
     let search = SearchModel()
     @Published var inboxSelection: String?
-    @Published var sidebarVisible = UserDefaults.pitwall.object(forKey: "sidebarVisible") as? Bool ?? true {
-        didSet { UserDefaults.pitwall.set(sidebarVisible, forKey: "sidebarVisible") }
-    }
 
     var onPickerChange: (() -> Void)?
     private var bag = Set<AnyCancellable>()
 
     init() {
+        Self.current = self
         store.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { self?.objectWillChange.send() }
         }.store(in: &bag)
     }
 
     var canvasInsets: NSEdgeInsets {
-        NSEdgeInsets(top: 76, left: sidebarVisible ? 290 : 24, bottom: 150, right: 30)
+        NSEdgeInsets(top: 76, left: 290, bottom: 150, right: 30)
     }
 
     var board: Board { store.current }
@@ -290,6 +301,11 @@ final class AppModel: ObservableObject {
     /// Answers a permission prompt from a toast: through the hook when one is
     /// waiting, otherwise by typing the choice into Claude's prompt.
     func answer(_ t: Toast, allow: Bool) {
+        if let sid = t.chatSessionID, let s = HarnessSessions.shared.existing(sid) {
+            if let a = s.openAsks.first(where: { !$0.isQuestion }) { s.answer(a.requestID, allow ? .allow : .deny) }
+            dismiss(t)
+            return
+        }
         guard let id = t.tileID else { return }
         if let p = ApprovalCenter.shared.pending(for: id) {
             ApprovalCenter.shared.decide(p.id, allow ? .allow : .deny)
@@ -329,6 +345,11 @@ final class AppModel: ObservableObject {
     }
 
     func goTo(_ t: Toast) {
+        if let b = t.chatBoardID, let sid = t.chatSessionID {
+            openChat(board: b, session: sid)
+            dismiss(t)
+            return
+        }
         guard let id = t.tileID, let ctl = controller else { return }
         if let (b, _) = store.findTile(id), b.id != store.currentBoardID { ctl.switchBoard(b.id) }
         ctl.flyTo(tileID: id, fill: false)

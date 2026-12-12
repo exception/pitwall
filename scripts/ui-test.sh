@@ -381,7 +381,126 @@ scenario_portal() {
   stop_app
 }
 
-if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal); fi
+wait_chat() { local n=0; until $H ui chatstate 2>/dev/null | grep -q "^$1"; do (( ++n > $2 * 4 )) && return 1; sleep 0.25; done; }
+
+scenario_harness() {
+  echo "harness: chats replay recorded engines (no network, no cost): approvals, questions, Codex"
+  reset
+  # Fake claude/codex commands that play back Tests/Fixtures/harness recordings.
+  local FAKE=$PWD/$OUT/fake-bin FIX=$PWD/Tests/Fixtures/harness ID
+  mkdir -p $FAKE
+  for e in claude codex; do
+    print -r -- "#!/bin/zsh
+PITWALL_FAKE_ARGV_LOG=$PWD/$OUT/argv.log exec python3 $PWD/scripts/fake-engine.py \"\$(cat $FAKE/$e.fixture)\" \"\$@\"" > $FAKE/$e
+    chmod +x $FAKE/$e
+  done
+  export PITWALL_CLAUDE_BIN=$FAKE/claude PITWALL_CODEX_BIN=$FAKE/codex
+  rm -f $OUT/argv.log
+  start_app
+  $H ui mode harness >/dev/null
+
+  # 1. Claude asks before running a command; Allow lets it finish.
+  echo $FIX/claude/04_permissions_allow_deny_always.jsonl > $FAKE/claude.fixture
+  ID=$($H ui chat "--agent claude Use the Bash tool to run exactly: touch p_allow.txt")
+  wait_chat waiting 20
+  check "Claude approval waits for you" '$H ui chatstate | grep -q "^waiting"'
+  $H ui snapshot $PWD/$OUT/harness-approval.png >/dev/null
+  $H ui answer allow >/dev/null
+  wait_chat done 20
+  check "Allow went to Claude and the turn finished" 'grep -q "\"behavior\":\"allow\"" $PITWALL_HOME/chats/$ID.log && $H ui chatstate | grep -q "^done"'
+
+  # 1b. Fork the finished chat: a new chat resumes a copy of the conversation.
+  local FORK=$($H ui fork)
+  $H ui chat "--same Go on" >/dev/null 2>&1
+  sleep 3
+  check "fork made a new chat ($FORK)" '[[ $FORK == h-* && $FORK != $ID ]]'
+  check "fork launched Claude with --fork-session" 'grep -q -- "--fork-session" $OUT/argv.log'
+
+  # 1c. A schedule into this chat runs now and shows up in its history.
+  local SCH=$($H ui schedule "0 9 * * 1-5 | Say hi")
+  sleep 3
+  check "scheduled run recorded ($($H ui schedule list | head -1))" '$H ui schedule list | grep -q "$SCH 0 9 \* \* 1-5 runs=\(running\|ran\)"'
+  check "schedules saved to disk" 'grep -q "$SCH" $PITWALL_HOME/harness/schedules.json'
+
+  # 2. A question card: the pick goes back as the tool's answer.
+  echo $FIX/claude/12_ask_user_question.jsonl > $FAKE/claude.fixture
+  ID=$($H ui chat "--agent claude Ask me which colour I prefer")
+  wait_chat waiting 20
+  $H ui snapshot $PWD/$OUT/harness-question.png >/dev/null
+  $H ui pick Blue >/dev/null
+  wait_chat done 20
+  check "question answered with Blue" 'grep -q "Which colour do you prefer?\":\"Blue" $PITWALL_HOME/chats/$ID.log && $H ui chatstate | grep -q "^done"'
+
+  # 2b. Delegation: the chat's Pitwall MCP server starts a wall agent (a shell
+  # command here, so nothing costs anything), and its Stop comes back to the chat.
+  local BID=$(cd "$PITWALL_HOME/boards" && ls -t | head -1 | sed 's/\.json$//')
+  local START='{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"start_agent","arguments":{"task":"echo wall-done","agent":"shell","worktree":false}}}'
+  local TILE=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' "$START" \
+    | (HABS="$PWD/$H"; cd /tmp && env -u PITWALL_TILE_ID -u PITWALL_SOCKET PITWALL_CHAT_ID=$ID PITWALL_BOARD_ID=$BID "$HABS" mcp) | grep -o 't-[0-9a-f]\{8\}' | head -1)
+  echo '{"last_assistant_message":"Printed wall-done."}' | env -u PITWALL_SOCKET PITWALL_TILE_ID=$TILE PITWALL_BOARD_ID=$BID $H hook Stop
+  sleep 2
+  check "chat started a wall agent" '[[ -n "$TILE" ]] && grep -q "\"delegatedBy\" *: *\"$ID\"" $PITWALL_HOME/boards/$BID.json'
+  check "wall agent's result came back to the chat" 'grep -q "Pitwall message from .*Printed wall-done" $PITWALL_HOME/chats/$ID.log'
+  $H ui snapshot $PWD/$OUT/harness-delegation.png >/dev/null
+
+  # 3. Codex asks before a command; Allow sends "accept".
+  echo $FIX/codex/05_approvals_command_filechange.jsonl > $FAKE/codex.fixture
+  ID=$($H ui chat "--agent codex Run touch cx_accept.txt")
+  wait_chat waiting 30
+  check "Codex approval waits for you" '$H ui chatstate | grep -q "^waiting"'
+  $H ui answer allow >/dev/null
+  wait_chat done 20
+  check "accept went to Codex and the turn finished" 'grep -q "\"decision\":\"accept\"" $PITWALL_HOME/chats/$ID.log && $H ui chatstate | grep -q "^done"'
+  $H ui snapshot $PWD/$OUT/harness-codex.png >/dev/null
+
+  unset PITWALL_CLAUDE_BIN PITWALL_CODEX_BIN
+  stop_app
+}
+
+scenario_away() {
+  echo "away: approvals go to a (fake) Telegram bot and are answered from the phone"
+  reset
+  local FAKE=$PWD/$OUT/fake-bin FIX=$PWD/Tests/Fixtures/harness ID TG=18765
+  mkdir -p $FAKE $PITWALL_HOME
+  print -r -- "#!/bin/zsh
+exec python3 $PWD/scripts/fake-engine.py \"\$(cat $FAKE/claude.fixture)\" \"\$@\"" > $FAKE/claude
+  chmod +x $FAKE/claude
+  python3 scripts/fake-telegram.py $TG >/dev/null 2>&1 & local TGPID=$!
+  # A paired bot: owner 777. The token only reaches the fake server.
+  print -r -- '{"telegram-bot":"123:test"}' > $PITWALL_HOME/secrets.json; chmod 600 $PITWALL_HOME/secrets.json
+  print -r -- '{"telegram":{"ownerID":"777","chatID":"777","botName":"fake_bot"},"slack":{}}' > $PITWALL_HOME/channels.json
+  export PITWALL_CLAUDE_BIN=$FAKE/claude PITWALL_TELEGRAM_API=http://127.0.0.1:$TG
+  start_app
+  $H ui mode harness >/dev/null
+  $H ui away on >/dev/null
+  echo $FIX/claude/04_permissions_allow_deny_always.jsonl > $FAKE/claude.fixture
+  ID=$($H ui chat "--agent claude Use the Bash tool to run exactly: touch p_allow.txt")
+  wait_chat waiting 20
+  sleep 4
+  local TOKEN=$(curl -s http://127.0.0.1:$TG/_log | python3 -c "
+import json,sys
+for c in json.load(sys.stdin):
+    if c['method']=='sendMessage' and 'reply_markup' in c['params']:
+        print(c['params']['reply_markup']['inline_keyboard'][0][0]['callback_data'].split(':')[0])")
+  check "approval sent to the phone with buttons" '[[ -n "$TOKEN" ]]'
+  # A stranger's tap does nothing; the owner's tap allows.
+  curl -s -X POST http://127.0.0.1:$TG/_push -d "{\"callback_query\":{\"id\":\"cq1\",\"from\":{\"id\":999},\"data\":\"${TOKEN}:a\",\"message\":{\"message_id\":100,\"chat\":{\"id\":999}}}}" >/dev/null
+  sleep 3
+  check "stranger can't answer" '$H ui chatstate | grep -q "^waiting"'
+  curl -s -X POST http://127.0.0.1:$TG/_push -d "{\"callback_query\":{\"id\":\"cq2\",\"from\":{\"id\":777},\"data\":\"${TOKEN}:a\",\"message\":{\"message_id\":100,\"chat\":{\"id\":777}}}}" >/dev/null
+  wait_chat done 20
+  check "owner's Allow reached Claude" 'grep -q "\"behavior\":\"allow\"" $PITWALL_HOME/chats/$ID.log && $H ui chatstate | grep -q "^done"'
+  sleep 2
+  check "phone message edited after the answer" 'curl -s http://127.0.0.1:$TG/_log | grep -q editMessageText'
+  check "done notice sent" 'curl -s http://127.0.0.1:$TG/_log | grep -q "finished"'
+  [[ -n ${AWAY_DEBUG:-} ]] && { curl -s http://127.0.0.1:$TG/_log | python3 -m json.tool | cut -c1-160 | tail -40; $H ui chatstate; tail -c 1500 $PITWALL_HOME/chats/$ID.log; }
+  $H ui away off >/dev/null
+  unset PITWALL_CLAUDE_BIN PITWALL_TELEGRAM_API
+  stop_app
+  kill $TGPID 2>/dev/null
+}
+
+if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal harness away); fi
 for s in $scenarios; do scenario_$s; done
 reset
 echo; [[ $FAILED == 0 ]] && echo "All UI scenarios passed. Screenshots: $OUT/" || { echo "Some UI scenarios FAILED. See $OUT/"; exit 1; }

@@ -1,0 +1,623 @@
+import Foundation
+import Combine
+
+/// One entry in a harness chat, whatever engine produced it.
+struct ChatItem: Identifiable, Equatable {
+    enum Kind: Equatable {
+        case user(String)
+        case assistant(String)
+        case thinking(String)
+        case tool(ToolCall)
+        case ask(PermissionAsk)
+        case notice(String, isError: Bool)
+        case turnEnd(TurnSummary)
+        /// A quiet line in the chat: a loadout change and when it takes effect.
+        case divider(String)
+    }
+    var id: String
+    var kind: Kind
+    /// The subagent call this belongs to; nil for the chat's own items.
+    var parent: String? = nil
+}
+
+/// A subagent a tool call started, and how it's going.
+struct Subagent: Equatable {
+    enum Status: String, Equatable { case running, completed, failed, stopped }
+    /// What sort it is ("general-purpose", "Explore").
+    var kind: String
+    var description: String
+    var status: Status = .running
+    /// Its latest step, in a few words ("Running ls").
+    var doing: String?
+    var tokens: Int?
+    var startedAt = Date()
+    var endedAt: Date?
+}
+
+struct ToolCall: Equatable {
+    enum Status: Equatable { case running, done, failed, denied }
+    var name: String
+    /// One line: the command, the file, the query.
+    var summary: String
+    var detail: String?
+    var result: String?
+    var status: Status = .running
+    var startedAt = Date()
+    /// Set when this call started a subagent.
+    var sub: Subagent?
+}
+
+/// A tool waiting for the user's yes or no.
+struct PermissionAsk: Equatable {
+    enum Answer: String, Equatable { case allow, allowAlways, deny, expired }
+    var requestID: String
+    /// The tool call this asks about, when the engine says.
+    var toolUseID: String?
+    var tool: String
+    var summary: String
+    var detail: String?
+    /// The engine's request, kept to build the reply.
+    var raw: [String: JSONValue]
+    var canAlways: Bool
+    var answer: Answer?
+    /// Set when the agent is asking the user to choose, not for permission.
+    var questions: [AskQuestion]?
+    /// The user's picks, by question id.
+    var answers: [String: [String]]?
+
+    var isQuestion: Bool { questions != nil }
+}
+
+/// One question an agent asks, with its choices.
+struct AskQuestion: Equatable, Identifiable {
+    /// What the answer is keyed by (Claude: the question's text; Codex: its id).
+    var id: String
+    var header: String
+    var text: String
+    var options: [EngineOption]
+    var multiSelect = false
+    var allowsOther = true
+}
+
+struct TurnSummary: Equatable {
+    var seconds: Double?
+    var costUSD: Double?
+    var interrupted: Bool
+    var outputTokens: Int?
+}
+
+/// What the agent is doing right now, in words, for the activity bar.
+struct Activity: Equatable {
+    enum Phase: Equatable { case starting, thinking, writing, tool, waiting }
+    var phase: Phase
+    var verb: String
+    var detail: String?
+    var since: Date?
+
+    /// "Bash" → "Running", "Read" → "Reading", and so on.
+    static func verb(forTool name: String) -> String {
+        if name.hasPrefix("mcp__") {
+            let server = name.split(separator: "__").dropFirst().first.map(String.init) ?? "a tool"
+            return "Using " + server.replacingOccurrences(of: "_", with: " ")
+        }
+        switch name {
+        case "Bash", "BashOutput", "Shell", "shell", "commandExecution": return "Running"
+        case "Wait": return "Waiting"
+        case "Image": return "Making an image"
+        case "Read", "NotebookRead": return "Reading"
+        case "Edit", "MultiEdit", "NotebookEdit", "fileChange": return "Editing"
+        case "Write": return "Writing"
+        case "Grep", "Glob", "LS": return "Searching"
+        case "WebFetch": return "Fetching"
+        case "WebSearch", "webSearch": return "Searching the web"
+        case "Task", "Agent": return "Delegating"
+        case "TodoWrite": return "Planning"
+        case "Skill": return "Loading skill"
+        default: return "Using " + name
+        }
+    }
+}
+
+/// What an engine adapter does: build its command line, read its lines into
+/// chat items, and turn user actions into lines for it.
+protocol ChatEngine: AnyObject {
+    var kind: EngineKind { get }
+    func launch(_ s: HarnessSession, resume: Bool) -> ChatLink.Start
+    /// Lines to send right after this connection started the engine.
+    func handshake(_ s: HarnessSession) -> [Data]
+    func ingest(tag: Character, json: [String: Any], session s: HarnessSession)
+    func message(_ text: String, session s: HarnessSession) -> [Data]
+    func interrupt(_ s: HarnessSession) -> [Data]
+    func answer(_ ask: PermissionAsk, _ answer: PermissionAsk.Answer, session s: HarnessSession) -> [Data]
+    func setModel(_ model: String, session s: HarnessSession) -> [Data]
+    func setEffort(_ effort: String, session s: HarnessSession) -> [Data]
+    func setPermissionMode(_ mode: String, session s: HarnessSession) -> [Data]
+    /// Adds to the running turn instead of interrupting it, where the engine can.
+    func steer(_ text: String, session s: HarnessSession) -> [Data]?
+    /// Answers a question ask: picks by question id.
+    func answerQuestions(_ ask: PermissionAsk, _ answers: [String: [String]], session s: HarnessSession) -> [Data]
+    var models: [ModelOption] { get }
+    /// Efforts for models that don't list their own.
+    var efforts: [EngineOption] { get }
+    var permissionModes: [EngineOption] { get }
+}
+
+/// A choice in the loadout pickers, with a line saying what it means.
+struct EngineOption: Identifiable, Equatable {
+    var id: String
+    var label: String
+    var detail: String = ""
+}
+
+struct ModelOption: Identifiable, Equatable {
+    var id: String
+    var label: String
+    var detail: String = ""
+    var isDefault = false
+    /// Older or legacy models go under "More models".
+    var isOlder = false
+    /// Relative price, 1–3, where known.
+    var price: Int?
+    /// nil = the engine's list.
+    var efforts: [EngineOption]?
+    var defaultEffort: String?
+}
+
+extension ChatEngine {
+    func answerQuestions(_ ask: PermissionAsk, _ answers: [String: [String]], session s: HarnessSession) -> [Data] { [] }
+
+    func efforts(for model: String?) -> [EngineOption] {
+        models.first { $0.id == model }?.efforts ?? efforts
+    }
+
+    func steer(_ text: String, session s: HarnessSession) -> [Data]? { nil }
+}
+
+/// A live harness session in the app: the transcript, its state, and the
+/// connection to the engine in the daemon.
+final class HarnessSession: ObservableObject, Identifiable {
+    static let needsYou = Notification.Name("HarnessSessionNeedsYou")
+    /// A turn finished (working or waiting → done).
+    static let finished = Notification.Name("HarnessSessionFinished")
+    let id: String
+    let boardID: String
+    @Published private(set) var items: [ChatItem] = []
+    /// Text (or thinking) still streaming in, shown after the items.
+    @Published var liveText = ""
+    /// Messages waiting for the turn to end (engines that take one turn at a time).
+    @Published var queued: [String] = []
+    @Published var liveThinking = false
+    @Published var state: AgentState = .idle
+    @Published var running = false
+    @Published var costUSD: Double?
+    @Published var contextPct: Int?
+    @Published var model: String?
+    @Published var lastError: String?
+    /// When the current turn began, and output tokens so far in it.
+    @Published var turnStartedAt: Date?
+    @Published var turnTokens = 0
+
+    let engine: ChatEngine
+    private var link: ChatLink?
+    private var lines = 0
+    private var connecting = false
+    private var outbox: [Data] = []
+    /// The engine should be started once the current connection settles.
+    private var wantsStart = false
+    private var index: [String: Int] = [:]
+    /// Where an item sits in the chat.
+    func position(of id: String) -> Int? { index[id] }
+
+    init(record: HarnessSessionRecord, boardID: String, engine: ChatEngine) {
+        id = record.id
+        self.boardID = boardID
+        self.engine = engine
+        costUSD = record.costUSD
+        contextPct = record.contextPct
+        model = record.model
+    }
+
+    var record: HarnessSessionRecord? { Store.shared.board(boardID)?.harness?.session(id) }
+    var agent: HarnessAgent? {
+        guard let r = record else { return nil }
+        return Store.shared.board(boardID)?.harness?.agent(r.agentID)
+    }
+
+    /// The chat's model: the closest level's pick (chat, agent, workspace, Settings).
+    var chosenModel: String? { resolved(\.model)?.value }
+    var chosenEffort: String? { resolved(\.effort)?.value }
+    var chosenPermissionMode: String? { resolved(\.permissionMode)?.value }
+
+    /// A loadout change that needs the engine restarted waits for the turn to end.
+    private var restartPending = false
+
+    /// Restarts the engine (it resumes the conversation on the next message) so
+    /// launch-time settings like skills and integrations take effect.
+    func restartAfterTurn() {
+        guard running, outputSink == nil else { return }
+        if state == .working || state == .waiting { restartPending = true; return }
+        restartPending = false
+        let id = self.id
+        DispatchQueue.global().async { Sessions.kill(id) }
+    }
+
+    func updateRecord(_ change: @escaping (inout HarnessSessionRecord) -> Void) {
+        Store.shared.update(boardID) { b in
+            guard let i = b.harness?.sessions.firstIndex(where: { $0.id == self.id }) else { return }
+            change(&b.harness!.sessions[i])
+        }
+    }
+
+    // MARK: Connection
+
+    /// Reads the transcript, and follows the engine if it's running.
+    func connect() {
+        guard link == nil, !connecting else { return }
+        open(spawn: nil)
+    }
+
+    /// The running daemon predates chats (it outlives app updates, keeping terminals alive).
+    static var daemonIsOld: Bool {
+        if let known = oldDaemon { return known }
+        guard let r = try? UnixSocket.roundTrip(PitwallPaths.daemonSocket.path, DaemonRequest(op: .ping), as: DaemonResponse.self, timeout: 2) else {
+            return false  // Not running yet: the launcher starts the current one.
+        }
+        let old = r.text?.contains("chat") != true
+        oldDaemon = old
+        return old
+    }
+    static var oldDaemon: Bool?
+    static let oldDaemonMessage = "Pitwall's background service is from before this update and can't run chats. Restart it: terminals and agents pick up where they left off."
+
+
+    private var generation = 0
+
+    private func open(spawn: ChatLink.Start?) {
+        if Self.daemonIsOld { lastError = Self.oldDaemonMessage; return }
+        connecting = true
+        generation += 1
+        let gen = generation
+        // Events from a connection this one replaced are dropped.
+        link = ChatLink(id: id, fromLine: lines, spawn: spawn) { [weak self] e in
+            guard let self, gen == self.generation else { return }
+            self.handle(e)
+        }
+        if link == nil { connecting = false; lastError = "Couldn't reach the session daemon." }
+    }
+
+    private func handle(_ e: ChatLink.Event) {
+        switch e {
+        case .attached(let alive, let created):
+            connecting = false
+            running = alive
+            if created {
+                for l in engine.handshake(self) { link?.send(l) }
+            }
+            if alive { wantsStart = false; flushOutbox() } else if !outbox.isEmpty || wantsStart { start() }
+        case .line(let tag, let json):
+            if tag != "e" { lines += 1 }
+            guard let obj = try? JSONSerialization.jsonObject(with: json) as? [String: Any] else { return }
+            if tag == "m" {
+                if obj["start"] != nil { running = true; lastError = nil }
+                if let code = obj["exit"] as? Int { engineExited(code: code, stderr: obj["stderr"] as? String) }
+                return
+            }
+            engine.ingest(tag: tag, json: obj, session: self)
+        case .failed(let err):
+            connecting = false
+            link = nil
+            lastError = err
+        case .closed:
+            connecting = false
+            link = nil
+            running = false
+            if !outbox.isEmpty || wantsStart { start() }
+        }
+    }
+
+    /// Starts (or resumes) the engine; queued lines go once it's up.
+    private func start() {
+        guard !connecting else { return }
+        generation += 1
+        link?.close()
+        link = nil
+        let resume = record?.engineSessionID != nil
+        open(spawn: engine.launch(self, resume: resume))
+    }
+
+    private func flushOutbox() {
+        guard let link, running else { return }
+        outbox.forEach(link.send)
+        outbox.removeAll()
+    }
+
+    private func engineExited(code: Int, stderr: String?) {
+        running = false
+        // Questions the engine asked die with it.
+        for i in items.indices {
+            if case .ask(var a) = items[i].kind, a.answer == nil { a.answer = .expired; items[i].kind = .ask(a) }
+            if case .tool(var t) = items[i].kind, t.status == .running { t.status = .failed; items[i].kind = .tool(t) }
+        }
+        liveText = ""
+        if state == .working || state == .waiting { setState(code == 0 ? .idle : .error) }
+        if code != 0 && code != 143 && code != 137 {
+            let tail = stderr?.split(separator: "\n").suffix(3).joined(separator: "\n") ?? ""
+            append(ChatItem(id: "exit-\(lines)", kind: .notice("The engine stopped (exit \(code)). " + tail, isError: true)))
+        }
+    }
+
+    // MARK: User actions
+
+    func send(_ text: String) {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        if let cap = overTokenCap {
+            append(ChatItem(id: "cap-\(items.count)", kind: .notice("This chat has used its \(Self.tokens(cap)) token cap, so Pitwall didn't send that. Raise the cap under Limits in the loadout to keep going.", isError: true)))
+            return
+        }
+        // Back from the wall: its terminal must stop before the chat resumes.
+        if let moved = record?.movedToTile {
+            if wallTile != nil { AppModel.current?.controller?.closeTile(moved) }
+            updateRecord { $0.movedToTile = nil }
+            append(ChatItem(id: "back-\(moved)", kind: .divider("Picked back up from the wall")))
+        }
+        let out = engine.message(t, session: self)
+        // An engine may hold the message until it's ready; it still has to be running.
+        if out.isEmpty { if outputSink == nil && (link == nil || !running) { wantsStart = true; start() } } else { deliver(out) }
+        if record?.title == nil {
+            updateRecord { $0.title = ClaudeIntegration.name(fromTask: t) }
+        }
+    }
+
+    func interruptAndSend(_ text: String) {
+        if state == .working || state == .waiting {
+            let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty, let steer = engine.steer(t, session: self) { deliver(steer); return }
+            deliver(engine.interrupt(self))
+        }
+        send(text)
+    }
+
+    func interrupt() { deliver(engine.interrupt(self)) }
+
+    /// A queued message, sent into the running turn instead of after it.
+    func sendQueuedNow(_ i: Int) {
+        guard queued.indices.contains(i) else { return }
+        let text = queued.remove(at: i)
+        interruptAndSend(text)
+    }
+
+    func dropQueued(_ i: Int) {
+        if queued.indices.contains(i) { queued.remove(at: i) }
+    }
+
+    func answer(_ requestID: String, _ answer: PermissionAsk.Answer) {
+        guard let i = items.firstIndex(where: { if case .ask(let a) = $0.kind { return a.requestID == requestID }; return false }),
+              case .ask(let ask) = items[i].kind, ask.answer == nil else { return }
+        deliver(engine.answer(ask, answer, session: self))
+    }
+
+    func answerQuestions(_ requestID: String, _ answers: [String: [String]]) {
+        guard let i = items.firstIndex(where: { if case .ask(let a) = $0.kind { return a.requestID == requestID }; return false }),
+              case .ask(let ask) = items[i].kind, ask.answer == nil else { return }
+        deliver(engine.answerQuestions(ask, answers, session: self))
+    }
+
+    func setModel(_ m: String) {
+        let changed = m != chosenModel
+        updateRecord { $0.model = m }
+        model = m
+        if running { deliver(engine.setModel(m, session: self)) }
+        if changed { noteLoadout("model", "Model set to " + (engine.models.first { $0.id == m }?.label ?? m)) }
+    }
+
+    func setEffort(_ e: String) {
+        let changed = e != chosenEffort
+        updateRecord { $0.effort = e }
+        if running { deliver(engine.setEffort(e, session: self)) }
+        if changed { noteLoadout("effort", "Effort set to " + (engine.efforts(for: chosenModel).first { $0.id == e }?.label ?? e).lowercased()) }
+    }
+
+    func setPermissionMode(_ m: String) {
+        let changed = m != (record?.permissionMode ?? agent?.permissionMode)
+        updateRecord { $0.permissionMode = m }
+        if running { deliver(engine.setPermissionMode(m, session: self)) }
+        if changed { noteLoadout("perms", "Permissions set to " + (engine.permissionModes.first { $0.id == m }?.label ?? m)) }
+    }
+
+    /// Items whose arrival already animated (or that were there when the chat opened).
+    var arrived = Set<String>()
+
+    /// A divider saying a loadout change happened and when it applies. A second
+    /// change before anything else happens replaces the first.
+    func noteLoadout(_ field: String, _ text: String) {
+        guard !items.isEmpty else { return }
+        let busy = state == .working || state == .waiting
+        let line = text + (busy ? " · from next turn" : "")
+        if let last = items.last, last.id.hasPrefix("lo-\(field)-") {
+            update(last.id) { $0.kind = .divider(line) }
+        } else {
+            append(ChatItem(id: "lo-\(field)-\(items.count)", kind: .divider(line)))
+        }
+    }
+
+    /// Changes noted in the trailing loadout divider, by what changed.
+    private var loadoutNotes: [(key: String, text: String)] = []
+
+    /// One quiet divider for a run of loadout changes ("sentry on · animate off").
+    /// A later change to the same thing replaces its note.
+    func noteChange(_ key: String, _ text: String, afterTurn: Bool) {
+        guard !items.isEmpty else { return }
+        let id = items.last?.id ?? ""
+        if !id.hasPrefix("lo-set-") { loadoutNotes = [] }
+        loadoutNotes.removeAll { $0.key == key }
+        loadoutNotes.append((key, text))
+        let busy = state == .working || state == .waiting
+        let line = loadoutNotes.map(\.text).joined(separator: " · ") + (busy ? (afterTurn ? " · after this turn" : " · from next turn") : "")
+        if id.hasPrefix("lo-set-") { update(id) { $0.kind = .divider(line) } }
+        else { append(ChatItem(id: "lo-set-\(items.count)", kind: .divider(line))) }
+    }
+
+    /// Tests: lines the session would send, instead of starting an engine.
+    var outputSink: (([Data]) -> Void)?
+
+    func deliver(_ out: [Data]) {
+        guard !out.isEmpty else { return }
+        if let outputSink { outputSink(out); return }
+        if running, let link { out.forEach(link.send); return }
+        outbox.append(contentsOf: out)
+        if link == nil || !running { start() }
+    }
+
+    // MARK: Used by engines
+
+    func append(_ item: ChatItem) {
+        if let i = index[item.id] { items[i] = item; return }
+        index[item.id] = items.count
+        items.append(item)
+    }
+
+    func update(_ id: String, _ change: (inout ChatItem) -> Void) {
+        guard let i = index[id] else { return }
+        change(&items[i])
+    }
+
+    func item(_ id: String) -> ChatItem? { index[id].map { items[$0] } }
+
+    /// A subagent's own steps, in order.
+    func children(of id: String) -> [ChatItem] { items.filter { $0.parent == id } }
+
+    var runningSubagents: Bool {
+        items.contains { if case .tool(let t) = $0.kind { return t.sub?.status == .running }; return false }
+    }
+
+    /// The approval attached to a tool call, if there is one.
+    func ask(forTool id: String) -> PermissionAsk? {
+        for i in items.reversed() {
+            if case .ask(let a) = i.kind, a.toolUseID == id { return a }
+        }
+        return nil
+    }
+
+    /// Whether an approval shows inside its tool row rather than on its own.
+    func isInline(_ a: PermissionAsk) -> Bool {
+        guard let t = a.toolUseID, let i = item(t), case .tool = i.kind else { return false }
+        return true
+    }
+
+    /// Called by engines when a user message reaches the engine.
+    func beginTurn() {
+        guard state != .working && state != .waiting else { return }
+        turnStartedAt = Date()
+        turnTokens = 0
+    }
+
+    var activity: Activity? {
+        guard state == .working || state == .waiting else { return nil }
+        if state == .waiting {
+            let ask = items.reversed().lazy.compactMap { i -> PermissionAsk? in
+                if case .ask(let a) = i.kind, a.answer == nil { return a }; return nil
+            }.first
+            if let ask, ask.isQuestion {
+                let n = ask.questions?.count ?? 1
+                return Activity(phase: .waiting, verb: n > 1 ? "Waiting for your answers" : "Waiting for your answer",
+                                detail: n > 1 ? "\(n) questions" : ask.summary, since: turnStartedAt)
+            }
+            return Activity(phase: .waiting, verb: "Waiting for you", detail: ask.map { "\($0.tool) · \($0.summary)" }, since: turnStartedAt)
+        }
+        if !liveText.isEmpty {
+            return Activity(phase: liveThinking ? .thinking : .writing, verb: liveThinking ? "Thinking" : "Writing", since: turnStartedAt)
+        }
+        for i in items.reversed() {
+            // A subagent's own steps show through its call ("Delegating · Running ls").
+            if i.parent != nil { continue }
+            if case .tool(let t) = i.kind, t.status == .running {
+                if let sub = t.sub {
+                    return Activity(phase: .tool, verb: "Delegating", detail: sub.doing ?? sub.description, since: turnStartedAt)
+                }
+                return Activity(phase: .tool, verb: Activity.verb(forTool: t.name), detail: t.summary.isEmpty ? nil : t.summary, since: turnStartedAt)
+            }
+            if case .user = i.kind { break }
+        }
+        return Activity(phase: running ? .thinking : .starting, verb: running ? "Thinking" : "Waking up", since: turnStartedAt)
+    }
+
+    var openAsks: [PermissionAsk] {
+        items.compactMap { i -> PermissionAsk? in if case .ask(let a) = i.kind, a.answer == nil { return a }; return nil }
+    }
+
+    func setState(_ s: AgentState) {
+        guard s != state else { return }
+        HarnessSessions.shared.objectWillChange.send()
+        if s == .done && (state == .working || state == .waiting) {
+            NotificationCenter.default.post(name: HarnessSession.finished, object: self)
+        }
+        if s == .waiting {
+            // Replays pass through waiting; only a wait that lasts is news.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                guard let self, self.state == .waiting else { return }
+                NotificationCenter.default.post(name: HarnessSession.needsYou, object: self)
+            }
+        }
+        state = s
+        if s != .working && s != .waiting {
+            turnStartedAt = nil
+            if restartPending { restartAfterTurn() }
+        }
+        let needs = s == .waiting
+        updateRecord { r in
+            r.state = s
+            r.needsYou = needs
+            r.lastActiveAt = Date()
+        }
+    }
+}
+
+/// Live sessions by id, so every view of one shares its transcript.
+/// Publishes when any session's state changes (for the Inbox).
+final class HarnessSessions: ObservableObject {
+    /// The engine's command. UI tests swap in a fake (PITWALL_CLAUDE_BIN,
+    /// PITWALL_CODEX_BIN), but only in an isolated instance (PITWALL_HOME).
+    static func binary(_ name: String) -> String {
+        let env = ProcessInfo.processInfo.environment
+        guard env["PITWALL_HOME"]?.isEmpty == false,
+              let fake = env["PITWALL_\(name.uppercased())_BIN"], !fake.isEmpty else { return name }
+        return fake
+    }
+
+    static let shared = HarnessSessions()
+    private var live: [String: HarnessSession] = [:]
+
+    /// A session already open, without opening it.
+    func existing(_ id: String) -> HarnessSession? { live[id] }
+
+    /// Follows every chat that may be busy, so its questions reach the Inbox
+    /// before the user opens it.
+    func connectActive() {
+        for b in Store.shared.boards {
+            for r in b.harness?.sessions ?? [] where r.state == .working || r.state == .waiting {
+                _ = session(r.id, boardID: b.id)
+            }
+        }
+    }
+
+    func session(_ id: String, boardID: String) -> HarnessSession? {
+        if let s = live[id] { return s }
+        guard let b = Store.shared.board(boardID), let r = b.harness?.session(id), let a = b.harness?.agent(r.agentID) else { return nil }
+        let s = HarnessSession(record: r, boardID: boardID, engine: Self.engine(a.engine))
+        live[id] = s
+        if let f = r.forkedFrom { s.showForkHistory(f) }
+        if let t = r.fromTile { s.append(ChatItem(id: "from-tile", kind: .divider("Continued from the terminal “\(t)” · earlier messages are in that conversation"))) }
+        s.connect()
+        return s
+    }
+
+    static func engine(_ kind: EngineKind) -> ChatEngine {
+        switch kind {
+        case .claude: return ClaudeEngine()
+        case .codex: return CodexEngine()
+        }
+    }
+
+    func forget(_ id: String) { live[id] = nil }
+}

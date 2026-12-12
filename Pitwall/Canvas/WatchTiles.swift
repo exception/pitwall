@@ -300,6 +300,7 @@ extension CanvasController {
     /// working in the same checkout.
     func agentTarget(for id: String) -> String? {
         guard let (b, t) = store.findTile(id) else { return nil }
+        if let chat = t.delegatedBy, store.findChat(chat) != nil { return chat }
         if let linked = linkedTiles(of: id).first(where: { $0.1.kind == .agent || hookedTiles.contains($0.1.id) })?.1 { return linked.id }
         let dir = t.kind == .pr ? t.target : t.cwd
         guard let dir, let top = Git.toplevel(dir) else { return nil }

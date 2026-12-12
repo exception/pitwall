@@ -128,6 +128,7 @@ final class SessionDaemon {
     private var sessions: [String: Session] = [:]
     private var listenSource: DispatchSourceRead?
     private let log: FileHandle?
+    private lazy var chats = ChatSessions(queue: q) { [weak self] in self?.logLine($0) }
 
     init() {
         PitwallPaths.ensure()
@@ -137,6 +138,42 @@ final class SessionDaemon {
         if size == 0 || size > 2 << 20 { FileManager.default.createFile(atPath: logPath, contents: nil) }
         log = try? FileHandle(forWritingTo: PitwallPaths.daemonLog)
         log?.seekToEndOfFile()
+    }
+
+    private var scheduleTimer: DispatchSourceTimer?
+    private var lastWake = Date.distantPast
+
+    /// Schedules run in the app; when one is due and the app isn't running,
+    /// open it in the background so it fires (the app applies catch-up rules).
+    private func startScheduleWatch() {
+        let t = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        t.schedule(deadline: .now() + 30, repeating: 60)
+        t.setEventHandler { [weak self] in self?.checkSchedules() }
+        t.resume()
+        scheduleTimer = t
+    }
+
+    private func checkSchedules() {
+        let now = Date()
+        guard ScheduleFile.load().contains(where: { $0.due(now: now)?.run == true }) else { return }
+        // The app answers on its control socket when it's up.
+        if let fd = try? UnixSocket.connect(PitwallPaths.appSocket.path) { close(fd); return }
+        guard now.timeIntervalSince(lastWake) > 600 else { return }
+        lastWake = now
+        // Contents/Helpers/pitwall → the .app bundle.
+        let exe = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+        let app = exe.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        guard app.pathExtension == "app" else { logLine("schedule due, but no app bundle to open"); return }
+        // A test instance (PITWALL_HOME) must never open an app: `open` would start it without that home.
+        if let h = ProcessInfo.processInfo.environment["PITWALL_HOME"], !h.isEmpty {
+            logLine("schedule due; would open \(app.path) (test instance: not opening)")
+            return
+        }
+        logLine("schedule due; opening \(app.path)")
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        p.arguments = ["-g", app.path]
+        try? p.run()
     }
 
     func logLine(_ s: String) {
@@ -170,6 +207,7 @@ final class SessionDaemon {
         }
         src.resume()
         listenSource = src
+        startScheduleWatch()
         dispatchMain()
     }
 
@@ -182,7 +220,8 @@ final class SessionDaemon {
         }
         switch req.op {
         case .ping:
-            reply(fd, DaemonResponse(ok: true)); close(fd)
+            // Features, so a newer app can tell an older daemon (still running after an update).
+            reply(fd, DaemonResponse(ok: true, text: "chat")); close(fd)
         case .list:
             let infos = q.sync { sessions.values.map { $0.info() }.sorted { $0.startedAt < $1.startedAt } }
             reply(fd, DaemonResponse(ok: true, sessions: infos)); close(fd)
@@ -191,6 +230,7 @@ final class SessionDaemon {
             reply(fd, DaemonResponse(ok: info != nil, error: info == nil ? "no such session" : nil, session: info))
             close(fd)
         case .kill:
+            if let id = req.id, chats.kill(id) { reply(fd, DaemonResponse(ok: true)); close(fd); return }
             q.sync {
                 if let id = req.id, let s = sessions[id] {
                     if s.alive { s.hangUp() }
@@ -209,7 +249,10 @@ final class SessionDaemon {
         case .shutdown:
             reply(fd, DaemonResponse(ok: true)); close(fd)
             q.sync { for s in sessions.values where s.alive { s.hangUp() } }
+            chats.hangUpAll()
             exit(0)
+        case .chat:
+            chats.serve(fd, req, pending: rest)
         case .attach:
             attach(fd, req, pending: rest)
         case .observe:

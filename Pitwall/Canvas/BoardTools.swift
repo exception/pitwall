@@ -261,7 +261,7 @@ struct SearchPanel: View {
                 if search.query.trimmingCharacters(in: .whitespaces).count >= 2 && !search.searching {
                     Text("No matches in any terminal").font(.system(size: 12)).foregroundStyle(.secondary).padding(18)
                 } else if search.query.isEmpty {
-                    Text("Searches the output of every terminal and agent on every board. Use /regex/ for patterns.")
+                    Text("Searches the output of every terminal and agent in every workspace. Use /regex/ for patterns.")
                         .font(.system(size: 12)).foregroundStyle(.secondary).padding(.horizontal, 16).padding(.vertical, 12)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }

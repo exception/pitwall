@@ -1,0 +1,105 @@
+import Foundation
+
+/// What a workspace shows: chat-first agents (Harness) or the canvas (Code).
+enum WorkspaceMode: String, Codable { case harness, code }
+
+/// The engine a harness agent runs on.
+enum EngineKind: String, Codable, CaseIterable, Identifiable {
+    case claude, codex
+    var id: String { rawValue }
+    var label: String { self == .claude ? "Claude Code" : "Codex" }
+}
+
+/// A workspace's harness side, saved with the board.
+struct HarnessData: Codable, Equatable {
+    var agents: [HarnessAgent] = []
+    var sessions: [HarnessSessionRecord] = []
+    /// The session open in the chat pane.
+    var selectedSessionID: String?
+    /// The workspace's loadout defaults for its agents.
+    var defaults: LoadoutFields?
+}
+
+/// A persistent persona that owns sessions and the loadout they inherit.
+struct HarnessAgent: Codable, Identifiable, Equatable {
+    var id: String = "a-" + UUID().uuidString.prefix(8).lowercased()
+    var name: String
+    var engine: EngineKind = .claude
+    var colorIndex: Int = 1
+    /// An SF Symbol shown instead of the initials.
+    var icon: String?
+    /// Loadout. nil = the engine's (or Settings') default.
+    var model: String?
+    var effort: String?
+    var permissionMode: String?
+    var instructions: String?
+    /// Extra environment for the engine, e.g. a local model server
+    /// (ANTHROPIC_BASE_URL for Claude Code, a provider for Codex).
+    var env: [String: String]?
+    /// Run on a model on this Mac instead of the engine's cloud.
+    var local: LocalModel?
+    /// Skills, integrations, budget and the rest of the loadout.
+    var loadout: LoadoutFields?
+
+    var initials: String {
+        let words = name.split(separator: " ")
+        let s = words.count > 1 ? String(words[0].prefix(1) + words[1].prefix(1)) : String(name.prefix(2))
+        return s.uppercased()
+    }
+}
+
+/// One conversation of an agent. Its transcript lives in the daemon's log
+/// (`chats/<id>.log`); this is what the sidebar needs without opening it.
+struct HarnessSessionRecord: Codable, Identifiable, Equatable {
+    /// Daemon chat id.
+    var id: String = "h-" + UUID().uuidString.prefix(8).lowercased()
+    var agentID: String
+    var title: String?
+    /// The engine's own conversation id (Claude session / Codex thread), for resuming.
+    var engineSessionID: String?
+    var cwd: String?
+    var createdAt = Date()
+    var lastActiveAt = Date()
+    /// Per-session overrides of the agent's loadout.
+    var model: String?
+    var effort: String?
+    var permissionMode: String?
+    var state: AgentState = .idle
+    var costUSD: Double?
+    var contextPct: Int?
+    var preview: String?
+    /// Holds a question or approval for the user.
+    var needsYou: Bool?
+    /// This chat's own loadout overrides beyond model, effort and permissions.
+    var loadout: LoadoutFields?
+    /// Codex: tokens the thread has used in all (input + output).
+    var tokensUsed: Int?
+    /// Started as a copy of another chat's conversation (through one of its turns).
+    var forkedFrom: ForkPoint?
+    /// Moved to a terminal tile on the wall (its id).
+    var movedToTile: String?
+    /// Continued from a terminal tile (its name).
+    var fromTile: String?
+
+    var displayTitle: String { (title?.isEmpty == false ? title : nil) ?? "New chat" }
+}
+
+extension HarnessData {
+    func agent(_ id: String) -> HarnessAgent? { agents.first { $0.id == id } }
+    func session(_ id: String) -> HarnessSessionRecord? { sessions.first { $0.id == id } }
+    func sessions(of agentID: String) -> [HarnessSessionRecord] {
+        sessions.filter { $0.agentID == agentID }.sorted { $0.lastActiveAt > $1.lastActiveAt }
+    }
+}
+
+/// Where a forked chat branched off: the source chat, its engine conversation,
+/// and the point to cut at (Claude: an assistant message uuid; Codex: a turn id).
+/// No cut means the whole conversation so far.
+struct ForkPoint: Codable, Equatable {
+    var sessionID: String
+    var engineSessionID: String
+    var cut: String?
+    var title: String?
+    /// The source's last chat item that the copy includes, to show its history.
+    var throughItem: String?
+}

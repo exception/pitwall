@@ -50,6 +50,18 @@ final class Store: ObservableObject {
         return nil
     }
 
+    /// A harness chat by id, with its board and agent.
+    func findChat(_ id: String) -> (board: Board, chat: HarnessSessionRecord, agent: HarnessAgent?)? {
+        guard id.hasPrefix("h-") else { return nil }
+        for b in boards { if let r = b.harness?.session(id) { return (b, r, b.harness?.agent(r.agentID)) } }
+        return nil
+    }
+
+    /// Tiles a harness chat started, oldest first.
+    func delegated(by chatID: String) -> [Tile] {
+        boards.flatMap(\.tiles).filter { $0.delegatedBy == chatID }
+    }
+
     func addBoard(name: String, root: String?, switchTo: Bool = true) -> Board {
         var b = Board(name: name, root: root)
         b.colorIndex = boards.count % Theme.boardColors.count

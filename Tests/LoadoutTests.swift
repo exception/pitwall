@@ -1,0 +1,174 @@
+import XCTest
+@testable import Pitwall
+
+/// The loadout resolves closest-first (chat, agent, workspace, Settings) and
+/// turns into each engine's launch settings.
+final class LoadoutTests: XCTestCase {
+    private var boardID = ""
+    private var session: HarnessSession!
+
+    private let skills = [SkillInfo(name: "animate", description: "", source: "user"),
+                          SkillInfo(name: "pr-review", description: "", source: "user"),
+                          SkillInfo(name: "spec", description: "", source: "user")]
+    private let integrations = [
+        IntegrationInfo(name: "sentry", source: "~/.claude.json", spec: ["type": .string("http"), "url": .string("https://mcp.sentry.dev/mcp")]),
+        IntegrationInfo(name: "railway", source: "~/.claude.json", spec: ["command": .string("npx"), "args": .array([.string("railway-mcp")])]),
+        IntegrationInfo(name: "mine", source: "Codex config", spec: ["command": .string("mine")]),
+    ]
+
+    override func setUp() {
+        let b = Store.shared.addBoard(name: "Trackside", root: nil, switchTo: false)
+        boardID = b.id
+        var agent = HarnessAgent(name: "Race Engineer", engine: .claude)
+        agent.id = "a-re"
+        agent.model = "opus"
+        agent.instructions = "Work in small commits."
+        agent.loadout = LoadoutFields(skills: ["spec": false], integrations: ["railway": true])
+        var record = HarnessSessionRecord(agentID: "a-re")
+        record.id = "h-loadout"
+        Store.shared.update(b.id) { b in
+            var h = HarnessData()
+            h.agents = [agent]
+            h.sessions = [record]
+            h.defaults = LoadoutFields(model: "sonnet", effort: "high", integrations: ["sentry": true, "railway": false])
+            b.harness = h
+        }
+        session = HarnessSession(record: record, boardID: b.id, engine: ClaudeEngine())
+        session.outputSink = { _ in }
+    }
+
+    func testClosestLevelWins() {
+        XCTAssertEqual(session.resolved(\.model)?.value, "opus")
+        XCTAssertEqual(session.resolved(\.model)?.from, .agent)
+        XCTAssertEqual(session.resolved(\.effort)?.from, .workspace)
+        session.editLoadout(.session, restart: false) { $0.effort = "low" }
+        XCTAssertEqual(session.chosenEffort, "low")
+        XCTAssertEqual(session.resolved(\.effort)?.from, .session)
+    }
+
+    func testPerNameSettings() {
+        // Agent turns railway on over the workspace's off; sentry comes from the workspace.
+        XCTAssertTrue(session.integrationOn("railway"))
+        XCTAssertEqual(session.resolved(\.integrations, name: "railway")?.from, .agent)
+        XCTAssertTrue(session.integrationOn("sentry"))
+        XCTAssertFalse(session.integrationOn("mine"), "strict: off unless turned on")
+        XCTAssertEqual(session.skillsOff(in: skills), ["spec"])
+        session.editLoadout(.session, restart: false) { $0.onlyChosenSkills = true; $0.skills = ["pr-review": true] }
+        XCTAssertEqual(session.skillsOff(in: skills), ["animate", "spec"])
+    }
+
+    func testInstructionsAddUp() {
+        session.editLoadout(.workspace, restart: false) { $0.instructions = "Use the repo's helpers." }
+        session.editLoadout(.session, restart: false) { $0.instructions = "Keep output under 80 columns." }
+        XCTAssertEqual(session.combinedInstructions,
+                       "Use the repo's helpers.\n\nWork in small commits.\n\nKeep output under 80 columns.")
+    }
+
+    func testClaudeFlags() throws {
+        session.editLoadout(.session, restart: false) { $0.budgetUSD = 5; $0.fallbackModel = "sonnet" }
+        let argv = ClaudeEngine.loadoutFlags(session, skills: skills, integrations: integrations)
+        let settings = try XCTUnwrap(argv.firstIndex(of: "--settings").map { argv[$0 + 1] })
+        XCTAssertEqual(settings, #"{"skillOverrides":{"spec":"off"}}"#)
+        XCTAssertTrue(argv.contains("--strict-mcp-config"))
+        let file = try XCTUnwrap(argv.firstIndex(of: "--mcp-config").map { argv[$0 + 1] })
+        let servers = try XCTUnwrap((try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: file))) as? [String: Any])?["mcpServers"] as? [String: Any])
+        XCTAssertEqual(Set(servers.keys), ["pitwall", "railway", "sentry"])
+        XCTAssertEqual(argv.firstIndex(of: "--max-budget-usd").map { argv[$0 + 1] }, "5.00")
+        XCTAssertEqual(argv.firstIndex(of: "--fallback-model").map { argv[$0 + 1] }, "sonnet")
+    }
+
+    func testCodexThreadConfig() throws {
+        let c = CodexEngine.threadConfig(session, skills: skills, integrations: integrations)
+        let servers = try XCTUnwrap(c["mcp_servers"] as? [String: Any])
+        XCTAssertEqual(Set(servers.keys), ["pitwall", "railway", "sentry", "mine"])
+        XCTAssertEqual(servers["mine"] as? [String: Bool], ["enabled": false], "the user's own Codex server is turned off")
+        XCTAssertEqual((servers["sentry"] as? [String: Any])?["url"] as? String, "https://mcp.sentry.dev/mcp")
+        XCTAssertEqual((c["features"] as? [String: Bool])?["apps"], false)
+        XCTAssertEqual(((c["skills"] as? [String: Any])?["config"] as? [[String: Any]])?.first?["name"] as? String, "spec")
+    }
+
+    func testChangesShareOneDivider() {
+        session.append(ChatItem(id: "u1", kind: .user("hi")))
+        session.editLoadout(.session, restart: true, note: ("mcp-sentry", "sentry off")) { $0.integrations = ["sentry": false] }
+        session.editLoadout(.session, restart: true, note: ("skill-spec", "spec on")) { $0.skills = ["spec": true] }
+        session.editLoadout(.session, restart: true, note: ("mcp-sentry", "sentry on")) { $0.integrations = ["sentry": true] }
+        let dividers = session.items.compactMap { i -> String? in if case .divider(let t) = i.kind { return t }; return nil }
+        XCTAssertEqual(dividers, ["spec on · sentry on"])
+    }
+
+    func testTokenCapStopsSending() {
+        var sent = 0
+        session.outputSink = { _ in sent += 1 }
+        session.editLoadout(.session, restart: false) { $0.tokenCap = 1000 }
+        session.updateRecord { $0.tokensUsed = 1500 }
+        session.send("one more")
+        XCTAssertEqual(sent, 0)
+        XCTAssertTrue(session.items.contains { if case .notice(let t, _) = $0.kind { return t.contains("token cap") }; return false })
+        session.editLoadout(.session, restart: false) { $0.tokenCap = 5000 }
+        session.send("now it goes")
+        XCTAssertEqual(sent, 1)
+    }
+
+    func testCodexServersFromToml() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("codex-home-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: home.appendingPathComponent(".codex"), withIntermediateDirectories: true)
+        try """
+        model = "gpt-6"
+        [mcp_servers.docs]
+        command = "npx"
+        args = ["-y", "docs-mcp"]
+        [mcp_servers.docs.env]
+        TOKEN = "x"
+        [mcp_servers.remote]
+        url = "https://example.com/mcp"
+        """.write(to: home.appendingPathComponent(".codex/config.toml"), atomically: true, encoding: .utf8)
+        let s = LoadoutCatalog.codexServers(home: home)
+        XCTAssertEqual((s["docs"] as? [String: Any])?["args"] as? [String], ["-y", "docs-mcp"])
+        XCTAssertEqual(((s["docs"] as? [String: Any])?["env"] as? [String: String])?["TOKEN"], "x")
+        XCTAssertEqual((s["remote"] as? [String: Any])?["url"] as? String, "https://example.com/mcp")
+    }
+}
+
+final class WallMessageTests: XCTestCase {
+    func testParsesAReport() throws {
+        let raw = "[Pitwall message from \"Fix login\" (tile t-1a2b3c4d); reply with the pitwall send_message tool] Wall agent \"Fix login\" (tile t-1a2b3c4d) finished its turn. Its work is on branch pw/fix-login-ab12 in /r/wt. Its result:\n\nFixed it."
+        let m = try XCTUnwrap(WallMessage(raw))
+        XCTAssertEqual(m.from, "Fix login")
+        XCTAssertEqual(m.tileID, "t-1a2b3c4d")
+        XCTAssertEqual(m.shown, "Fixed it.\n\nIts work is on branch pw/fix-login-ab12 in /r/wt.")
+        XCTAssertFalse(m.failed)
+    }
+
+    func testPlainMessagesStayPlain() {
+        XCTAssertNil(WallMessage("Ask me which colour I prefer"))
+        let m = WallMessage("[Pitwall message from \"CI\" (tile t-00000001)] build is green")
+        XCTAssertEqual(m?.shown, "build is green")
+    }
+}
+
+final class AgentTemplateTests: XCTestCase {
+    func testParsesASubagentFile() throws {
+        let text = "---\nname: code-reviewer\ndescription: Reviews diffs\nmodel: sonnet\ntools: Read, Grep\n---\n\nYou review code.\n"
+        let t = try XCTUnwrap(AgentTemplate.parse(text, file: URL(fileURLWithPath: "/x/code-reviewer.md"), source: "user"))
+        XCTAssertEqual(t.name, "code-reviewer")
+        XCTAssertEqual(t.modelID, "sonnet")
+        XCTAssertEqual(t.instructions, "You review code.")
+        let inherit = AgentTemplate.parse("---\nname: x\nmodel: inherit\n---\nBody", file: URL(fileURLWithPath: "/x.md"), source: "user")
+        XCTAssertNil(inherit?.modelID)
+    }
+}
+
+final class AwayTests: XCTestCase {
+    func testWhatLeavesTheMac() {
+        XCTAssertEqual(AwayRelay.describe(tool: "Bash", summary: "git push"), "Run: git push")
+        XCTAssertEqual(AwayRelay.describe(tool: "Edit", summary: "Sources/App.swift"), "Edit: Sources/App.swift")
+        XCTAssertEqual(AwayRelay.describe(tool: "mcp__sentry__search_issues", summary: "x"), "Use sentry › search_issues: x")
+        XCTAssertEqual(AwayRelay.describe(tool: "Bash", summary: String(repeating: "a", count: 900)).count, 605)
+    }
+
+    func testTokensAreOneTimeAndUnguessable() {
+        let t = Set((0..<200).map { _ in AwayRelay.newToken() })
+        XCTAssertEqual(t.count, 200)
+        XCTAssertTrue(t.allSatisfy { $0.count == 12 })
+    }
+}

@@ -19,8 +19,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var trailingHost: NSView?
     private var dispatchHost: NSView?
     private var devHost: NSView?
+    private var harnessHost: NSView?
+    private var modeBarHost: NSView?
+    private var shownMode: WorkspaceMode?
     let devStats = DevStats()
-    private var sidebarLeading: NSLayoutConstraint!
     private var dispatchCenter: NSLayoutConstraint!
     private var bag = Set<AnyCancellable>()
 
@@ -52,7 +54,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         controller.reconcile()
         model.refreshAttention()
 
-        if !model.sidebarVisible { sidebarLeading.constant = -320; dispatchCenter.constant = 0; sidebarHost.alphaValue = 0; sidebarHost.isHidden = true }
         model.onPickerChange = { [weak self] in self?.updatePicker() }
         Prefs.shared.objectWillChange.receive(on: RunLoop.main).sink { [weak self] _ in
             DispatchQueue.main.async {
@@ -66,10 +67,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         devStats.controller = controller
         Prefs.shared.$devMode.removeDuplicates().receive(on: RunLoop.main).sink { [weak self] on in
             self?.setDevMode(on)
-        }.store(in: &bag)
-        model.$sidebarVisible.dropFirst().sink { [weak self] v in
-            self?.setSidebar(visible: v)
-            if self?.controller.fullScreenTileID != nil { DispatchQueue.main.async { self?.controller.layoutAll(live: false) } }
         }.store(in: &bag)
         // "New agent": give the dispatch bar real keyboard focus.
         model.$dispatchFocusToken.dropFirst().sink { [weak self] _ in
@@ -94,6 +91,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             }
         }.store(in: &bag)
         model.search.controller = controller
+        NotificationCenter.default.publisher(for: HarnessSession.needsYou)
+            .compactMap { $0.object as? HarnessSession }
+            .sink { [weak self] s in self?.model.chatNeedsYou(s) }
+            .store(in: &bag)
+        DispatchQueue.main.async { HarnessSessions.shared.connectActive() }
+        // Harness or Code, per workspace.
+        Store.shared.$boards.combineLatest(Store.shared.$currentBoardID)
+            .map { boards, id in boards.first { $0.id == id }?.currentMode ?? .code }
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] mode in self?.showMode(mode) }
+            .store(in: &bag)
         // ⌘V with an image while typing in the dispatch bar attaches it.
         pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
             guard let self, e.window === self.window,
@@ -130,11 +139,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             guard let self else { return }
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.18
-                for v in [self.toolbarHost, self.trailingHost, self.dispatchHost] { v?.animator().alphaValue = full ? 0 : 1 }
+                for v in [self.toolbarHost, self.trailingHost, self.dispatchHost, self.modeBarHost] { v?.animator().alphaValue = full ? 0 : 1 }
             }
-            for v in [self.toolbarHost, self.trailingHost, self.dispatchHost] { v?.isHidden = false }
+            for v in [self.toolbarHost, self.trailingHost, self.dispatchHost, self.modeBarHost] { v?.isHidden = false }
             if full { DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                if self.model.fullScreen { [self.toolbarHost, self.trailingHost, self.dispatchHost].forEach { $0?.isHidden = true } }
+                if self.model.fullScreen { [self.toolbarHost, self.trailingHost, self.dispatchHost, self.modeBarHost].forEach { $0?.isHidden = true } }
             } }
         }.store(in: &bag)
     }
@@ -158,22 +167,27 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         toolbarHost = toolbar
         trailingHost = trailing
         dispatchHost = dispatch
-        [sidebar, toolbar, trailing, dispatch, toasts, inbox].forEach(content.addSubview)
+        let modeBar = host(ModeBar(model: model))
+        modeBarHost = modeBar
+        [sidebar, toolbar, trailing, dispatch, toasts, inbox, modeBar].forEach(content.addSubview)
 
         dispatchCenter = dispatch.centerXAnchor.constraint(equalTo: canvas.centerXAnchor, constant: 128).withPriority(.defaultHigh)
-        sidebarLeading = sidebar.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 6)
         NSLayoutConstraint.activate([
             canvas.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             canvas.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             canvas.topAnchor.constraint(equalTo: content.topAnchor),
             canvas.bottomAnchor.constraint(equalTo: content.bottomAnchor),
 
-            sidebarLeading,
+            sidebar.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 6),
             sidebar.topAnchor.constraint(equalTo: content.topAnchor, constant: 6),
             sidebar.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -6),
 
             toolbar.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: 20).withPriority(.defaultHigh),
-            toolbar.leadingAnchor.constraint(greaterThanOrEqualTo: content.leadingAnchor, constant: 84),
+            toolbar.leadingAnchor.constraint(greaterThanOrEqualTo: modeBar.trailingAnchor, constant: 16),
+
+            // Level with the traffic lights, just past them.
+            modeBar.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 80),
+            modeBar.centerYAnchor.constraint(equalTo: content.topAnchor, constant: 15),
             toolbar.topAnchor.constraint(equalTo: content.topAnchor, constant: 18),
 
             trailing.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -18),
@@ -189,6 +203,100 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             dispatch.leadingAnchor.constraint(greaterThanOrEqualTo: sidebar.trailingAnchor, constant: 16).withPriority(.defaultHigh),
             dispatch.leadingAnchor.constraint(greaterThanOrEqualTo: content.leadingAnchor, constant: 16),
         ])
+    }
+
+    private func showMode(_ mode: WorkspaceMode) {
+        guard let content = window?.contentView else { return }
+        let harness = mode == .harness
+        if harness, harnessHost == nil {
+            let h = NSHostingView(rootView: HarnessView(model: model))
+            h.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(h, positioned: .above, relativeTo: canvas)
+            NSLayoutConstraint.activate([
+                h.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+                h.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+                h.topAnchor.constraint(equalTo: content.topAnchor),
+                h.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            ])
+            harnessHost = h
+        }
+        // Crossfade: the incoming mode fades in over the outgoing one, which
+        // hides when it's covered. The first show (launch) doesn't animate.
+        let codeViews = [canvas, sidebarHost, toolbarHost, trailingHost, dispatchHost] as [NSView?]
+        let animate = shownMode != nil && shownMode != mode && Prefs.shared.motion
+        shownMode = mode
+        let hideCode = { for v in codeViews { v?.isHidden = true } }
+        let showCode = { for v in codeViews { v?.isHidden = false } }
+        if !animate {
+            harnessHost?.isHidden = !harness
+            harnessHost?.alphaValue = 1
+            if harness { hideCode() } else { showCode() }
+        } else if harness, let h = harnessHost {
+            // Harness comes in over the wall from 96%; the wall eases forward and fades.
+            h.isHidden = false
+            h.alphaValue = 1
+            Self.modeMotion(h, scale: (0.96, 1), opacity: (0, 1))
+            Self.modeMotion(canvas, scale: (1, 1.05), opacity: (1, 0), keep: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.modeDuration) { [weak self] in
+                guard let self, self.shownMode == .harness else { return }
+                hideCode()
+                self.canvas.layer?.removeAnimation(forKey: "pw.mode.transform")
+                self.canvas.layer?.removeAnimation(forKey: "pw.mode.opacity")
+            }
+        } else if let h = harnessHost {
+            // The wall zooms back in from 105% as the chat fades and settles back.
+            showCode()
+            Self.modeMotion(canvas, scale: (1.05, 1), opacity: (0, 1))
+            for v in [sidebarHost, toolbarHost, trailingHost, dispatchHost] as [NSView?] {
+                if let v { Self.modeMotion(v, scale: nil, opacity: (0, 1)) }
+            }
+            Self.modeMotion(h, scale: (1, 0.96), opacity: (1, 0), keep: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.modeDuration) { [weak self] in
+                guard self?.shownMode == .code else { return }
+                h.isHidden = true
+                h.layer?.removeAnimation(forKey: "pw.mode.transform")
+                h.layer?.removeAnimation(forKey: "pw.mode.opacity")
+            }
+        }
+        if harness {
+            if controller.fullScreenTileID != nil { controller.exitFullScreen() }
+            model.harnessFocusToken += 1
+        } else if let id = controller.focusedTileID {
+            controller.focus(tileID: id, makeFirstResponder: true)
+        }
+    }
+
+    /// Spec motion for Harness ⇄ Code: opacity 320 ms ease, scale 420 ms ease-out.
+    static let modeDuration = 0.42
+
+    /// Animates a view's layer between scales (about its centre) and opacities. Only
+    /// the presentation moves; `keep` holds the end state until the caller removes it.
+    private static func modeMotion(_ v: NSView, scale: (CGFloat, CGFloat)?, opacity: (Float, Float), keep: Bool = false) {
+        v.wantsLayer = true
+        guard let layer = v.layer else { return }
+        func scaled(_ k: CGFloat) -> CATransform3D {
+            let b = layer.bounds
+            let dx = b.width * (0.5 - layer.anchorPoint.x), dy = b.height * (0.5 - layer.anchorPoint.y)
+            var t = CATransform3DMakeTranslation(dx, dy, 0)
+            t = CATransform3DScale(t, k, k, 1)
+            return CATransform3DTranslate(t, -dx, -dy, 0)
+        }
+        if let scale {
+            let a = CABasicAnimation(keyPath: "transform")
+            a.fromValue = scaled(scale.0)
+            a.toValue = scaled(scale.1)
+            a.duration = modeDuration
+            a.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.8, 0.2, 1)
+            if keep { a.fillMode = .forwards; a.isRemovedOnCompletion = false }
+            layer.add(a, forKey: "pw.mode.transform")
+        }
+        let o = CABasicAnimation(keyPath: "opacity")
+        o.fromValue = opacity.0
+        o.toValue = opacity.1
+        o.duration = 0.32
+        o.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1)
+        if keep { o.fillMode = .forwards; o.isRemovedOnCompletion = false }
+        layer.add(o, forKey: "pw.mode.opacity")
     }
 
     private func setDevMode(_ on: Bool) {
@@ -216,22 +324,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         h.translatesAutoresizingMaskIntoConstraints = false
         if #available(macOS 13.0, *) { h.sizingOptions = [.intrinsicContentSize] }
         return h
-    }
-
-    private func setSidebar(visible: Bool) {
-        if visible { sidebarHost.isHidden = false }
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = Prefs.shared.motion ? 0.22 : 0
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            ctx.allowsImplicitAnimation = true
-            // Slide past the panel's shadow so nothing peeks in.
-            sidebarLeading.animator().constant = visible ? 6 : -320
-            dispatchCenter.animator().constant = visible ? 128 : 0
-            sidebarHost.animator().alphaValue = visible ? 1 : 0
-            window?.contentView?.layoutSubtreeIfNeeded()
-        }, completionHandler: { [weak self] in
-            if !visible { self?.sidebarHost.isHidden = true }
-        })
     }
 
     private func updatePicker() {
