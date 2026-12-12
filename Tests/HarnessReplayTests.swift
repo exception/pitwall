@@ -261,4 +261,54 @@ final class HarnessReplayTests: XCTestCase {
         // Still streaming: an open fence runs to the end.
         XCTAssertEqual(MessageText.blocks("```swift\nlet x"), [.code(language: "swift", "let x")])
     }
+
+    func testAgentReorderTarget() {
+        // Three agents 50pt tall: A 0–50, B 50–100, C 100–150.
+        let f: [String: CGRect] = ["A": CGRect(x: 0, y: 0, width: 200, height: 50),
+                                   "B": CGRect(x: 0, y: 50, width: 200, height: 50),
+                                   "C": CGRect(x: 0, y: 100, width: 200, height: 50)]
+        let o = ["A", "B", "C"]
+        XCTAssertEqual(HarnessSidebar.reorderTarget("A", pointerY: 30, order: o, frames: f), 0)   // not past B's middle
+        XCTAssertEqual(HarnessSidebar.reorderTarget("A", pointerY: 80, order: o, frames: f), 1)   // past B
+        XCTAssertEqual(HarnessSidebar.reorderTarget("A", pointerY: 140, order: o, frames: f), 2)  // past C: last
+        XCTAssertEqual(HarnessSidebar.reorderTarget("C", pointerY: 10, order: o, frames: f), 0)   // above A: first
+        XCTAssertEqual(HarnessSidebar.reorderTarget("C", pointerY: 60, order: o, frames: f), 1)   // between A and B
+    }
+
+    func testMessageBlocksMarkdown() {
+        typealias Item = MessageText.ListItem
+        let md = """
+        ## How it would work
+        Intro with **bold**.
+        - one
+          wrapped
+        - [x] done
+            - nested
+        1. first
+        2) second
+        > quoted
+        > more
+        ---
+        | Name | Size |
+        |------|-----:|
+        | a | 1 |
+        | b | 2 |
+        """
+        XCTAssertEqual(MessageText.blocks(md), [
+            .heading(2, "How it would work"),
+            .prose("Intro with **bold**."),
+            .list([Item(indent: 0, marker: .bullet, text: "one wrapped"),
+                   Item(indent: 0, marker: .task(true), text: "done"),
+                   Item(indent: 2, marker: .bullet, text: "nested"),
+                   Item(indent: 0, marker: .number(1), text: "first"),
+                   Item(indent: 0, marker: .number(2), text: "second")]),
+            .quote("quoted\nmore"),
+            .rule,
+            .table(header: ["Name", "Size"], rows: [["a", "1"], ["b", "2"]]),
+        ])
+        // Not headings, rules or lists: hashtags, a lone dash, "1.5 hours".
+        XCTAssertEqual(MessageText.blocks("#tag here\n1.5 hours -- ok"), [.prose("#tag here\n1.5 hours -- ok")])
+        // A table without its |---| line yet (still streaming) is prose.
+        XCTAssertEqual(MessageText.blocks("| a | b |"), [.prose("| a | b |")])
+    }
 }

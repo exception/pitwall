@@ -135,6 +135,14 @@ extension AppModel {
         }
     }
 
+    /// Removes an agent with its chats (their engines stop) and schedules.
+    func removeAgent(_ id: String) {
+        for c in harness.sessions(of: id) { deleteChat(c.id) }
+        for s in Scheduler.shared.schedules(agent: id) { Scheduler.shared.remove(s.id) }
+        if editingAgentID == id { editingAgentID = nil }
+        store.update(boardID) { b in b.harness?.agents.removeAll { $0.id == id } }
+    }
+
     func moveAgent(_ id: String, by delta: Int) {
         store.update(boardID) { b in
             guard var agents = b.harness?.agents, let i = agents.firstIndex(where: { $0.id == id }) else { return }
@@ -145,13 +153,11 @@ extension AppModel {
         }
     }
 
-    func moveAgent(_ id: String, before target: String) {
-        guard id != target else { return }
+    func moveAgent(_ id: String, to index: Int) {
         store.update(boardID) { b in
             guard var agents = b.harness?.agents, let i = agents.firstIndex(where: { $0.id == id }) else { return }
             let a = agents.remove(at: i)
-            let j = agents.firstIndex(where: { $0.id == target }) ?? agents.count
-            agents.insert(a, at: j)
+            agents.insert(a, at: min(max(index, 0), agents.count))
             b.harness?.agents = agents
         }
     }
@@ -307,8 +313,13 @@ struct AgentAvatar: View {
 // MARK: Sidebar
 
 struct HarnessSidebar: View {
-    @State private var dropTarget: String?
     @ObservedObject var model: AppModel
+    /// Reordering agents by dragging: which one, where the pointer is, and
+    /// where on it it was grabbed.
+    @State private var dragAgent: String?
+    @State private var dragY: CGFloat = 0
+    @State private var dragGrab: CGFloat = 0
+    @State private var agentFrames: [String: CGRect] = [:]
     @ObservedObject private var chats = HarnessSessions.shared
     @ObservedObject private var approvals = ApprovalCenter.shared
     @State private var addingAgent = false
@@ -357,48 +368,62 @@ struct HarnessSidebar: View {
                         Spacer().frame(height: 10)
                     }
                     ForEach(h.agents) { a in
-                        HStack(spacing: 8) {
-                            Button { model.editingAgentID = a.id } label: {
+                        let lifted = dragAgent == a.id
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 8) {
                                 HStack(spacing: 8) {
                                     AgentAvatar(agent: a, size: 20)
                                     Text(a.name).font(.system(size: 13, weight: .semibold))
                                     Text(a.local != nil ? "On this Mac" : a.engine.label).font(.system(size: 11)).foregroundStyle(.tertiary)
                                 }
                                 .contentShape(Rectangle())
+                                .help("Edit \(a.name), or drag to reorder")
+                                .accessibilityAddTraits(.isButton)
+                                .accessibilityLabel("Agent \(a.name)")
+                                .contextMenu {
+                                    Button("Edit \(a.name)…") { model.editingAgentID = a.id }
+                                    Button("New chat with \(a.name)") { model.newChat(agentID: a.id) }
+                                    Divider()
+                                    Button("Move up") { model.moveAgent(a.id, by: -1) }.disabled(h.agents.first?.id == a.id)
+                                    Button("Move down") { model.moveAgent(a.id, by: 1) }.disabled(h.agents.last?.id == a.id)
+                                    Divider()
+                                    Button("Remove \(a.name)…", role: .destructive) { model.removingAgentID = a.id }
+                                }
+                                .popover(isPresented: Binding(get: { model.editingAgentID == a.id }, set: { if !$0 { model.editingAgentID = nil } }), arrowEdge: .trailing) {
+                                    AgentPanel(model: model, agentID: a.id)
+                                }
+                                Spacer()
+                                Button { model.newChat(agentID: a.id) } label: { Image(systemName: "plus") }
+                                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                                    .help("New chat with \(a.name)")
                             }
-                            .buttonStyle(.plain)
-                            .help("Edit \(a.name)")
-                            .contextMenu {
-                                Button("Edit \(a.name)…") { model.editingAgentID = a.id }
-                                Button("New chat with \(a.name)") { model.newChat(agentID: a.id) }
-                                Divider()
-                                Button("Move up") { model.moveAgent(a.id, by: -1) }.disabled(h.agents.first?.id == a.id)
-                                Button("Move down") { model.moveAgent(a.id, by: 1) }.disabled(h.agents.last?.id == a.id)
+                            .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 2)
+                            .contentShape(Rectangle())
+                            // Drag an agent (with its chats) to reorder; the others make room.
+                            // A click (no movement) edits it.
+                            .gesture(DragGesture(minimumDistance: 5, coordinateSpace: .named("agents"))
+                                .onChanged { v in dragAgentMoved(a.id, v, agents: h.agents) }
+                                .onEnded { _ in withAnimation(Motion.when(.snappy)) { dragAgent = nil } }
+                                .exclusively(before: TapGesture().onEnded { model.editingAgentID = a.id }))
+                            // A chat that needs you moves up to Needs you, and back when it's handled.
+                            ForEach(h.sessions(of: a.id).filter { !needIDs.contains($0.id) }) { r in row(r, agent: a, selected: h.selectedSessionID == r.id) }
+                            if h.sessions(of: a.id).isEmpty {
+                                Text("No chats yet").font(.system(size: 12)).foregroundStyle(.tertiary).padding(.horizontal, 38).padding(.vertical, 4)
                             }
-                            .draggable("pw-agent:" + a.id)
-                            .popover(isPresented: Binding(get: { model.editingAgentID == a.id }, set: { if !$0 { model.editingAgentID = nil } }), arrowEdge: .trailing) {
-                                AgentPanel(model: model, agentID: a.id)
-                            }
-                            Spacer()
-                            Button { model.newChat(agentID: a.id) } label: { Image(systemName: "plus") }
-                                .buttonStyle(.plain).foregroundStyle(.secondary)
-                                .help("New chat with \(a.name)")
                         }
-                        .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 2)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(Color(ns: Theme.blue).opacity(dropTarget == a.id ? 0.15 : 0)))
-                        // Drop an agent on another to put it above.
-                        .dropDestination(for: String.self) { ids, _ in
-                            guard let d = ids.first, d.hasPrefix("pw-agent:") else { return false }
-                            withAnimation(.snappy) { model.moveAgent(String(d.dropFirst(9)), before: a.id) }
-                            return true
-                        } isTargeted: { dropTarget = $0 ? a.id : (dropTarget == a.id ? nil : dropTarget) }
-                        // A chat that needs you moves up to Needs you, and back when it's handled.
-                        ForEach(h.sessions(of: a.id).filter { !needIDs.contains($0.id) }) { r in row(r, agent: a, selected: h.selectedSessionID == r.id) }
-                        if h.sessions(of: a.id).isEmpty {
-                            Text("No chats yet").font(.system(size: 12)).foregroundStyle(.tertiary).padding(.horizontal, 38).padding(.vertical, 4)
-                        }
+                        .background(GeometryReader { g in
+                            Color.clear.preference(key: AgentFrames.self, value: [a.id: g.frame(in: .named("agents"))])
+                        })
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color(ns: Theme.sidebarFill)).shadow(color: .black.opacity(0.25), radius: 10, y: 4)
+                            .opacity(lifted ? 1 : 0))
+                        .scaleEffect(lifted ? 1.02 : 1, anchor: .center)
+                        .offset(y: lifted ? dragY - dragGrab - (agentFrames[a.id]?.minY ?? 0) : 0)
+                        .zIndex(lifted ? 1 : 0)
                     }
                 }
+                .coordinateSpace(name: "agents")
+                .onPreferenceChange(AgentFrames.self) { agentFrames = $0 }
             }
             Spacer(minLength: 0)
         }
@@ -408,7 +433,27 @@ struct HarnessSidebar: View {
         .frame(width: 264)
         .frame(maxHeight: .infinity, alignment: .top)
         .modifier(DeleteChatAlert(chat: $deleting, model: model))
+        .modifier(RemoveAgentAlert(model: model))
         .background(Color(ns: Theme.sidebarFill))
+    }
+
+    /// The pointer moved while dragging an agent: it follows, and passing
+    /// another agent's middle moves it there.
+    private func dragAgentMoved(_ id: String, _ v: DragGesture.Value, agents: [HarnessAgent]) {
+        if dragAgent != id {
+            dragGrab = v.startLocation.y - (agentFrames[id]?.minY ?? v.startLocation.y)
+            dragAgent = id
+        }
+        dragY = v.location.y
+        let ids = agents.map(\.id)
+        let target = Self.reorderTarget(id, pointerY: v.location.y, order: ids, frames: agentFrames)
+        guard let cur = ids.firstIndex(of: id), target != cur else { return }
+        withAnimation(Motion.when(.snappy)) { model.moveAgent(id, to: target) }
+    }
+
+    /// Where a dragged agent goes: after every other agent whose middle is above the pointer.
+    static func reorderTarget(_ id: String, pointerY y: CGFloat, order: [String], frames: [String: CGRect]) -> Int {
+        order.filter { $0 != id && (frames[$0]?.midY ?? .infinity) < y }.count
     }
 
     /// Everything that needs the user, every workspace and both modes.
@@ -523,6 +568,32 @@ struct HarnessSidebar: View {
 }
 
 /// Asks before a chat goes; it can't be brought back.
+private struct AgentFrames: PreferenceKey {
+    static var defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue()) { $1 }
+    }
+}
+
+struct RemoveAgentAlert: ViewModifier {
+    @ObservedObject var model: AppModel
+
+    func body(content: Content) -> some View {
+        let a = model.removingAgentID.flatMap { model.harness.agent($0) }
+        let chats = a.map { model.harness.sessions(of: $0.id) } ?? []
+        let busy = chats.contains { $0.state == .working || $0.state == .waiting }
+        content.alert("Remove “\(a?.name ?? "agent")”?",
+                      isPresented: Binding(get: { a != nil }, set: { if !$0 { model.removingAgentID = nil } }),
+                      presenting: a) { a in
+            Button("Remove", role: .destructive) { withAnimation(Motion.when(.snappy)) { model.removeAgent(a.id) } }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text(chats.isEmpty ? "This can't be undone."
+                 : "Its \(chats.count == 1 ? "chat is" : "\(chats.count) chats are") deleted too\(busy ? ", and work in progress stops" : ""). This can't be undone.")
+        }
+    }
+}
+
 struct DeleteChatAlert: ViewModifier {
     @Binding var chat: HarnessSessionRecord?
     let model: AppModel
@@ -919,7 +990,8 @@ struct ChatPane: View {
                 }
             } content: { close in
                 ModelPicker(engine: e, model: model, effort: effort, resolved: session.model, busy: busy,
-                            setModel: { session.setModel($0) }, setEffort: { session.setEffort($0) }, close: close)
+                            setModel: { session.setModel($0) }, setEffort: { session.setEffort($0) },
+                            speed: session.chosenSpeed, setSpeed: { session.setSpeed($0) }, close: close)
             }
             .accessibilityLabel("Model \(modelLabel)" + (effortID.map { ", effort \($0)" } ?? ""))
             PickerPill {
@@ -984,14 +1056,36 @@ struct MessageText: View {
     var streaming = false
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            ForEach(Array(Self.blocks(text).enumerated()), id: \.offset) { _, block in
+            ForEach(Array(Self.blocks(text).enumerated()), id: \.offset) { i, block in
                 switch block {
                 case .prose(let p):
-                    Text(Self.render(p))
-                        .font(.system(size: 14))
-                        .lineSpacing(3)
+                    Self.prose(Self.render(p))
+                case .heading(let level, let t):
+                    Text(Self.render(t))
+                        .font(.system(size: level == 1 ? 20 : level == 2 ? 17 : level == 3 ? 15 : 14, weight: level <= 2 ? .bold : .semibold))
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, i == 0 ? 0 : (level <= 2 ? 6 : 2))
+                case .list(let items):
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                                Self.marker(item)
+                                Self.prose(Self.render(item.text))
+                            }
+                            .padding(.leading, CGFloat(item.indent) * 18)
+                        }
+                    }
+                case .quote(let q):
+                    HStack(alignment: .top, spacing: 10) {
+                        RoundedRectangle(cornerRadius: 1.5).fill(Color.primary.opacity(0.18)).frame(width: 3)
+                        Self.prose(Self.render(q)).foregroundStyle(.secondary)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                case .rule:
+                    Divider().padding(.vertical, 4)
+                case .table(let header, let rows):
+                    MarkdownTable(header: header, rows: rows)
                 case .code(let lang, let code):
                     CodeBlock(language: lang, code: code)
                 }
@@ -1000,44 +1094,204 @@ struct MessageText: View {
         }
     }
 
-    enum Block: Equatable { case prose(String), code(language: String?, String) }
+    private static func prose(_ a: AttributedString) -> some View {
+        Text(a)
+            .font(.system(size: 14))
+            .lineSpacing(3)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
 
-    /// Splits out ``` fences; an unclosed fence (still streaming) runs to the end.
+    @ViewBuilder private static func marker(_ item: ListItem) -> some View {
+        switch item.marker {
+        case .bullet:
+            Text(item.indent == 0 ? "•" : "◦").font(.system(size: 14)).foregroundStyle(.secondary).frame(minWidth: 10)
+        case .number(let n):
+            Text("\(n).").font(.system(size: 14).monospacedDigit()).foregroundStyle(.secondary).frame(minWidth: 18, alignment: .trailing)
+        case .task(let done):
+            Image(systemName: done ? "checkmark.square.fill" : "square").font(.system(size: 13))
+                .foregroundStyle(done ? Color(ns: Theme.blue) : .secondary)
+        }
+    }
+
+    struct ListItem: Equatable {
+        enum Marker: Equatable { case bullet, number(Int), task(Bool) }
+        var indent: Int
+        var marker: Marker
+        var text: String
+    }
+
+    enum Block: Equatable {
+        case prose(String), code(language: String?, String)
+        case heading(Int, String), list([ListItem]), quote(String), rule
+        case table(header: [String], rows: [[String]])
+    }
+
+    /// Markdown blocks: ``` fences (an unclosed one, still streaming, runs to
+    /// the end), headings, lists, quotes, rules and tables; the rest is prose
+    /// with inline markdown.
     static func blocks(_ s: String) -> [Block] {
         var out: [Block] = []
         var prose: [Substring] = []
+        var quote: [Substring] = []
+        var items: [ListItem] = []
+        var table: (header: [String], rows: [[String]])?
         var code: [Substring]?
         var lang: String?
-        func flushProse() {
+        func flush() {
             let p = prose.joined(separator: "\n").trimmingCharacters(in: .newlines)
             if !p.isEmpty { out.append(.prose(p)) }
             prose = []
+            if !quote.isEmpty { out.append(.quote(quote.joined(separator: "\n"))); quote = [] }
+            if !items.isEmpty { out.append(.list(items)); items = [] }
+            if let t = table { out.append(.table(header: t.header, rows: t.rows)); table = nil }
         }
-        for line in s.split(separator: "\n", omittingEmptySubsequences: false) {
+        let lines = s.split(separator: "\n", omittingEmptySubsequences: false)
+        var i = 0
+        while i < lines.count {
+            let line = lines[i]
+            defer { i += 1 }
             let t = line.trimmingCharacters(in: .whitespaces)
-            if t.hasPrefix("```") {
-                if let c = code {
-                    out.append(.code(language: lang, c.joined(separator: "\n")))
+            if code != nil {
+                if t.hasPrefix("```") {
+                    out.append(.code(language: lang, code!.joined(separator: "\n")))
                     code = nil
                 } else {
-                    flushProse()
-                    let l = t.dropFirst(3).trimmingCharacters(in: .whitespaces)
-                    lang = l.isEmpty ? nil : l
-                    code = []
+                    code?.append(line)
                 }
-            } else if code != nil {
-                code?.append(line)
-            } else {
-                prose.append(line)
+                continue
             }
+            if t.hasPrefix("```") {
+                flush()
+                let l = t.dropFirst(3).trimmingCharacters(in: .whitespaces)
+                lang = l.isEmpty ? nil : l
+                code = []
+                continue
+            }
+            if t.isEmpty { flush(); continue }
+            // A table row continues a table.
+            if table != nil, t.hasPrefix("|") || t.contains("|") {
+                table!.rows.append(Self.cells(t))
+                continue
+            }
+            // A table starts with a header row and a |---|---| line.
+            if t.contains("|"), i + 1 < lines.count, Self.isTableRule(lines[i + 1]) {
+                flush()
+                table = (Self.cells(t), [])
+                i += 1
+                continue
+            }
+            if let h = Self.heading(t) { flush(); out.append(.heading(h.0, h.1)); continue }
+            if Self.isRule(t) { flush(); out.append(.rule); continue }
+            if t.hasPrefix(">") {
+                if !prose.isEmpty || !items.isEmpty || table != nil { flush() }
+                quote.append(Substring(t.dropFirst().drop { $0 == " " }))
+                continue
+            }
+            if let item = Self.listItem(line) {
+                if !prose.isEmpty || !quote.isEmpty || table != nil { flush() }
+                items.append(item)
+                continue
+            }
+            // A wrapped line of the item above, or more of the quote.
+            if !items.isEmpty, line.first == " " || line.first == "\t" {
+                items[items.count - 1].text += " " + t
+                continue
+            }
+            if !quote.isEmpty { quote.append(Substring(t)); continue }
+            if !items.isEmpty { flush() }
+            prose.append(line)
         }
         if let c = code { out.append(.code(language: lang, c.joined(separator: "\n"))) }
-        flushProse()
+        flush()
         return out
+    }
+
+    private static func heading(_ t: String) -> (Int, String)? {
+        let hashes = t.prefix { $0 == "#" }.count
+        guard (1...6).contains(hashes) else { return nil }
+        let rest = t.dropFirst(hashes)
+        guard rest.isEmpty || rest.first == " " else { return nil }
+        var text = rest.trimmingCharacters(in: .whitespaces)
+        while text.hasSuffix("#") { text.removeLast() }   // "## Title ##"
+        return (hashes, text.trimmingCharacters(in: .whitespaces))
+    }
+
+    private static func isRule(_ t: String) -> Bool {
+        let c = t.filter { $0 != " " }
+        guard c.count >= 3, let f = c.first, "-*_".contains(f) else { return false }
+        return c.allSatisfy { $0 == f }
+    }
+
+    private static func listItem(_ line: Substring) -> ListItem? {
+        let spaces = line.prefix { $0 == " " || $0 == "\t" }.reduce(0) { $0 + ($1 == "\t" ? 4 : 1) }
+        let t = line.drop { $0 == " " || $0 == "\t" }
+        var marker: ListItem.Marker
+        var rest: Substring
+        if let f = t.first, "-*+".contains(f), t.dropFirst().first == " " {
+            marker = .bullet
+            rest = t.dropFirst(2)
+        } else {
+            let digits = t.prefix { $0.isNumber }
+            guard !digits.isEmpty, digits.count < 10, let n = Int(digits) else { return nil }
+            let after = t.dropFirst(digits.count)
+            guard let d = after.first, d == "." || d == ")", after.dropFirst().first == " " else { return nil }
+            marker = .number(n)
+            rest = after.dropFirst(2)
+        }
+        if marker == .bullet, rest.hasPrefix("[ ] ") || rest.hasPrefix("[x] ") || rest.hasPrefix("[X] ") {
+            marker = .task(rest.dropFirst().first != " ")
+            rest = rest.dropFirst(4)
+        }
+        return ListItem(indent: min(spaces / 2, 4), marker: marker, text: rest.trimmingCharacters(in: .whitespaces))
+    }
+
+    private static func isTableRule(_ line: Substring) -> Bool {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        guard t.contains("-"), t.contains("|") || t.hasPrefix(":") || t.hasPrefix("-") else { return false }
+        return t.allSatisfy { "|-: ".contains($0) }
+    }
+
+    private static func cells(_ t: String) -> [String] {
+        var row = t
+        if row.hasPrefix("|") { row.removeFirst() }
+        if row.hasSuffix("|") { row.removeLast() }
+        return row.split(separator: "|", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
     }
 
     static func render(_ s: String) -> AttributedString {
         (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)
+    }
+}
+
+/// A markdown table: a header row, hairlines between rows, and a sideways
+/// scroll when it's wider than the chat.
+struct MarkdownTable: View {
+    let header: [String]
+    let rows: [[String]]
+
+    var body: some View {
+        let cols = max(header.count, rows.map(\.count).max() ?? 0)
+        ScrollView(.horizontal, showsIndicators: false) {
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 7) {
+                GridRow {
+                    ForEach(0..<cols, id: \.self) { c in
+                        Text(MessageText.render(c < header.count ? header[c] : "")).fontWeight(.semibold)
+                    }
+                }
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, r in
+                    Divider().gridCellUnsizedAxes(.horizontal)
+                    GridRow {
+                        ForEach(0..<cols, id: \.self) { c in Text(MessageText.render(c < r.count ? r[c] : "")) }
+                    }
+                }
+            }
+            .font(.system(size: 13))
+            .textSelection(.enabled)
+            .padding(.horizontal, 12).padding(.vertical, 10)
+        }
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.04)))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.08)))
     }
 }
 

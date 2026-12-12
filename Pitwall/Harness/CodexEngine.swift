@@ -8,13 +8,15 @@ import Foundation
 final class CodexEngine: ChatEngine {
     let kind = EngineKind.codex
 
-    /// Until the app-server lists its own.
-    private(set) var models = CodexEngine.knownModels ?? [
+    /// Codex's own list (fetched at launch and cached; see `CodexModels`),
+    /// with a couple of models to show before it has ever answered.
+    var models: [ModelOption] { CodexModels.shared.list ?? Self.fallbackModels }
+    static let fallbackModels = [
         ModelOption(id: "gpt-6.2-sol", label: "GPT-6.2-Sol", detail: "Fast, go-to model for coding and everyday work.", isDefault: true),
         ModelOption(id: "gpt-6-luna", label: "GPT-6-Luna", detail: "Fast and affordable model for easier tasks."),
     ]
-    /// The last list any Codex chat fetched, for pickers outside a chat (Settings).
-    static var knownModels: [ModelOption]?
+    /// For pickers outside a chat (Settings).
+    static var knownModels: [ModelOption]? { CodexModels.shared.list }
     let efforts = [
         EngineOption(id: "low", label: "Low", detail: "Fast responses with lighter reasoning"),
         EngineOption(id: "medium", label: "Medium", detail: "Balances speed and reasoning depth"),
@@ -222,21 +224,12 @@ final class CodexEngine: ChatEngine {
             if let t = result?["thread"] as? [String: Any], let tid = t["id"] as? String { gotThread(tid, s) }
             if let m = result?["model"] as? String { s.model = m }
         case "model/list":
+            // The list itself comes from `CodexModels` (this reply may be a
+            // replay from long ago); only seed it if it never answered.
             let data = result?["data"] as? [[String: Any]] ?? []
-            let list = data.compactMap { m -> ModelOption? in
-                guard let id = m["id"] as? String, m["hidden"] as? Bool != true else { return nil }
-                let detail = m["description"] as? String ?? ""
-                let efforts = (m["supportedReasoningEfforts"] as? [[String: Any]])?.compactMap { e -> EngineOption? in
-                    guard let id = e["reasoningEffort"] as? String else { return nil }
-                    return EngineOption(id: id, label: Self.effortLabel(id), detail: (e["description"] as? String) ?? "")
-                }
-                return ModelOption(id: id, label: m["displayName"] as? String ?? id, detail: detail,
-                                   isDefault: m["isDefault"] as? Bool ?? false,
-                                   isOlder: detail.hasPrefix("Previous") || detail.hasPrefix("Legacy"),
-                                   efforts: efforts, defaultEffort: m["defaultReasoningEffort"] as? String)
-            }
-            if !list.isEmpty { models = list; Self.knownModels = list }
-            if s.model == nil, let d = data.first(where: { $0["isDefault"] as? Bool == true })?["id"] as? String { s.model = d }
+            if CodexModels.shared.list == nil { CodexModels.shared.adopt(data) }
+            if s.model == nil, let d = (CodexModels.shared.list ?? []).first(where: \.isDefault)?.id
+                ?? data.first(where: { $0["isDefault"] as? Bool == true })?["id"] as? String { s.model = d }
         case "skills/list":
             var seen = Set<String>()
             let list = (result?["data"] as? [[String: Any]] ?? []).flatMap { $0["skills"] as? [[String: Any]] ?? [] }
@@ -542,6 +535,11 @@ final class CodexEngine: ChatEngine {
         var params: [String: Any] = ["threadId": thread, "input": Self.input(text)]
         if a?.local == nil, let m = s.chosenModel { params["model"] = m }
         if let e = s.chosenEffort { params["effort"] = e }
+        // Speed is per turn: the chosen tier, or "default" (standard) — only
+        // for models that have a faster one.
+        if a?.local == nil, models.first(where: { $0.id == (s.chosenModel ?? s.model) })?.speeds != nil {
+            params["serviceTierForTurn"] = s.chosenSpeed ?? "default"
+        }
         params.merge(turnPolicy(s.chosenPermissionMode)) { $1 }
         _ = (r, a)
         return request("turn/start", params)
@@ -651,6 +649,27 @@ final class CodexEngine: ChatEngine {
         let off = s.skillsOff(in: skills)
         if !off.isEmpty { config["skills"] = ["config": off.map { ["name": $0, "enabled": false] }] }
         return config
+    }
+
+    /// Models from a `model/list` reply (hidden ones left out).
+    static func parseModels(_ data: [[String: Any]]) -> [ModelOption] {
+        data.compactMap { m -> ModelOption? in
+            guard let id = m["id"] as? String, m["hidden"] as? Bool != true else { return nil }
+            let detail = m["description"] as? String ?? ""
+            let efforts = (m["supportedReasoningEfforts"] as? [[String: Any]])?.compactMap { e -> EngineOption? in
+                guard let id = e["reasoningEffort"] as? String else { return nil }
+                return EngineOption(id: id, label: Self.effortLabel(id), detail: (e["description"] as? String) ?? "")
+            }
+            let tiers = (m["serviceTiers"] as? [[String: Any]])?.compactMap { t -> EngineOption? in
+                guard let id = t["id"] as? String else { return nil }
+                return EngineOption(id: id, label: t["name"] as? String ?? id.capitalized, detail: t["description"] as? String ?? "")
+            }
+            return ModelOption(id: id, label: m["displayName"] as? String ?? id, detail: detail,
+                               isDefault: m["isDefault"] as? Bool ?? false,
+                               isOlder: detail.hasPrefix("Previous") || detail.hasPrefix("Legacy"),
+                               efforts: efforts, defaultEffort: m["defaultReasoningEffort"] as? String,
+                               speeds: tiers?.isEmpty == false ? tiers : nil)
+        }
     }
 
     static func effortLabel(_ id: String) -> String {

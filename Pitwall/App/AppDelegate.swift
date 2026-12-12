@@ -63,6 +63,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         control.start()
         AwayRelay.shared.start()
         Scheduler.shared.start()
+        // Codex's current models (new ones, and each model's efforts and speeds).
+        CodexModels.shared.refresh()   // quietly nothing if Codex isn't installed
         NSApp.mainMenu = buildMenu()
         _ = Updater.shared  // starts scheduled update checks (release builds)
         first.showWindow(nil)

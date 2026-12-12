@@ -150,7 +150,8 @@ struct LoadoutPanel: View {
                          ?? ("Default" + (ChatPane.prettyModel(session.model).map { " · " + $0 } ?? "")))
                 } content: { close in
                     ModelPicker(engine: engine, model: m?.value, effort: e?.value, resolved: session.model, busy: false,
-                                setModel: { v in setField(\.model, v) }, setEffort: { v in setField(\.effort, v) }, close: close)
+                                setModel: { v in setField(\.model, v) }, setEffort: { v in setField(\.effort, v) },
+                                speed: session.resolved(\.speed)?.value, setSpeed: { v in setField(\.speed, v) }, close: close)
                 }
                 from(m?.from)
             }
@@ -189,10 +190,12 @@ struct LoadoutPanel: View {
         case .session:
             if field == \LoadoutFields.model { session.setModel(v) }
             else if field == \LoadoutFields.effort { session.setEffort(v) }
+            else if field == \LoadoutFields.speed { session.setSpeed(v) }
             else { session.setPermissionMode(v) }
         case .agent:
             guard let id = session.agent?.id else { return }
             model.updateAgent(id) { a in
+                if field == \LoadoutFields.speed { var f = a.loadout ?? LoadoutFields(); f.speed = v; a.loadout = f; return }
                 if field == \LoadoutFields.model { a.model = v } else if field == \LoadoutFields.effort { a.effort = v } else { a.permissionMode = v }
             }
             session.objectWillChange.send()

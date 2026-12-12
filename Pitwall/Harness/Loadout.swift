@@ -25,6 +25,9 @@ struct LoadoutFields: Codable, Equatable {
     var tokenCap: Int?
     /// Send this level's approvals and questions to the phone when away (default on).
     var awayRelay: Bool?
+    /// A faster service tier for models that offer one (Codex "priority" =
+    /// Fast); "default" = standard speed.
+    var speed: String?
 
     var isEmpty: Bool { self == LoadoutFields() }
 }

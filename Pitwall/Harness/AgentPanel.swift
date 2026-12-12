@@ -49,6 +49,15 @@ struct AgentPanel: View {
                 if a.local == nil {
                     field("Defaults for new chats", hint: nil) { defaults(a) }
                 }
+                Divider()
+                Button(role: .destructive) {
+                    model.editingAgentID = nil
+                    // Once the popover has gone, or the alert has nowhere to show.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { model.removingAgentID = agentID }
+                } label: {
+                    Label("Remove \(a.name)…", systemImage: "trash").font(.system(size: 12))
+                }
+                .buttonStyle(.plain).foregroundStyle(Color(ns: Theme.red))
             }
             .padding(18)
             .frame(width: 380)
@@ -207,7 +216,10 @@ struct AgentPanel: View {
             } content: { close in
                 ModelPicker(engine: engine, model: a.model, effort: a.effort, resolved: nil, busy: false,
                             setModel: { m in model.updateAgent(agentID) { $0.model = m } },
-                            setEffort: { e in model.updateAgent(agentID) { $0.effort = e } }, close: close)
+                            setEffort: { e in model.updateAgent(agentID) { $0.effort = e } },
+                            speed: a.loadout?.speed,
+                            setSpeed: { v in model.updateAgent(agentID) { var f = $0.loadout ?? LoadoutFields(); f.speed = v; $0.loadout = f } },
+                            close: close)
             }
             let perm = a.permissionMode ?? engine.permissionModes[0].id
             PickerPill {

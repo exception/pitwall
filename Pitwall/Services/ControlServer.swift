@@ -429,6 +429,27 @@ final class ControlServer {
                                                     charactersIgnoringModifiers: String(ch), isARepeat: false, keyCode: 0) { w.sendEvent(e) }
                     }
                 }
+            case "drag":
+                // Tests: a mouse drag in the window, points from its top-left: x1 y1 x2 y2.
+                let p = text.split(separator: " ").compactMap { Double($0) }
+                guard p.count == 4, let w = ctl.canvas.window, let h = w.contentView?.bounds.height else { return fail("ui drag x1 y1 x2 y2") }
+                func send(_ type: NSEvent.EventType, _ x: Double, _ y: Double) {
+                    guard let e = NSEvent.mouseEvent(with: type, location: CGPoint(x: x, y: h - y), modifierFlags: [],
+                                                     timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber,
+                                                     context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { return }
+                    w.sendEvent(e)
+                }
+                send(.leftMouseDown, p[0], p[1])
+                let steps = 24
+                var i = 1
+                let timer = Timer(timeInterval: 0.016, repeats: true) { t in
+                    let f = Double(i) / Double(steps)
+                    if i <= steps { send(.leftMouseDragged, p[0] + (p[2] - p[0]) * f, p[1] + (p[3] - p[1]) * f) }
+                    else { send(.leftMouseUp, p[2], p[3]); t.invalidate() }
+                    i += 1
+                }
+                RunLoop.main.add(timer, forMode: .common)
+                return ok()
             case "windows":
                 // Tests: every window/tab, its workspace and mode.
                 let ws = Windows.shared
@@ -756,6 +777,24 @@ final class ControlServer {
                 if text == "on" || text == "off" { Prefs.shared.awayManual = text == "on" }
                 AwayRelay.shared.tick()
                 return ok(.string(AwayRelay.shared.away ? "away" : "here"))
+            case "addagent":
+                // Tests: "claude|codex <name>" adds an agent (as Add agent does).
+                let p = text.split(separator: " ", maxSplits: 1).map(String.init)
+                let id = model.addAgent(engine: p.first == "codex" ? .codex : .claude)
+                if p.count == 2 { model.updateAgent(id) { $0.name = p[1] } }
+                return ok(.string(id))
+            case "codexmodels":
+                // Tests: Codex's models as the pickers see them: label, efforts, speeds.
+                return ok(.array(CodexEngine().models.map { m in .string(m.label + " | " + (m.efforts ?? []).map(\.id).joined(separator: ",")
+                    + " | " + (m.speeds ?? []).map(\.label).joined(separator: ",")) }))
+            case "agents":
+                // Tests: the harness agents, in sidebar order.
+                return ok(.array(model.harness.agents.map { .string($0.name) }))
+            case "removeagent":
+                // Tests: what confirming "Remove <agent>…" does.
+                guard let a = model.harness.agents.first(where: { $0.name == text || $0.id == text }) else { return fail("no such agent") }
+                model.removeAgent(a.id)
+                return ok(.number(Double(model.harness.agents.count)))
             case "editagent":
                 // Tests: open the agent panel for the open chat's agent ("off" closes it).
                 model.editingAgentID = text == "off" ? nil : model.selectedSession?.agent?.id

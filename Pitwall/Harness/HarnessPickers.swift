@@ -55,8 +55,12 @@ struct ModelPicker: View {
     let busy: Bool
     let setModel: (String) -> Void
     let setEffort: (String) -> Void
+    /// Fast/standard, where the model offers a faster tier (nil = not here).
+    var speed: String? = nil
+    var setSpeed: ((String) -> Void)? = nil
     let close: () -> Void
     @State private var showOlder = false
+    @ObservedObject private var codex = CodexModels.shared
 
     var body: some View {
         let current = engine.models.first { $0.id == model }
@@ -116,9 +120,42 @@ struct ModelPicker: View {
                 }
             }
             .padding(.horizontal, 16).padding(.bottom, 14)
+            if let speeds = current?.speeds, let setSpeed {
+                Divider().padding(.bottom, 8)
+                section("Speed")
+                let all = [EngineOption(id: "default", label: "Standard", detail: "Normal speed and usage")] + speeds
+                let on = speed ?? "default"
+                VStack(alignment: .leading, spacing: 8) {
+                    segmented(all, selected: on, set: setSpeed)
+                    Text(all.first { $0.id == on }?.detail ?? "").font(.system(size: 11)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 16).padding(.bottom, 14)
+            }
         }
         .padding(.top, 12)
         .frame(width: 340)
+        .onAppear { if engine.kind == .codex { CodexModels.shared.refresh() } }
+    }
+
+    private func segmented(_ options: [EngineOption], selected: String, set: @escaping (String) -> Void) -> some View {
+        HStack(spacing: 2) {
+            ForEach(options) { o in
+                let on = o.id == selected
+                Button { set(o.id) } label: {
+                    Text(o.label).font(.system(size: 11, weight: on ? .semibold : .regular))
+                        .frame(maxWidth: .infinity).frame(height: 24)
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(on ? Color(ns: Theme.blue).opacity(0.9) : Color.clear))
+                        .foregroundStyle(on ? Color.white : Color.primary.opacity(0.8))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(on ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.06)))
     }
 
     private func section(_ t: String) -> some View {

@@ -163,6 +163,8 @@ struct ModelOption: Identifiable, Equatable {
     /// nil = the engine's list.
     var efforts: [EngineOption]?
     var defaultEffort: String?
+    /// Faster service tiers the model offers (Codex's "Fast"); nil = none.
+    var speeds: [EngineOption]?
 }
 
 extension ChatEngine {
@@ -230,6 +232,7 @@ final class HarnessSession: ObservableObject, Identifiable {
     /// The chat's model: the closest level's pick (chat, agent, workspace, Settings).
     var chosenModel: String? { resolved(\.model)?.value }
     var chosenEffort: String? { resolved(\.effort)?.value }
+    var chosenSpeed: String? { resolved(\.speed)?.value }
     var chosenPermissionMode: String? { resolved(\.permissionMode)?.value }
 
     /// A loadout change that needs the engine restarted waits for the turn to end.
@@ -432,6 +435,13 @@ final class HarnessSession: ObservableObject, Identifiable {
         updateRecord { $0.effort = e }
         if running { deliver(engine.setEffort(e, session: self)) }
         if changed { noteLoadout("effort", "Effort set to " + (engine.efforts(for: chosenModel).first { $0.id == e }?.label ?? e).lowercased()) }
+    }
+
+    /// Fast or standard, for models that offer a faster tier; applies from the next turn.
+    func setSpeed(_ v: String) {
+        guard v != chosenSpeed else { return }
+        let label = engine.models.first { $0.id == (chosenModel ?? model) }?.speeds?.first { $0.id == v }?.label ?? "Standard"
+        editLoadout(.session, restart: false, note: ("speed", "Speed set to " + label.lowercased())) { $0.speed = v }
     }
 
     func setPermissionMode(_ m: String) {
