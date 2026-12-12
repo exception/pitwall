@@ -11,6 +11,7 @@ struct Toast: Identifiable, Equatable {
     var tileID: String?
     /// Portal toasts: the button jumps through this portal.
     var portalID: String? = nil
+    var approvalID: String? = nil
 }
 
 struct BoardActivity: Equatable {
@@ -115,7 +116,7 @@ final class AppModel: ObservableObject {
         set { draft.text = newValue }
     }
     @Published var dispatchWorktree = Prefs.shared.worktreeByDefault
-    @Published var dispatchAgent: AgentKind = AgentKind(rawValue: Prefs.shared.defaultAgent) ?? .claude
+    @Published var dispatchAgent: AgentKind = .preferred
     @Published var dispatchRepo: String?
     /// Fan-out: how many parallel attempts to start.
     @Published var dispatchCount = 1
@@ -137,6 +138,9 @@ final class AppModel: ObservableObject {
     private var bag = Set<AnyCancellable>()
 
     init() {
+        Prefs.shared.$defaultAgent.dropFirst().sink { [weak self] value in
+            self?.dispatchAgent = AgentKind(rawValue: value) ?? .claude
+        }.store(in: &bag)
         store.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { self?.objectWillChange.send() }
         }.store(in: &bag)
@@ -198,12 +202,17 @@ final class AppModel: ObservableObject {
         let task = dispatchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let ctl = controller else { return }
         let images = draft.images
-        if dispatchAgent == .shell {
-            _ = ctl.newTerminal(cwd: dispatchRepo ?? board.root, command: task.isEmpty ? nil : task)
-        } else if dispatchCount > 1 && !(task.isEmpty && images.isEmpty) {
-            ctl.fanOut(task: task, repo: dispatchRepo ?? board.root, agent: dispatchAgent, count: dispatchCount, images: images)
-        } else {
-            ctl.newAgent(task: task, repo: dispatchRepo ?? board.root, worktree: dispatchWorktree, agent: dispatchAgent, images: images)
+        do {
+            if dispatchAgent == .shell {
+                _ = ctl.newTerminal(cwd: dispatchRepo ?? board.root, command: task.isEmpty ? nil : task)
+            } else if dispatchCount > 1 && !(task.isEmpty && images.isEmpty) {
+                try ctl.fanOut(task: task, repo: dispatchRepo ?? board.root, agent: dispatchAgent, count: dispatchCount, images: images)
+            } else {
+                try ctl.newAgent(task: task, repo: dispatchRepo ?? board.root, worktree: dispatchWorktree, agent: dispatchAgent, images: images)
+            }
+        } catch {
+            toast(.init(kind: .error, title: "Couldn’t start agent", body: error.localizedDescription))
+            return
         }
         dispatchText = ""
         if dispatchAgent != .shell { draft.images = [] }
@@ -238,7 +247,7 @@ final class AppModel: ObservableObject {
         } else if Self.looksLikeCommand(s) {
             _ = ctl.newTerminal(command: s, at: p.world)
         } else {
-            ctl.newAgent(task: s, repo: board.root, worktree: false, agent: .claude, at: p.world)
+            startFromPicker(task: s, at: p.world)
         }
     }
 
@@ -257,7 +266,7 @@ final class AppModel: ObservableObject {
         guard let ctl = controller, let p = pickerPoint else { return }
         pickerPoint = nil
         switch kind {
-        case .agent: ctl.newAgent(task: "", repo: board.root, worktree: false, agent: .claude, at: p.world)
+        case .agent: startFromPicker(task: "", at: p.world)
         case .terminal: _ = ctl.newTerminal(at: p.world)
         case .browser: ctl.open(target: "http://localhost:3000", at: p.world)
         case .note: ctl.newNote(at: p.world)
@@ -267,6 +276,16 @@ final class AppModel: ObservableObject {
         case .logs: ctl.promptWatch(at: p.world)
         case .pr: ctl.newPR(repo: board.root ?? ctl.defaultCwd, at: p.world)
         default: break
+        }
+    }
+
+    private func startFromPicker(task: String, at point: CGPoint) {
+        guard let ctl = controller else { return }
+        do {
+            let agent = AgentKind.preferredCoding
+            try ctl.newAgent(task: task, repo: board.root, worktree: false, agent: agent, at: point)
+        } catch {
+            toast(.init(kind: .error, title: "Couldn’t start agent", body: error.localizedDescription))
         }
     }
 
@@ -287,15 +306,10 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Answers a permission prompt from a toast: through the hook when one is
-    /// waiting, otherwise by typing the choice into Claude's prompt.
+    /// Answers the specific pending request represented by the toast.
     func answer(_ t: Toast, allow: Bool) {
-        guard let id = t.tileID else { return }
-        if let p = ApprovalCenter.shared.pending(for: id) {
+        if let p = ApprovalCenter.shared.pending.first(where: { $0.id == t.approvalID && $0.tileID == t.tileID }) {
             ApprovalCenter.shared.decide(p.id, allow ? .allow : .deny)
-        } else if let s = controller?.surface(for: id) {
-            s.sendText(allow ? "1" : "3")
-            controller?.setState(id, .working)
         }
         dismiss(t)
     }

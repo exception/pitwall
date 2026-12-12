@@ -144,6 +144,8 @@ final class ControlServer {
         ]
         if let v = t.cwd { o["cwd"] = .string(v) }
         if let v = t.branch { o["branch"] = .string(v) }
+        if let provider = AgentKind.provider(for: t), t.kind == .agent { o["agent"] = .string(provider.rawValue) }
+        if let count = controller?.store.inbox[t.id]?.count, count > 0 { o["queued_messages"] = .number(Double(count)) }
         if let v = t.statusMessage { o["message"] = .string(v) }
         if let v = t.target { o["target"] = .string(v) }
         if let v = t.task { o["task"] = .string(String(v.prefix(300))) }
@@ -170,7 +172,9 @@ final class ControlServer {
         func callerBoard(_ id: String?) -> String? { id.flatMap { store.findTile($0)?.board.id } }
         /// Agents never move the user's view: their tiles land on their own
         /// board, without flying the camera or taking focus.
-        func onCallerBoard<T>(_ body: () -> T) -> T { ctl.creating(on: callerBoard(from), quiet: from != nil, body) }
+        func onCallerBoard<T>(_ body: () throws -> T) rethrows -> T {
+            try ctl.creating(on: callerBoard(from), quiet: from != nil, body)
+        }
         /// The board a request acts on: the caller's, else the current one.
         var actBoard: Board { callerBoard(from).flatMap { store.board($0) } ?? ctl.board }
         func isAgentCaller(_ id: String?) -> Bool {
@@ -220,16 +224,24 @@ final class ControlServer {
             return ok(.string(id))
 
         case "agent.new":
-            let agent = AgentKind(rawValue: args["agent"] ?? "claude") ?? .claude
-            if let n = Int(args["count"] ?? ""), n > 1 {
-                let ids = onCallerBoard { ctl.fanOut(task: args["task"] ?? "", repo: args["cwd"], agent: agent, count: min(n, 5)) }
-                return ok(.string(ids.joined(separator: ",")))
+            guard let agent = AgentKind(rawValue: args["agent"] ?? AgentKind.preferred.rawValue) else {
+                return fail("Unknown agent. Choose claude, codex, or shell.")
             }
-            let id = onCallerBoard {
-                ctl.newAgent(task: args["task"] ?? "", repo: args["cwd"], worktree: args["worktree"] == "1",
-                             agent: agent, at: near(from), parent: from)
+            do {
+                if let n = Int(args["count"] ?? ""), n > 1 {
+                    let ids = try onCallerBoard {
+                        try ctl.fanOut(task: args["task"] ?? "", repo: args["cwd"], agent: agent, count: min(n, 5))
+                    }
+                    return ok(.string(ids.joined(separator: ",")))
+                }
+                let id = try onCallerBoard {
+                    try ctl.newAgent(task: args["task"] ?? "", repo: args["cwd"], worktree: args["worktree"] == "1",
+                                     agent: agent, at: near(from), parent: from)
+                }
+                return ok(.string(id))
+            } catch {
+                return fail(error.localizedDescription)
             }
-            return ok(.string(id))
 
         case "tile.diff":
             let id: String?
@@ -572,7 +584,9 @@ final class ControlServer {
         case "portal.open":
             guard let src = from ?? args["source"] else { return fail("run this inside a Pitwall tile") }
             guard let q = args["board"], !q.isEmpty else { return fail("board required") }
-            let agent = AgentKind(rawValue: args["agent"] ?? "claude") ?? .claude
+            guard let agent = AgentKind(rawValue: args["agent"] ?? AgentKind.preferredCoding.rawValue), agent != .shell else {
+                return fail("Choose claude or codex for the portal agent.")
+            }
             // Anything through the socket is an agent: the Settings toggle and the rate limit apply.
             switch ctl.openPortal(from: src, toBoard: q, task: args["task"], existing: args["to"].flatMap { $0.isEmpty ? nil : $0 },
                                   worktree: args["worktree"] != "0", agent: agent, by: .agent) {
@@ -581,7 +595,7 @@ final class ControlServer {
                 var o: [String: JSONValue] = [
                     "portal_id": .string(r.portal.id), "tile_id": .string(r.tile.id), "tile_name": .string(r.tile.displayName),
                     "board_id": .string(r.board.id), "board": .string(r.board.name), "created": .bool(r.created),
-                    "task_sent": .bool(r.delivery != nil),
+                    "task_sent": .bool(r.delivery == .submitted),
                 ]
                 if let c = store.findTile(r.tile.id)?.tile.cwd { o["cwd"] = .string(c) }
                 if let br = store.findTile(r.tile.id)?.tile.branch { o["branch"] = .string(br) }
@@ -619,9 +633,12 @@ final class ControlServer {
 
         case "link.inbox":
             guard let id = from ?? req.tileID else { return fail("run this inside a Pitwall tile") }
-            let msgs = store.inbox[id] ?? []
-            store.inbox[id] = nil
-            return ok(.array(msgs.map { .object(["from": .string($0.from), "fromName": .string($0.fromName), "text": .string($0.text)]) }))
+            do {
+                let msgs = try store.takeMessages(for: id)
+                return ok(.array(msgs.map { .object(["from": .string($0.from), "fromName": .string($0.fromName), "text": .string($0.text)]) }))
+            } catch {
+                return fail("Couldn’t read the agent’s messages. \(error.localizedDescription)")
+            }
 
         default:
             return fail("unknown command \(req.cmd)")

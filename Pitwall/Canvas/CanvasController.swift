@@ -15,7 +15,7 @@ final class CanvasController: NSObject {
     private(set) var focusedTileID: String?
     private var tickTimer: Timer?
     private var pollTimer: Timer?
-    /// Tiles where Claude Code hooks are active (precise status available).
+    /// Tiles where agent hooks are active (precise status available).
     var hookedTiles = Set<String>()
     /// Tiles being typed into without a terminal on screen: their view waits
     /// until that's done (a surface attaching would cut the paste off).
@@ -40,12 +40,12 @@ final class CanvasController: NSObject {
 
     /// Runs `body` creating tiles on `boardID` (nil = the current board).
     /// `quiet`: an agent asked, so the user's camera and focus stay put.
-    func creating<T>(on boardID: String?, quiet: Bool, _ body: () -> T) -> T {
+    func creating<T>(on boardID: String?, quiet: Bool, _ body: () throws -> T) rethrows -> T {
         let (ob, oq) = (creationBoardID, quietCreation)
         creationBoardID = boardID
         quietCreation = quiet
         defer { creationBoardID = ob; quietCreation = oq }
-        return body()
+        return try body()
     }
 
     init(canvas: CanvasView) {
@@ -238,10 +238,6 @@ final class CanvasController: NSObject {
             // A wait only reports back; typing into it would just get in the way.
             surface.readOnly = t.waitLabel != nil
             sessions[t.id] = session
-            if pendingDelivery.contains(t.id) {
-                let id = t.id
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.flushInbox(id) }
-            }
             let term = TerminalTileContent(surface: surface)
             if t.rcSpawn != nil { return RemoteHostTileContent(tileID: t.id, terminal: term, controller: self) }
             return term
@@ -372,21 +368,36 @@ final class CanvasController: NSObject {
         return b.root ?? NSHomeDirectory()
     }
 
-    /// Starts a Claude Code agent on a task, optionally in a new worktree.
+    struct AgentLaunchError: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    private typealias Worktree = (path: String, branch: String)
+
+    /// Starts an agent only after the requested checkout is ready.
     @discardableResult
     func newAgent(task: String, repo: String?, worktree: Bool, agent: AgentKind, at: CGPoint? = nil, parent: String? = nil, name: String? = nil,
-                  images: [URL] = [], prompt: String? = nil) -> String {
-        var cwd = repo ?? defaultCwd
-        var branch: String?
-        if worktree, let wt = makeWorktree(task: task, in: cwd) { cwd = wt.path; branch = wt.branch }
+                  images: [URL] = [], prompt: ((String, String?) -> String)? = nil) throws -> String {
+        try checkAgent(agent)
+        let dir = repo ?? defaultCwd
+        let checkout = worktree ? try makeWorktrees(task: task, in: dir, count: 1).first : nil
+        let cwd = checkout?.path ?? dir
+        return addAgent(task: task, cwd: cwd, checkout: checkout, agent: agent, at: at, parent: parent, name: name,
+                        images: images, prompt: prompt?(cwd, checkout?.branch))
+    }
+
+    private func addAgent(task: String, cwd: String, checkout: Worktree?, agent: AgentKind, at: CGPoint? = nil, parent: String? = nil,
+                          name: String? = nil, images: [URL] = [], prompt: String? = nil) -> String {
         var t = Tile(kind: .agent, frame: .zero)
         t.cwd = cwd
         t.sessionID = t.id
+        t.agentKind = agent
         t.task = task.isEmpty ? nil : task
         t.autoName = task.isEmpty ? (images.isEmpty ? agent.title : "Image task") : ClaudeIntegration.name(fromTask: task)
         t.name = name
-        t.worktree = branch == nil ? nil : cwd
-        t.branch = branch
+        t.worktree = checkout?.path
+        t.branch = checkout?.branch
         t.command = agent.command(task: prompt ?? task, images: images)
         if !task.isEmpty || !images.isEmpty { t.state = .working; t.stateSince = Date() }
         if agent == .claude { hookedTiles.insert(t.id) }
@@ -395,20 +406,41 @@ final class CanvasController: NSObject {
         return id
     }
 
-    /// A new `pw/<slug>-xxxx` worktree of the repo `dir` is in.
-    func makeWorktree(task: String, in dir: String) -> (path: String, branch: String)? {
-        guard let top = Git.toplevel(dir) else { return nil }
+    private func checkAgent(_ agent: AgentKind) throws {
+        guard AgentAvailability.shared.isInstalled(agent) else {
+            throw AgentLaunchError(message: "\(agent.title) isn’t available in your login shell.")
+        }
+    }
+
+    /// Prepares all attempts before starting any agents.
+    private func makeWorktrees(task: String, in dir: String, count: Int) throws -> [Worktree] {
+        guard let top = Git.toplevel(dir) else {
+            throw AgentLaunchError(message: "Worktrees require a Git repository.")
+        }
         let slug = ClaudeIntegration.name(fromTask: task).lowercased()
             .replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression)
             .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
         let words = slug.split(separator: "-").prefix(4).joined(separator: "-")
-        let name = "pw/" + String(words.prefix(28)) + "-" + String(UUID().uuidString.prefix(4)).lowercased()
-        switch Git.addWorktree(repo: top, name: name) {
-        case .success(let p): return (p, name)
-        case .failure(let e):
-            model?.toast(.init(kind: .error, title: "Couldn't create worktree", body: e.localizedDescription))
-            return nil
+        var checkouts: [Worktree] = []
+        for _ in 0..<count {
+            let name = "pw/" + String(words.prefix(28)) + "-" + String(UUID().uuidString.prefix(4)).lowercased()
+            switch Git.addWorktree(repo: top, name: name) {
+            case .success(let path):
+                checkouts.append((path, name))
+            case .failure(let error):
+                var remaining: [String] = []
+                for checkout in checkouts.reversed() {
+                    if Git.run(["worktree", "remove", checkout.path], in: top) != nil {
+                        Git.run(["branch", "-d", checkout.branch], in: top)
+                    } else {
+                        remaining.append(checkout.path)
+                    }
+                }
+                let details = remaining.isEmpty ? "" : "\nWorktrees retained: \(remaining.joined(separator: ", "))"
+                throw AgentLaunchError(message: "Couldn’t create worktree. \(error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines))\(details)")
+            }
         }
+        return checkouts
     }
 
     /// Opens a path or URL as the right kind of tile.
@@ -553,6 +585,7 @@ final class CanvasController: NSObject {
         if t.isTerminalBacked, let sid = t.sessionID { Sessions.kill(sid) }
         sessions[id] = nil
         hookedTiles.remove(id)
+        ApprovalCenter.shared.passThrough(tileID: id)
         RunStore.shared.forget(id)
         // A closed Remote session stays closed even as its hooks keep coming.
         if let s = t.rcSession { dismissedRemote.insert(s) }
@@ -572,7 +605,8 @@ final class CanvasController: NSObject {
             let remaining = Set(b.tiles.map(\.id))
             b.links.removeAll { l in l.from == id || l.to == id || !remaining.contains(l.to) || !remaining.contains(l.from) }
         }
-        store.inbox[id] = nil
+        _ = try? store.takeMessages(for: id)
+        messageSubmissions[id] = nil
         submitsInFlight.remove(id)
         notRunning.remove(id)
         if focusedTileID == id { focusedTileID = nil; model?.focusedTileID = nil }
@@ -973,10 +1007,10 @@ final class CanvasController: NSObject {
     }
 
     enum Delivery: Equatable {
-        case delivered
+        case submitted
         case queued(String)
         var text: String {
-            switch self { case .delivered: return "delivered"; case .queued(let r): return "queued: " + r }
+            switch self { case .submitted: return "submitted"; case .queued(let r): return "queued: " + r }
         }
     }
 
@@ -991,45 +1025,30 @@ final class CanvasController: NSObject {
         let srcInfo = store.findTile(from)
         let source = srcInfo?.tile
         var fromName = source?.displayName ?? from
+        if case .portal = route, let sb = srcInfo?.board { fromName += " (\(sb.name))" }
+        var msg = AgentMessage(from: from, fromName: fromName, text: text)
+        if [.logs, .pr, .run].contains(source?.kind) { msg.noReply = true }
+        do {
+            try store.enqueue(msg, to: to)
+        } catch {
+            return .failure(PortalError("Couldn’t save the message. \(error.localizedDescription)"))
+        }
         switch route {
         case .link(let link, let lb):
             store.update(lb.id) { bb in if let i = bb.links.firstIndex(where: { $0.id == link.id }) { bb.links[i].lastActivity = Date() } }
             if lb.id == board.id { canvas.linksView.pulse(link: link, fromTile: from, text: text) }
         case .portal(let p):
-            if let sb = srcInfo?.board { fromName += " (\(sb.name))" }
             portalTransit(p, from: from, to: to)
         }
-        var msg = AgentMessage(from: from, fromName: fromName, text: text)
-        if [.logs, .pr, .run].contains(source?.kind) { msg.noReply = true }
         if target.state == .working || target.state == .waiting {
-            store.inbox[to, default: []].append(msg) // delivered by the Stop hook
-            return .success(.delivered)
+            return .success(.queued("\(target.displayName) is busy"))
         }
-        if let s = surface(for: to) {
-            s.submit(Self.format(msg))
-            setState(to, .working, message: "Message from \(fromName)")
-            return .success(.delivered)
+        if notRunning.contains(to) {
+            return .success(.queued("Open \(b.name) to restart \(target.displayName)"))
         }
-        let queuedReason = "\(target.displayName) isn't running; it gets the message when board \(b.name) is opened"
-        guard let sid = target.sessionID, !notRunning.contains(to) else {
-            store.inbox[to, default: []].append(msg)
-            pendingDelivery.insert(to)
-            return .success(.queued(queuedReason))
-        }
-        // Its board isn't open: type it into the session directly. Its view
-        // waits until the paste is done.
-        submitsInFlight.insert(to)
-        setState(to, .working, message: "Message from \(fromName)")
-        Sessions.submit(sid, text: Self.format(msg)) { [weak self] ok in
-            guard let self else { return }
-            self.inputFinished(to)
-            guard !ok else { return }
-            // Couldn't reach it: hand it over when it's next shown or finishes a turn.
-            self.store.inbox[to, default: []].append(msg)
-            self.pendingDelivery.insert(to)
-            self.setState(to, .idle, message: "Message waiting: \(fromName)")
-        }
-        return .success(.delivered)
+        if let sid = target.sessionID, let pid = agentPID[to], Sessions.isForeground(pid, in: sid),
+           let delivery = flushInbox(to) { return .success(delivery) }
+        return .success(.queued("Waiting for \(target.displayName)"))
     }
 
     /// `sendMessage` for callers that only care whether it failed.
@@ -1053,20 +1072,53 @@ final class CanvasController: NSObject {
         return nil
     }
 
-    /// Delivers the next queued message to an idle agent whose terminal is up.
-    func flushInbox(_ id: String) {
-        pendingDelivery.remove(id)
-        guard let t = store.findTile(id)?.tile, t.state != .working, t.state != .waiting,
-              var queue = store.inbox[id], !queue.isEmpty, let s = surface(for: id) else { return }
-        let m = queue.removeFirst()
-        store.inbox[id] = queue.isEmpty ? nil : queue
-        s.submit(Self.format(m))
-        setState(id, .working, message: "Message from \(m.fromName)")
+    /// Submits the next message only to an idle agent that is present in the PTY.
+    @discardableResult
+    private func flushInbox(_ id: String) -> Delivery? {
+        guard let t = store.findTile(id)?.tile, t.state == .idle || t.state == .done,
+              let pid = agentPID[id], messageSubmissions[id] == nil, !submitsInFlight.contains(id),
+              let message = store.inbox[id]?.first, let sid = t.sessionID else { return nil }
+        let isCodex = AgentKind.provider(for: t) == .codex
+        guard !isCodex || hookedTiles.contains(id) else { return nil }
+        let text = Self.format(message, trackDelivery: isCodex)
+        messageSubmissions[id] = message.id
+        setState(id, .working, message: "Message from \(message.fromName)")
+        if let surface = surface(for: id) {
+            surface.submit(text)
+            if !isCodex {
+                acknowledgeMessage(message.id, on: id)
+                return .submitted
+            }
+        } else {
+            submitsInFlight.insert(id)
+            Sessions.submit(sid, text: text, foregroundPID: pid) { [weak self] ok in
+                guard let self else { return }
+                self.inputFinished(id)
+                guard self.messageSubmissions[id] == message.id else { return }
+                if ok {
+                    if !isCodex { self.acknowledgeMessage(message.id, on: id) }
+                } else {
+                    self.messageSubmissions[id] = nil
+                    self.setState(id, .idle, message: "Message waiting: \(message.fromName)")
+                }
+            }
+        }
+        return .queued("Awaiting receipt from \(t.displayName)")
     }
 
-    static func format(_ m: AgentMessage) -> String {
-        if m.noReply == true { return "[Pitwall message from \"\(m.fromName)\" (tile \(m.from))] \(m.text)" }
-        return "[Pitwall message from \"\(m.fromName)\" (tile \(m.from)); reply with the pitwall send_message tool] \(m.text)"
+    private func acknowledgeMessage(_ messageID: UUID, on tileID: String) {
+        do {
+            try store.takeMessages(for: tileID, matching: messageID)
+            messageSubmissions[tileID] = nil
+        } catch {
+            Timelines.shared.add(tileID, .error, "Couldn’t save message receipt: \(error.localizedDescription)")
+        }
+    }
+
+    static func format(_ m: AgentMessage, trackDelivery: Bool = false) -> String {
+        let id = trackDelivery ? " \(m.id.uuidString)" : ""
+        let reply = m.noReply == true ? "" : "; reply with the pitwall send_message tool"
+        return "[Pitwall message\(id) from \"\(m.fromName)\" (tile \(m.from))\(reply)] \(m.text)"
     }
 
     // MARK: Agent status
@@ -1092,13 +1144,14 @@ final class CanvasController: NSObject {
         model?.refreshAttention()
     }
 
-    private func notifyAttention(_ id: String) {
+    private func notifyAttention(_ id: String, approvalID: String? = nil) {
         guard let (_, t) = store.findTile(id) else { return }
         let visibleAndFocused = NSApp.isActive && focusedTileID == id
         if visibleAndFocused { return }
         let prefs = Prefs.shared
         if prefs.toasts {
-            model?.toast(.init(kind: .attention, title: t.displayName, body: t.statusMessage ?? "Needs your input", tileID: id))
+            model?.toast(.init(kind: .attention, title: t.displayName, body: t.statusMessage ?? "Needs your input", tileID: id,
+                               approvalID: approvalID ?? ApprovalCenter.shared.pending(for: id)?.id))
         }
         if prefs.sound { NSSound(named: "Glass")?.play() }
         if !NSApp.isActive && prefs.systemNotifications {
@@ -1111,7 +1164,7 @@ final class CanvasController: NSObject {
         }
     }
 
-    /// Claude Code hook events → status. Returns optional hook output JSON.
+    /// Agent hook events → status. Returns optional hook output JSON.
     func handleHook(tileID: String, args: [String: String]) -> String? {
         guard let tile = store.findTile(tileID)?.tile else { return nil }
         markLaunched(tile)
@@ -1155,11 +1208,16 @@ final class CanvasController: NSObject {
         case "UserPromptSubmit":
             setWaitingOn(tileID, nil)
             let prompt = args["prompt"] ?? ""
+            if let message = store.inbox[tileID]?.first, prompt.hasPrefix("[Pitwall message \(message.id.uuidString) from ") {
+                acknowledgeMessage(message.id, on: tileID)
+            }
             store.updateTile(tileID) { t in
                 if t.kind == .terminal { t.kind = .agent }
                 if !prompt.isEmpty && !prompt.hasPrefix("[Pitwall message") && !prompt.hasPrefix(Portals.promptMarker) {
                     t.task = prompt
-                    if t.name == nil && (t.autoName == nil || t.autoName == AgentKind.claude.title) { t.autoName = ClaudeIntegration.name(fromTask: prompt) }
+                    if t.name == nil && (t.autoName == nil || t.autoName == AgentKind.provider(for: t)?.title) {
+                        t.autoName = ClaudeIntegration.name(fromTask: prompt)
+                    }
                 }
             }
             clearFinishedSubagents(of: tileID)
@@ -1210,12 +1268,15 @@ final class CanvasController: NSObject {
             setState(tileID, .waiting, message: msg)
         case "Stop":
             setWaitingOn(tileID, nil)
-            if var queue = store.inbox[tileID], !queue.isEmpty {
-                let m = queue.removeFirst()
-                store.inbox[tileID] = queue.isEmpty ? nil : queue
-                setState(tileID, .working, message: "Message from \(m.fromName)")
-                let out: [String: Any] = ["decision": "block", "reason": Self.format(m)]
-                return (try? JSONSerialization.data(withJSONObject: out)).map { String(decoding: $0, as: UTF8.self) }
+            if let message = store.inbox[tileID]?.first {
+                do {
+                    try store.takeMessages(for: tileID, matching: message.id)
+                    messageSubmissions[tileID] = nil
+                    setState(tileID, .working, message: "Message from \(message.fromName)")
+                    return Self.hookJSON(["decision": "block", "reason": Self.format(message)])
+                } catch {
+                    Timelines.shared.add(tileID, .error, "Couldn’t deliver queued message: \(error.localizedDescription)")
+                }
             }
             let summary = args["last_assistant_message"].map { String($0.prefix(160)) }
             // Background work still running: the agent picks up again when it
@@ -1226,7 +1287,8 @@ final class CanvasController: NSObject {
             }
             setState(tileID, focusedTileID == tileID && NSApp.isActive ? .idle : .done, message: summary)
             handOff(from: tileID, result: args["last_assistant_message"] ?? "")
-        case "SessionEnd":
+        case "SessionEnd", "Interrupt":
+            messageSubmissions[tileID] = nil
             endBackground(of: tileID)
             // A remote session that finished its work stays Done when its process goes away.
             if let t = store.findTile(tileID)?.tile, t.kind == .remote, t.state == .done || t.state == .error { break }
@@ -1246,9 +1308,20 @@ final class CanvasController: NSObject {
         // SessionEnd names the conversation being left, not the current one.
         guard t.kind != .remote, t.rcSpawn == nil, args["event"] != "SessionEnd",
               let id = args["session_id"], !id.isEmpty else { return }
-        let path = args["transcript_path"]
-        guard t.claudeSession != id || t.claudeTranscript != path else { return }
-        store.updateTile(t.id) { $0.claudeSession = id; $0.claudeTranscript = path }
+        if args["provider"] == "codex" {
+            let model = args["model"]
+            guard t.agentKind != .codex || t.codexSession != id || (model != nil && model != t.model) else { return }
+            store.updateTile(t.id) {
+                $0.agentKind = .codex
+                $0.codexSession = id
+                if let model { $0.model = model }
+            }
+            if t.codexSession != id { store.saveNow() }
+        } else {
+            let path = args["transcript_path"]
+            guard t.claudeSession != id || t.claudeTranscript != path else { return }
+            store.updateTile(t.id) { $0.agentKind = .claude; $0.claudeSession = id; $0.claudeTranscript = path }
+        }
     }
 
     static func hookJSON(_ obj: [String: Any]) -> String? {
@@ -1318,14 +1391,20 @@ final class CanvasController: NSObject {
         Do not edit files yourself. When done, use the pitwall send_message tool to send concise, actionable findings to tile \(tileID).
         """
         let near = CGPoint(x: t.frame.maxX + 66, y: t.frame.minY)
-        let id = newAgent(task: task, repo: dir, worktree: false, agent: .claude,
-                          at: freeSpot(size: Self.defaultSize(.agent), near: near), name: "Review · " + t.displayName)
-        addLink(from: tileID, to: id, kind: .manual)
+        do {
+            let id = try newAgent(task: task, repo: dir, worktree: false, agent: .preferredCoding,
+                                  at: freeSpot(size: Self.defaultSize(.agent), near: near), name: "Review · " + t.displayName)
+            addLink(from: tileID, to: id, kind: .manual)
+        } catch {
+            model?.toast(.init(kind: .error, title: "Couldn’t start reviewer", body: error.localizedDescription))
+        }
     }
 
     /// Fan-out: the same task in N worktrees, framed, with a Compare tile.
     @discardableResult
-    func fanOut(task: String, repo: String?, agent: AgentKind, count: Int, images: [URL] = []) -> [String] {
+    func fanOut(task: String, repo: String?, agent: AgentKind, count: Int, images: [URL] = []) throws -> [String] {
+        try checkAgent(agent)
+        let checkouts = try makeWorktrees(task: task, in: repo ?? defaultCwd, count: count)
         let size = Self.defaultSize(.agent)
         let tb = targetBoard
         let onScreen = tb.id == board.id
@@ -1338,9 +1417,9 @@ final class CanvasController: NSObject {
         }
         origin = freeSpot(size: CGSize(width: (size.width + 44) * CGFloat(count), height: size.height + 300), near: origin)
         var ids: [String] = []
-        for i in 0..<count {
+        for (i, checkout) in checkouts.enumerated() {
             let at = CGPoint(x: origin.x + CGFloat(i) * (size.width + 44), y: origin.y)
-            ids.append(newAgent(task: task, repo: repo, worktree: true, agent: agent, at: at,
+            ids.append(addAgent(task: task, cwd: checkout.path, checkout: checkout, agent: agent, at: at,
                                 name: "Attempt \(i + 1) · " + ClaudeIntegration.name(fromTask: task), images: images))
         }
         var cmp = Tile(kind: .compare, frame: .zero)
@@ -1594,6 +1673,9 @@ final class CanvasController: NSObject {
 
     /// Recreates a tile's terminal (a fresh session if the old one is gone).
     func restartSession(_ id: String) {
+        messageSubmissions[id] = nil
+        agentPID[id] = nil
+        if store.findTile(id)?.tile.agentKind == .codex { hookedTiles.remove(id) }
         guard let v = tileViews[id] else {
             // Not on screen: start the (new) session without a terminal.
             sessions[id] = nil
@@ -1617,8 +1699,10 @@ final class CanvasController: NSObject {
     // MARK: Permission requests
 
     func permissionRequested(_ tileID: String, _ p: ApprovalCenter.Pending) {
+        let alreadyWaiting = store.findTile(tileID)?.tile.state == .waiting
         Timelines.shared.add(tileID, .permission, p.summary)
         setState(tileID, .waiting, message: "Wants to run: " + p.summary)
+        if alreadyWaiting { notifyAttention(tileID, approvalID: p.id) }
     }
 
     func permissionResolved(_ tileID: String, _ p: ApprovalCenter.Pending, _ d: ApprovalCenter.Decision?) {
@@ -1680,7 +1764,11 @@ final class CanvasController: NSObject {
                 }
                 // A Remote Control host runs claude too, but it's a terminal, not an agent.
                 if isAgent && t.kind == .terminal && store.findTile(t.id)?.tile.rcSpawn == nil {
-                    store.updateTile(t.id) { $0.kind = .agent; if $0.autoName == nil { $0.autoName = fg.first?.isNumber == true ? "Claude" : fg.capitalized } }
+                    store.updateTile(t.id) {
+                        $0.kind = .agent
+                        $0.agentKind = AgentKind(rawValue: fg) ?? (fg.first?.isNumber == true ? .claude : nil)
+                        if $0.autoName == nil { $0.autoName = $0.agentKind?.title ?? fg.capitalized }
+                    }
                 }
                 if let cwd = info.foregroundCwd, cwd != t.cwd { store.updateTile(t.id) { $0.cwd = cwd } }
                 // The agent quit back to the shell: it is no longer working.
@@ -1689,9 +1777,11 @@ final class CanvasController: NSObject {
                 // is still in front while the agent starts up.
                 if t.kind == .agent, shells.contains(fg), agentSeen.contains(t.id), t.state == .working || t.state == .waiting {
                     agentSeen.remove(t.id)
+                    messageSubmissions[t.id] = nil
                     endBackground(of: t.id)
                     setState(t.id, .idle, message: "Agent exited")
                 }
+                if isAgent, info.alive, store.inbox[t.id] != nil { flushInbox(t.id) }
             }
         }
         for t in board.tiles where t.isTerminalBacked || t.kind == .diff { refreshGit(t.id) }
@@ -1750,7 +1840,7 @@ final class CanvasController: NSObject {
     var backgroundEndedAt: [String: Date] = [:]
     /// Agents with a queued message that couldn't be typed in yet: delivered
     /// as soon as their terminal is on screen again.
-    var pendingDelivery = Set<String>()
+    private var messageSubmissions: [String: UUID] = [:]
     /// Run tiles: last poll, and polls in flight.
     var runPolledAt: [String: Date] = [:]
     var runLoading = Set<String>()
@@ -1866,8 +1956,10 @@ final class CanvasController: NSObject {
 }
 
 /// Which CLI agent to start from the dispatch bar.
-enum AgentKind: String, CaseIterable, Identifiable {
+enum AgentKind: String, Codable, CaseIterable, Identifiable {
     case claude, codex, shell
+    static var preferred: Self { Self(rawValue: Prefs.shared.defaultAgent) ?? .claude }
+    static var preferredCoding: Self { preferred == .shell ? .claude : preferred }
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -1882,11 +1974,7 @@ enum AgentKind: String, CaseIterable, Identifiable {
     func command(task: String, images: [URL] = []) -> String? {
         switch self {
         case .claude: return ClaudeIntegration.command(task: task, images: images)
-        case .codex:
-            var cmd = "codex"
-            for i in images { cmd += " --image " + shellQuote(i.path) }
-            if !task.isEmpty { cmd += (images.isEmpty ? " " : " -- ") + shellQuote(task) }
-            return cmd
+        case .codex: return CodexIntegration.command(task: task, images: images)
         case .shell: return task.isEmpty ? nil : task
         }
     }
@@ -1902,11 +1990,20 @@ enum AgentKind: String, CaseIterable, Identifiable {
     /// again; anything else that isn't resumable comes back as a shell.
     static func relaunchCommand(for t: Tile) -> String? {
         guard t.kind == .agent else { return t.command }
-        let program = t.command?.split(separator: " ").first
-        if t.claudeSession != nil || program == "claude" {
+        switch provider(for: t) {
+        case .claude:
             return ClaudeIntegration.resumeCommand(launchedWith: t.command, session: t.claudeSession, transcript: t.claudeTranscript)
+        case .codex: return CodexIntegration.resumeCommand(session: t.codexSession)
+        case .shell, nil: return nil
         }
-        return program == "codex" ? "codex resume" : nil
+    }
+
+    static func provider(for t: Tile) -> Self? {
+        if let provider = t.agentKind { return provider }
+        if t.codexSession != nil { return .codex }
+        if t.claudeSession != nil { return .claude }
+        guard let program = t.command?.split(whereSeparator: \.isWhitespace).first else { return nil }
+        return Self(rawValue: (String(program) as NSString).lastPathComponent)
     }
 }
 
@@ -1937,26 +2034,25 @@ final class AgentAvailability: ObservableObject {
         checking = true
         lastCheck = Date()
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let found = Self.lookup("codex")
+            let missing = Self.lookup()
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.checking = false
-                guard let found else { return }   // couldn't tell: keep what we had
-                var m = self.missing
-                if found { m.remove(.codex) } else { m.insert(.codex) }
-                if m != self.missing { self.missing = m }
+                if let missing, self.missing != missing { self.missing = missing }
             }
         }
     }
 
-    /// true/false if the login shell answered, nil if it didn't in time.
-    private static func lookup(_ name: String) -> Bool? {
+    /// nil if the login shell did not answer.
+    private static func lookup() -> Set<AgentKind>? {
         let env = ProcessInfo.processInfo.environment
         let shell = env["SHELL"].flatMap { $0.isEmpty ? nil : $0 } ?? "/bin/zsh"
         let p = Process()
         p.executableURL = URL(fileURLWithPath: shell)
         // Interactive too: nvm and friends often only set PATH in the rc file.
-        p.arguments = ["-l", "-i", "-c", "printf '\\n__PW__%s\\n' \"$(command -v \(name))\""]
+        let agents: [AgentKind] = [.claude, .codex]
+        let probe = agents.map { "printf '\\n__PW__\($0.rawValue)=%s\\n' \"$(command -v \($0.rawValue))\"" }
+        p.arguments = ["-l", "-i", "-c", probe.joined(separator: "\n")]
         let out = Pipe()
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
@@ -1966,8 +2062,14 @@ final class AgentAvailability: ObservableObject {
         while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
         if p.isRunning { p.terminate(); return nil }
         let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        guard let line = text.split(separator: "\n").last(where: { $0.hasPrefix("__PW__") }) else { return nil }
-        return !line.dropFirst("__PW__".count).trimmingCharacters(in: .whitespaces).isEmpty
+        let lines = text.split(separator: "\n")
+        var missing = Set<AgentKind>()
+        for agent in agents {
+            let prefix = "__PW__\(agent.rawValue)="
+            guard let line = lines.last(where: { $0.hasPrefix(prefix) }) else { return nil }
+            if line.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces).isEmpty { missing.insert(agent) }
+        }
+        return missing
     }
 }
 

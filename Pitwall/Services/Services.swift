@@ -93,9 +93,10 @@ enum Git {
         p.standardError = err
         p.standardOutput = FileHandle.nullDevice
         do { try p.run() } catch { return .failure(error) }
+        let stderr = err.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
         if p.terminationStatus != 0 {
-            let msg = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            let msg = String(decoding: stderr, as: UTF8.self)
             return .failure(NSError(domain: "git", code: Int(p.terminationStatus), userInfo: [NSLocalizedDescriptionKey: msg]))
         }
         // Keep worktrees out of `git status` of the main checkout.
@@ -193,13 +194,20 @@ enum Sessions {
         return res?.ok == true
     }
 
+    static func isForeground(_ pid: pid_t, in id: String) -> Bool {
+        let result = try? UnixSocket.roundTrip(PitwallPaths.daemonSocket.path, DaemonRequest(op: .info, id: id),
+                                               as: DaemonResponse.self, timeout: 0.5)
+        return result?.session?.alive == true && result?.session?.foregroundPid == pid
+    }
+
     /// Types into a session no tile is showing: attaches at the session's
     /// own size, writes each chunk as input (pausing after it), then detaches.
     /// Only uses `attach` and input frames, so it works with any daemon.
-    static func sendInput(_ id: String, chunks: [(Data, UInt32)], done: ((Bool) -> Void)? = nil) {
+    static func sendInput(_ id: String, chunks: [(Data, UInt32)], foregroundPID: pid_t? = nil, done: ((Bool) -> Void)? = nil) {
         DispatchQueue.global(qos: .userInitiated).async {
             let info = list().first { $0.id == id }
             guard let info, info.alive, !info.attached,
+                  foregroundPID == nil || info.foregroundPid == foregroundPID,
                   let fd = try? UnixSocket.connect(PitwallPaths.daemonSocket.path) else {
                 DispatchQueue.main.async { done?(false) }; return
             }
@@ -225,8 +233,8 @@ enum Sessions {
     static func paste(_ s: String) -> Data { Data(("\u{1B}[200~" + s + "\u{1B}[201~").utf8) }
 
     /// Types a prompt into a session no tile is showing and presses Return.
-    static func submit(_ id: String, text: String, done: ((Bool) -> Void)? = nil) {
-        sendInput(id, chunks: [(paste(text), 300_000), (Data("\r".utf8), 200_000)], done: done)
+    static func submit(_ id: String, text: String, foregroundPID: pid_t? = nil, done: ((Bool) -> Void)? = nil) {
+        sendInput(id, chunks: [(paste(text), 300_000), (Data("\r".utf8), 200_000)], foregroundPID: foregroundPID, done: done)
     }
 
     /// `tile send` text as chunks, like the surface does it: every line but
@@ -339,5 +347,43 @@ enum ClaudeIntegration {
         var s = words.joined(separator: " ")
         if s.count > 42 { s = String(s.prefix(40)) + "…" }
         return s.prefix(1).uppercased() + s.dropFirst()
+    }
+}
+
+enum CodexIntegration {
+    static let hookEvents = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "Interrupt", "SessionEnd"]
+
+    static func command(task: String, images: [URL]) -> String {
+        var args = arguments()
+        for image in images { args += ["--image", image.path] }
+        if !task.isEmpty { args += ["--", task] }
+        return args.map(shellQuote).joined(separator: " ")
+    }
+
+    static func resumeCommand(session: String?) -> String {
+        let selection = session.map { ["--", $0] } ?? []
+        return (arguments(resume: true) + selection).map(shellQuote).joined(separator: " ")
+    }
+
+    private static func arguments(resume: Bool = false) -> [String] {
+        var args = resume ? ["codex", "resume"] : ["codex"]
+        args += ["-c", "mcp_servers.pitwall.command=\(literal(Sessions.helperPath))",
+                 "-c", #"mcp_servers.pitwall.args=["mcp"]"#,
+                 "-c", "mcp_servers.pitwall.env_vars=\(literal([PitwallEnv.appSocket, PitwallEnv.tileID, PitwallEnv.boardID, "PITWALL_HOME"]))"]
+        // Codex presents session hooks for trust review. Approval handling
+        // stays with Codex and follows its configured reviewer.
+        for event in hookEvents {
+            let command = literal("\(shellQuote(Sessions.helperPath)) hook \(event) --codex")
+            let timeout = event == "Interrupt" || event == "SessionEnd" ? 1 : 4
+            args += ["-c", #"hooks.\#(event)=[{hooks=[{type="command",command=\#(command),timeout=\#(timeout)}]}]"#]
+        }
+        return args
+    }
+
+    /// JSON strings and arrays of strings are valid TOML literals with unescaped slashes.
+    private static func literal<T: Encodable>(_ value: T) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        return (try? encoder.encode(value)).map { String(decoding: $0, as: UTF8.self) } ?? "\"\""
     }
 }

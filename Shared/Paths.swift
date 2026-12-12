@@ -26,6 +26,7 @@ enum PitwallPaths {
 
     static var boardsDir: URL { support.appendingPathComponent("boards", isDirectory: true) }
     static var stateFile: URL { support.appendingPathComponent("state.json") }
+    static var inboxFile: URL { support.appendingPathComponent("agent-inbox.json") }
     /// Cross-board agent connections.
     static var portalsFile: URL { support.appendingPathComponent("portals.json") }
     static var terminalConfig: URL { support.appendingPathComponent("terminal.ghostty") }

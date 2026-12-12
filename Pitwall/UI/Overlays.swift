@@ -442,10 +442,6 @@ struct DispatchBar: View {
             }
             return true
         }
-        .onReceive(agents.$missing) { missing in
-            // Codex was the default (or picked) but isn't installed: start Claude instead.
-            if missing.contains(model.dispatchAgent) { model.dispatchAgent = .claude }
-        }
         .onChange(of: model.dispatchFocused) { f in
             guard f else { return }
             focused = true
@@ -455,19 +451,15 @@ struct DispatchBar: View {
         }
     }
 
-    /// Only agents this Mac can run: no Codex row if `codex` isn't installed.
     private var agentOptions: [ChipPicker.Option] {
-        var out: [ChipPicker.Option] = [
+        [
             .init(value: AgentKind.claude.rawValue, symbol: "sparkle", title: "Claude Code",
-                  subtitle: "Live status, sub-agents and canvas tools"),
+                  subtitle: agents.isInstalled(.claude) ? "Live status, sub-agents and canvas tools" : "Claude Code CLI not found"),
+            .init(value: AgentKind.codex.rawValue, symbol: "chevron.left.forwardslash.chevron.right", title: "Codex",
+                  subtitle: agents.isInstalled(.codex) ? "OpenAI Codex CLI" : "Codex CLI not found"),
+            .init(value: AgentKind.shell.rawValue, symbol: "terminal", title: "Shell command",
+                  subtitle: "Run any command in a new terminal"),
         ]
-        if agents.isInstalled(.codex) {
-            out.append(.init(value: AgentKind.codex.rawValue, symbol: "chevron.left.forwardslash.chevron.right", title: "Codex",
-                             subtitle: "OpenAI Codex CLI"))
-        }
-        out.append(.init(value: AgentKind.shell.rawValue, symbol: "terminal", title: "Shell command",
-                         subtitle: "Run any command in a new terminal"))
-        return out
     }
 
     private func insertNewline() {
@@ -726,10 +718,10 @@ struct ToastStack: View {
 struct ToastView: View {
     let toast: Toast
     @ObservedObject var model: AppModel
+    @ObservedObject private var approvals = ApprovalCenter.shared
 
     var isPermission: Bool {
-        if let id = toast.tileID, ApprovalCenter.shared.pending(for: id) != nil { return true }
-        return toast.body.localizedCaseInsensitiveContains("permission")
+        approvals.pending.contains { $0.id == toast.approvalID && $0.tileID == toast.tileID }
     }
 
     var body: some View {
@@ -889,6 +881,6 @@ struct PickerView: View {
         if s.isEmpty { return "Return opens a terminal. Type a sentence to start an agent." }
         if s.hasPrefix("http") || s.hasPrefix("localhost") { return "Return opens a browser tile" }
         if s.hasPrefix("/") || s.hasPrefix("~") { return "Return opens this path" }
-        return AppModel.looksLikeCommand(s) ? "Return runs this command in a terminal" : "Return starts a Claude Code agent with this task"
+        return AppModel.looksLikeCommand(s) ? "Return runs this command in a terminal" : "Return starts \(AgentKind.preferredCoding.title) with this task"
     }
 }

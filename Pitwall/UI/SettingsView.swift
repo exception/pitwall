@@ -205,6 +205,10 @@ struct SettingsView: View {
                         AgentChoice(kind: a, selected: prefs.defaultAgent == a.rawValue) { prefs.defaultAgent = a.rawValue }
                     }
                 }
+                if prefs.defaultAgent == AgentKind.codex.rawValue, availability.isInstalled(.codex) {
+                    Text("Review the Pitwall hooks with /hooks in Codex to enable live status and conversation recovery.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
             }
             Card {
                 Row("New worktree by default", "Each new agent works on its own branch in .worktrees/.") { Toggle("", isOn: $prefs.worktreeByDefault).labelsHidden().toggleStyle(.switch) }

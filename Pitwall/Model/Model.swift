@@ -47,6 +47,7 @@ struct Tile: Codable, Identifiable, Equatable {
     var cwd: String?
     /// Command the session was started with (agent tiles: the agent CLI).
     var command: String?
+    var agentKind: AgentKind?
     /// Daemon session id (terminal/agent/logs tiles).
     var sessionID: String?
     /// File path (note/code/image/diff tiles) or URL (browser).
@@ -113,6 +114,7 @@ struct Tile: Codable, Identifiable, Equatable {
     /// session is gone (reboot, daemon crash), and its transcript.
     var claudeSession: String?
     var claudeTranscript: String?
+    var codexSession: String?
     /// Remote Control hosts the user started by typing `claude rc` in this
     /// terminal: it goes back to a plain terminal when they stop it.
     var rcAdopted: Bool?
@@ -255,6 +257,7 @@ struct SavedLayout: Codable, Identifiable, Equatable {
 
 /// A message sent between linked agents.
 struct AgentMessage: Codable, Equatable {
+    var id = UUID()
     var from: String
     var fromName: String
     var text: String

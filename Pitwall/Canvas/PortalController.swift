@@ -41,7 +41,7 @@ extension CanvasController {
     /// Opens a portal from agent `src` to another board: a new agent there on
     /// `task` (in a new worktree), or the `existing` agent on that board.
     func openPortal(from src: String, toBoard query: String, task: String?, existing: String? = nil,
-                    worktree: Bool = true, agent: AgentKind = .claude, by: OpenedBy) -> Result<PortalOpened, PortalError> {
+                    worktree: Bool = true, agent: AgentKind = .preferredCoding, by: OpenedBy) -> Result<PortalOpened, PortalError> {
         let plan: Portals.Plan
         switch Portals.validate(source: src, board: query, task: task, existing: existing, by: by,
                                 boards: store.boards, portals: store.portals, hooked: hookedTiles,
@@ -55,15 +55,16 @@ extension CanvasController {
             let size = Self.defaultSize(.agent)
             let at = Self.freeSpot(in: target, size: size, near: Portals.spotStart(on: target, viewSize: canvas.bounds.size, size: size))
             let dir = target.root ?? NSHomeDirectory()
-            var cwd = dir
-            var branch: String?
-            if worktree, Git.toplevel(dir) != nil, let wt = makeWorktree(task: task, in: dir) { cwd = wt.path; branch = wt.branch }
-            let prompt = agent == .claude
-                ? Portals.agentPrompt(source: source, sourceBoard: sourceBoard, target: target, cwd: cwd, branch: branch, task: task) : task
-            let id = creating(on: target.id, quiet: true) {
-                newAgent(task: task, repo: cwd, worktree: false, agent: agent, at: at, prompt: prompt)
+            let id: String
+            do {
+                id = try creating(on: target.id, quiet: true) {
+                    try newAgent(task: task, repo: dir, worktree: worktree, agent: agent, at: at) { cwd, branch in
+                        Portals.agentPrompt(source: source, sourceBoard: sourceBoard, target: target, cwd: cwd, branch: branch, task: task)
+                    }
+                }
+            } catch {
+                return .failure(PortalError(error.localizedDescription))
             }
-            if let branch { store.updateTile(id) { $0.branch = branch; $0.worktree = cwd } }
             let p = Portal(a: PortalEnd(boardID: sourceBoard.id, tileID: source.id), b: PortalEnd(boardID: target.id, tileID: id),
                            openedBy: by.rawValue, task: task)
             store.addPortal(p)
@@ -94,8 +95,16 @@ extension CanvasController {
         guard let (sb, s) = store.findTile(src) else { return }
         // The agent's auto-name is its task, so say each thing once.
         let task = r.created ? r.portal.task : nil
-        let what = task.map { r.tile.name == nil ? "New agent: \($0)" : "\(r.tile.displayName): \($0)" }
-            ?? (r.created ? "Connected to \(r.tile.displayName)" : "Task sent to \(r.tile.displayName)")
+        let what: String
+        if let task {
+            what = r.tile.name == nil ? "New agent: \(task)" : "\(r.tile.displayName): \(task)"
+        } else {
+            switch r.delivery {
+            case .submitted: what = "Task submitted to \(r.tile.displayName)"
+            case .queued: what = "Task queued for \(r.tile.displayName)"
+            case nil: what = "Connected to \(r.tile.displayName)"
+            }
+        }
         if sb.id == board.id {
             reconcile()
             tileView(src)?.portalOpened()
@@ -128,8 +137,8 @@ extension CanvasController {
             // Tell a busy agent at its next turn end; never wake an idle one.
             let isActor: Bool = { if case .agent(let x) = closer { return x == survivor }; return false }()
             if Portals.isAgent(st, hooked: hookedTiles), st.state == .working || st.state == .waiting, !isActor {
-                store.inbox[survivor, default: []].append(AgentMessage(from: other.tileID, fromName: "Pitwall",
-                    text: "The portal to \"\(otherName)\" on board \"\(otherBoard)\" closed. You can no longer message it.", noReply: true))
+                try? store.enqueue(AgentMessage(from: other.tileID, fromName: "Pitwall",
+                    text: "The portal to \"\(otherName)\" on board \"\(otherBoard)\" closed. You can no longer message it.", noReply: true), to: survivor)
             }
             // Toast unless the user did it themselves.
             switch closer {
@@ -341,7 +350,8 @@ extension CanvasController {
             guard let self else { return }
             let task = task.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !task.isEmpty else { return }
-            if case .failure(let e) = self.openPortal(from: src, toBoard: b.id, task: task, by: .user) {
+            let worktree = Prefs.shared.worktreeByDefault && Git.toplevel(b.root ?? NSHomeDirectory()) != nil
+            if case .failure(let e) = self.openPortal(from: src, toBoard: b.id, task: task, worktree: worktree, by: .user) {
                 self.model?.toast(.init(kind: .error, title: "Couldn't open portal", body: e.message, tileID: src))
             }
         }

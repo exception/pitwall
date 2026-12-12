@@ -7,7 +7,7 @@ pitwall — control Pitwall from the terminal
   pitwall tile list [--board B]             List tiles on the current board, or board B (JSON)
   pitwall tile new [--cwd DIR] [--title T] [-- CMD...]
                                             Open a terminal tile (optionally running CMD)
-  pitwall agent "<task>" [--cwd DIR] [--worktree] [--codex] [--count N]
+  pitwall agent "<task>" [--cwd DIR] [--worktree] [--agent claude|codex|shell] [--count N]
                                             Start an agent tile on a task
   pitwall diff [DIR]                        Open a live diff tile for a git checkout
   pitwall watch [--cwd DIR] [--auto-send] -- CMD...
@@ -28,7 +28,7 @@ pitwall — control Pitwall from the terminal
   pitwall view <x> <y> <zoom> [seconds]     Move the canvas (world point at top-left)
   pitwall ui <action> [text]                Drive the interface (demos): dispatch, search, inbox, approve, close
   pitwall board new <name> [--root DIR] | board switch <name> | board list
-  pitwall portal <board> [task…] [--to TILE] [--no-worktree] [--from TILE]
+  pitwall portal <board> [task…] [--to TILE] [--no-worktree] [--from TILE] [--agent claude|codex]
                                             Open a portal from this agent to another board: a new
                                             agent there on the task, or the agent --to TILE
   pitwall portals [--from TILE]             List this agent's portals (JSON)
@@ -46,7 +46,7 @@ pitwall — control Pitwall from the terminal
 Internal:
   pitwall daemon                            Run the session daemon
   pitwall attach --id ID [--cwd DIR] [-- CMD...]
-  pitwall hook <ClaudeCodeEvent>            Claude Code hook entry point (reads stdin)
+  pitwall hook <Event> [--codex]            Agent hook entry point (reads stdin)
 """
 
 enum Control {
@@ -137,23 +137,23 @@ func runTile(_ args: [String]) -> Int32 {
     }
 }
 
-/// Claude Code hook entry point. Must never fail the agent.
-/// The app may answer with hook output (a Stop "block" carrying a message from
-/// a linked tile, or a PermissionRequest decision), printed for Claude Code.
+/// Agent hook entry point. Fail open if Pitwall is unavailable.
 func runHook(_ args: [String]) -> Int32 {
     guard let event = args.first, let tile = Control.tileID else { return 0 }
+    let isCodex = args.dropFirst().contains("--codex")
     // Permission requests wait for the user (Inbox, toast, phone); everything
     // else must return immediately.
-    let waits = event == "PermissionRequest"
+    let waits = !isCodex && event == "PermissionRequest"
     alarm(waits ? 590 : 3)
     let input = FileHandle.standardInput.readDataToEndOfFile()
     var a: [String: String] = ["event": event]
+    if isCodex { a["provider"] = "codex" }
     // Spawned by `claude remote-control`: the hook carries the host tile's id.
-    if ProcessInfo.processInfo.environment["CLAUDE_CODE_ENVIRONMENT_KIND"] == "bridge" { a["bridge"] = "1" }
+    if !isCodex, ProcessInfo.processInfo.environment["CLAUDE_CODE_ENVIRONMENT_KIND"] == "bridge" { a["bridge"] = "1" }
     if let obj = try? JSONSerialization.jsonObject(with: input) as? [String: Any] {
         for key in ["message", "tool_name", "session_id", "notification_type", "prompt", "cwd", "transcript_path",
-                    "stop_hook_active", "tool_use_id", "agent_id", "agent_type", "last_assistant_message", "permission_mode"] {
-            if let v = obj[key] { a[key] = "\(v)" }
+                    "stop_hook_active", "tool_use_id", "agent_id", "agent_type", "last_assistant_message", "permission_mode", "model"] {
+            if let v = obj[key], !(v is NSNull) { a[key] = "\(v)" }
         }
         if let ti = obj["tool_input"] as? [String: Any] {
             for key in ["description", "subagent_type", "command", "file_path", "url", "pattern", "prompt", "run_in_background"] {
@@ -261,13 +261,22 @@ case "agent":
     var a: [String: String] = ["cwd": FileManager.default.currentDirectoryPath]
     var task: [String] = []
     var i = 0
+    var parsingOptions = true
     while i < rest.count {
+        if !parsingOptions { task.append(rest[i]); i += 1; continue }
         switch rest[i] {
         case "--cwd": i += 1; a["cwd"] = rest[safe: i]
         case "--worktree": a["worktree"] = "1"
+        case "--agent":
+            i += 1
+            guard let provider = rest[safe: i], ["claude", "codex", "shell"].contains(provider) else {
+                fputs("pitwall: --agent requires claude, codex, or shell\n", stderr); exit(2)
+            }
+            a["agent"] = provider
         case "--codex": a["agent"] = "codex"
         case "--shell": a["agent"] = "shell"
         case "--count": i += 1; a["count"] = rest[safe: i]
+        case "--": parsingOptions = false
         default: task.append(rest[i])
         }
         i += 1

@@ -19,13 +19,13 @@ A native macOS canvas for running many AI coding agents side by side, and knowin
 
 When you run five Claude Code or Codex sessions at once, the hard part isn't the agents. It's the tabs. Which one is waiting on a permission? Which one finished ten minutes ago? Which branch was that on?
 
-Pitwall puts every agent on an infinite canvas as a real terminal tile, reads their state from Claude Code's own hooks, and turns the one that needs you amber. Approve it from the Inbox without hunting for the tab. Everything else, like diffs, dev servers, tests and pull requests, lives on the same wall, connected to the agent it belongs to.
+Pitwall puts agents on an infinite canvas as real terminal tiles, reads their state from agent hooks, and turns the one that needs you amber. Everything else, like diffs, dev servers, tests and pull requests, lives on the same wall, connected to the agent it belongs to.
 
 ## Highlights
 
-**Agents that tell you how they're doing.** Each tile shows whether the agent is working, needs you, is done or failed, with its cost, context use and model, read from Claude Code hooks and its status line rather than guessed from the screen. Zoom out and tiles turn into cards that summarize the last reply.
+**Agents that tell you how they're doing.** Claude Code and Codex hooks report turn status and the latest reply. Claude Code's status line also reports cost and context use. Zoom out and tiles turn into summary cards.
 
-**One Inbox for everything that needs you.** Permission requests, questions and finished agents from every board, newest first. Allow, always allow or deny with a keystroke (`⌘I`, then `A` / `⇧A` / `D`). Pitwall answers Claude Code's real `PermissionRequest` hook, so the agent continues immediately.
+**One Inbox for everything that needs you.** Allow, always allow or deny a Claude Code permission request with a keystroke (`⌘I`, then `A` / `⇧A` / `D`). Use **Go to** to answer prompts in the terminal, including Codex approvals.
 
 <p align="center"><img alt="The Inbox with a pending permission request" src="docs/images/inbox.png" width="85%"></p>
 
@@ -60,7 +60,9 @@ Download the latest `Pitwall-<version>.dmg` from [Releases](https://github.com/e
 
 Optional: **Pitwall › Install Command Line Tool…** adds `pitwall` to your PATH.
 
-You'll want [Claude Code](https://docs.claude.com/en/docs/claude-code) (or Codex) installed. For pull request tiles, install and sign in to the [GitHub CLI](https://cli.github.com) (`gh auth login`). Pitwall passes its own `--settings` and `--mcp-config` to the agents it starts and doesn't change your Claude Code configuration. The only exception is a rule you choose to "always allow", which Claude Code saves itself.
+Install [Claude Code](https://docs.claude.com/en/docs/claude-code), [Codex](https://learn.chatgpt.com/docs/cli), or both. Set your preferred provider under **Settings › Agents**. Pitwall supplies its canvas tools when it launches either CLI. For pull request tiles, install and sign in to the [GitHub CLI](https://cli.github.com) (`gh auth login`).
+
+In a Codex tile, open `/hooks` and review and trust the Pitwall hooks to enable live turn status, handoffs, and exact conversation recovery. Codex continues to use your configured approval policy and reviewer.
 
 ## Keyboard
 
@@ -83,6 +85,7 @@ Everything you can do on the canvas, agents (and scripts) can do too.
 
 ```sh
 pitwall agent "Fix the flaky login test" --worktree      # start an agent
+pitwall agent "Review the tests" --agent codex           # use Codex for this task
 pitwall agent "Try three approaches" --count 3          # fan out
 pitwall watch --auto-send -- npm test                   # red when it fails; failures go to the calling agent
 pitwall server -- npm run dev                           # restarts on crash, opens a browser tile

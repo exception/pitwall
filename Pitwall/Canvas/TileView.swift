@@ -256,6 +256,9 @@ final class TileView: NSView {
                     tile.state == .waiting ? Theme.amberText : Theme.text2)
             }
         }
+        if let count = canvas?.controller?.store.inbox[tile.id]?.count, count > 0 {
+            add(count == 1 ? "1 message queued" : "\(count) messages queued", Theme.text2)
+        }
         return s
     }
 

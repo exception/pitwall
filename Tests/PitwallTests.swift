@@ -178,7 +178,13 @@ final class PitwallTests: XCTestCase {
     func testRelaunchOfOtherTiles() {
         var t = Tile(kind: .agent, frame: .zero)
         t.command = AgentKind.codex.command(task: "fix this")
-        XCTAssertEqual(AgentKind.relaunchCommand(for: t), "codex resume")
+        let picker = AgentKind.relaunchCommand(for: t) ?? ""
+        XCTAssertTrue(picker.hasPrefix("codex resume "))
+        XCTAssertTrue(picker.contains("mcp_servers.pitwall.env_vars="))
+        XCTAssertFalse(picker.contains("fix this"))
+        t.codexSession = "019b9491-20ac-7331-bc98-92ce5f91fdd5"
+        XCTAssertEqual(AgentKind.relaunchCommand(for: t), picker + " -- 019b9491-20ac-7331-bc98-92ce5f91fdd5")
+        t.codexSession = nil
         t.command = "aider --message 'fix this'"
         XCTAssertNil(AgentKind.relaunchCommand(for: t))
         t.command = nil
@@ -188,6 +194,18 @@ final class PitwallTests: XCTestCase {
             t.command = "npm run dev"
             XCTAssertEqual(AgentKind.relaunchCommand(for: t), "npm run dev")
         }
+    }
+
+    func testCodexPromptSeparatorAndSessionPersistence() throws {
+        var tile = Tile(kind: .agent, frame: .zero)
+        tile.agentKind = .codex
+        tile.codexSession = "019b9491-20ac-7331-bc98-92ce5f91fdd5"
+        tile.command = AgentKind.codex.command(task: "--check the quoting")
+        XCTAssertTrue(tile.command?.hasSuffix(" -- '--check the quoting'") == true)
+        let restored = try Wire.decoder.decode(Tile.self, from: Wire.encoder.encode(tile))
+        XCTAssertEqual(restored.agentKind, .codex)
+        XCTAssertEqual(restored.codexSession, tile.codexSession)
+        XCTAssertFalse(AgentKind.relaunchCommand(for: restored)?.contains("--check the quoting") == true)
     }
 
     func testWaitSpecs() {

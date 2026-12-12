@@ -55,8 +55,8 @@ final class ApprovalCenter: ObservableObject {
     /// Main thread. The user answered.
     func decide(_ id: String, _ d: Decision?) {
         lock.lock()
-        decisions[id] = d
         let sem = waiters[id]
+        if sem != nil { decisions[id] = d }
         lock.unlock()
         pending.removeAll { $0.id == id }
         sem?.signal()

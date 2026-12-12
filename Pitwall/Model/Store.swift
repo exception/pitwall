@@ -9,7 +9,7 @@ final class Store: ObservableObject {
     @Published private(set) var boards: [Board] = []
     @Published var currentBoardID: String = ""
     /// Messages waiting to be delivered to a tile's agent.
-    @Published var inbox: [String: [AgentMessage]] = [:]
+    @Published private(set) var inbox: [String: [AgentMessage]] = [:]
     /// Agent ↔ agent connections across boards (saved to portals.json).
     @Published private(set) var portals: [Portal] = []
 
@@ -61,11 +61,45 @@ final class Store: ObservableObject {
 
     func removeBoard(_ id: String) {
         guard boards.count > 1 else { return }
+        if let board = board(id) {
+            let ids = Set(board.tiles.map(\.id))
+            try? writeInbox(inbox.filter { !ids.contains($0.key) })
+        }
         boards.removeAll { $0.id == id }
         portals.removeAll { $0.a.boardID == id || $0.b.boardID == id }
         if currentBoardID == id { currentBoardID = boards[0].id }
         try? FileManager.default.removeItem(at: PitwallPaths.boardsDir.appendingPathComponent("\(id).json"))
         scheduleSave()
+    }
+
+    func enqueue(_ message: AgentMessage, to tileID: String) throws {
+        var pending = inbox
+        pending[tileID, default: []].append(message)
+        try writeInbox(pending)
+    }
+
+    /// Removes only the expected message when a delivery is acknowledged.
+    @discardableResult
+    func takeMessages(for tileID: String, matching id: UUID? = nil) throws -> [AgentMessage] {
+        guard let queued = inbox[tileID], !queued.isEmpty else { return [] }
+        let taken: [AgentMessage]
+        var pending = inbox
+        if let id {
+            guard let message = queued.first, message.id == id else { return [] }
+            taken = [message]
+            pending[tileID] = queued.count == 1 ? nil : Array(queued.dropFirst())
+        } else {
+            taken = queued
+            pending[tileID] = nil
+        }
+        try writeInbox(pending)
+        return taken
+    }
+
+    private func writeInbox(_ pending: [String: [AgentMessage]]) throws {
+        guard pending != inbox else { return }
+        try Wire.encoder.encode(pending).write(to: PitwallPaths.inboxFile, options: .atomic)
+        inbox = pending
     }
 
     // MARK: Portals
@@ -126,6 +160,11 @@ final class Store: ObservableObject {
             loaded = [Board(name: "Home", root: home)]
         }
         boards = loaded
+        if let data = try? Data(contentsOf: PitwallPaths.inboxFile),
+           let saved = try? Wire.decoder.decode([String: [AgentMessage]].self, from: data) {
+            let tileIDs = Set(loaded.flatMap { $0.tiles.map(\.id) })
+            inbox = saved.filter { tileIDs.contains($0.key) }
+        }
         if let d = try? Data(contentsOf: PitwallPaths.portalsFile), let f = try? Wire.decoder.decode(PortalsFile.self, from: d) {
             portals = Portals.pruned(f.portals, boards: loaded)
         }
