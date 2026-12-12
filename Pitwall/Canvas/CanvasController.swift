@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import GhosttyKit
 import UserNotifications
 
@@ -16,25 +17,27 @@ final class CanvasController: NSObject {
     private var tickTimer: Timer?
     private var pollTimer: Timer?
     /// Tiles where Claude Code hooks are active (precise status available).
-    var hookedTiles = Set<String>()
+    var hookedTiles: Set<String> { get { CanvasShared.s.hookedTiles } set { CanvasShared.s.hookedTiles = newValue } }
     /// Tiles being typed into without a terminal on screen: their view waits
     /// until that's done (a surface attaching would cut the paste off).
-    var submitsInFlight = Set<String>()
+    var submitsInFlight: Set<String> { get { CanvasShared.s.submitsInFlight } set { CanvasShared.s.submitsInFlight = newValue } }
     /// Terminal tiles on boards not on screen whose session isn't running
     /// (from the last poll).
-    var notRunning = Set<String>()
-    var markedNotRunning = Set<String>()
+    var notRunning: Set<String> { get { CanvasShared.s.notRunning } set { CanvasShared.s.notRunning = newValue } }
+    var markedNotRunning: Set<String> { get { CanvasShared.s.markedNotRunning } set { CanvasShared.s.markedNotRunning = newValue } }
     /// Portals: recent opens per source agent (rate limit), collapses to play
     /// when a survivor's board is next shown, and emerges already seen.
-    var portalLog: [String: [Date]] = [:]
-    var pendingCollapse: [String: Date] = [:]
-    var portalSeen: [String: Date] = [:]
+    var portalLog: [String: [Date]] { get { CanvasShared.s.portalLog } set { CanvasShared.s.portalLog = newValue } }
+    var pendingCollapse: [String: Date] { get { CanvasShared.s.pendingCollapse } set { CanvasShared.s.pendingCollapse = newValue } }
+    var portalSeen: [String: Date] { get { CanvasShared.s.portalSeen } set { CanvasShared.s.portalSeen = newValue } }
     /// While handling a request: the board new tiles go on (nil = current),
     /// and whether it came from an agent (never moves the camera or focus).
     private(set) var creationBoardID: String?
     private(set) var quietCreation = false
 
-    var board: Board { store.current }
+    /// The workspace this window shows.
+    private(set) var boardID: String
+    var board: Board { store.board(boardID) ?? store.current }
     /// The board new tiles land on right now.
     var targetBoard: Board { creationBoardID.flatMap { store.board($0) } ?? board }
 
@@ -48,14 +51,51 @@ final class CanvasController: NSObject {
         return body()
     }
 
-    init(canvas: CanvasView) {
+    private var storeSub: AnyCancellable?
+    private var renderedTiles: [Tile] = []
+    private var renderedFrames: [FrameGroup] = []
+    private var catchUpQueued = false
+
+    init(canvas: CanvasView, boardID: String) {
         self.canvas = canvas
+        self.boardID = boardID
         super.init()
         canvas.controller = self
         tickTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             self?.tileViews.values.forEach { $0.tick() }
         }
         pollTimer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in self?.poll() }
+        // Another window (or the app) changed this board: catch up. Changes
+        // made here already reconcile, so this is usually a no-op.
+        storeSub = store.$boards.sink { [weak self] _ in self?.queueCatchUp() }
+    }
+
+    private func queueCatchUp() {
+        guard !catchUpQueued else { return }
+        catchUpQueued = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.catchUpQueued = false
+            guard self.renderedBoardID != nil, NSEvent.pressedMouseButtons == 0 else { return }
+            let b = self.board
+            if b.id != self.renderedBoardID || b.tiles != self.renderedTiles || b.frames != self.renderedFrames { self.reconcile() }
+        }
+    }
+
+    /// The window closed: stop everything this controller drives. Sessions
+    /// keep running in the daemon.
+    func tearDown() {
+        tickTimer?.invalidate(); pollTimer?.invalidate()
+        tickTimer = nil; pollTimer = nil
+        storeSub = nil
+        fullScreenLink?.invalidate()
+        fullScreenLink = nil
+        canvas.cancelCamera()
+        for (_, v) in tileViews { v.content.willClose(); v.removeFromSuperview() }
+        tileViews.removeAll()
+        frameViews.values.forEach { $0.removeFromSuperview() }
+        frameViews.removeAll()
+        renderedBoardID = nil
     }
 
     // MARK: Rendering
@@ -125,6 +165,8 @@ final class CanvasController: NSObject {
             if model?.fullScreen != true { model?.fullScreen = true }
             focus(tileID: f, makeFirstResponder: true)
         }
+        renderedTiles = b.tiles
+        renderedFrames = b.frames
         layoutAll(live: false)
         updateAttentionBadge()
     }
@@ -132,6 +174,7 @@ final class CanvasController: NSObject {
     /// Recreates a tile's view (its content kind changed). Terminal sessions
     /// keep running in the daemon and reattach.
     func rebuildTileView(_ id: String) {
+        if tileViews[id] == nil, let other = elsewhere(id) { other.rebuildTileView(id); return }
         guard let v = tileViews[id] else { return }
         let wasFocused = focusedTileID == id
         v.content.willClose()
@@ -199,7 +242,13 @@ final class CanvasController: NSObject {
         model?.zoom = z
     }
 
-    func tileView(_ id: String) -> TileView? { tileViews[id] }
+    func tileView(_ id: String) -> TileView? { tileViews[id] ?? elsewhere(id)?.tileViews[id] }
+
+    /// The other window that shows a tile, if it isn't on this one.
+    private func elsewhere(_ tileID: String) -> CanvasController? {
+        guard let c = Windows.shared.showing(store.findTile(tileID)?.board.id)?.controller, c !== self else { return nil }
+        return c
+    }
 
     /// Re-renders tile headers after a preference that affects them changes.
     func refreshTileChrome() { tileViews.values.forEach { $0.tick() } }
@@ -209,7 +258,7 @@ final class CanvasController: NSObject {
     }
 
     func viewportChanged(_ v: Viewport) {
-        store.update { $0.viewport = v }
+        store.update(board.id) { $0.viewport = v }
     }
 
     // MARK: Content
@@ -279,6 +328,7 @@ final class CanvasController: NSObject {
     private var sessions: [String: TerminalSession] = [:]
 
     func surface(for tileID: String) -> TerminalSurfaceView? {
+        if tileViews[tileID] == nil, let other = elsewhere(tileID) { return other.surface(for: tileID) }
         let c = tileViews[tileID]?.content
         return ((c as? TerminalTileContent) ?? (c as? RemoteHostTileContent)?.terminal)?.surface
     }
@@ -334,6 +384,10 @@ final class CanvasController: NSObject {
             if b.id == board.id {
                 if let fid = t.frameGroupID { fitFrame(fid) }
                 reconcile()
+            } else if let other = Windows.shared.showing(b.id)?.controller {
+                // Another window shows that board: it starts the terminal.
+                if let fid = t.frameGroupID { other.fitFrame(fid) }
+                other.reconcile()
             } else if t.isTerminalBacked {
                 // Nothing will show it, so start its session now.
                 if Sessions.startHeadless(t, boardID: b.id) {
@@ -349,7 +403,7 @@ final class CanvasController: NSObject {
         t.frame = CGRect(origin: place.origin, size: size)
         t.frameGroupID = place.frameID
         t.z = board.maxZ + 1
-        store.update { $0.tiles.append(t) }
+        store.update(board.id) { $0.tiles.append(t) }
         if let fid = place.frameID { fitFrame(fid) }
         reconcile()
         if focus { self.focus(tileID: t.id, makeFirstResponder: true) }
@@ -534,7 +588,7 @@ final class CanvasController: NSObject {
         let dx = origin.x - f.frame.minX, dy = origin.y - f.frame.minY
         guard dx != 0 || dy != 0 || persist else { return }
         let inside = board.members(of: id).map(\.id)
-        store.update { b in
+        store.update(board.id) { b in
             if let i = b.frames.firstIndex(where: { $0.id == id }) { b.frames[i].frame.origin = origin }
             for j in b.tiles.indices where inside.contains(b.tiles[j].id) {
                 b.tiles[j].frame.origin.x += dx; b.tiles[j].frame.origin.y += dy
@@ -588,7 +642,7 @@ final class CanvasController: NSObject {
             model?.focusedTileID = tileID
             if let t = board.tile(tileID), t.z < board.maxZ {
                 let z = board.maxZ + 1
-                store.update { b in if let i = b.tiles.firstIndex(where: { $0.id == tileID }) { b.tiles[i].z = z } }
+                store.update(board.id) { b in if let i = b.tiles.firstIndex(where: { $0.id == tileID }) { b.tiles[i].z = z } }
                 reconcile()
             }
             // Looking at a finished agent acknowledges it.
@@ -760,24 +814,35 @@ final class CanvasController: NSObject {
         for b in store.boards { for t in b.tiles where t.state.needsAttention || t.state == .done { all.append((b, t)) } }
         all.sort { ($0.1.state.priority, $0.1.stateSince) < ($1.1.state.priority, $1.1.stateSince) }
         guard let (b, t) = all.first(where: { $0.1.id != focusedTileID }) ?? all.first else { return }
-        if b.id != board.id { switchBoard(b.id) }
-        flyTo(tileID: t.id, fill: false)
+        switchBoard(b.id).flyTo(tileID: t.id, fill: false)
     }
 
-    func switchBoard(_ id: String) {
-        guard id != store.currentBoardID else { return }
+    /// Shows another workspace in this window. One that's open in another
+    /// window or tab brings that one forward instead; returns the controller
+    /// that now shows it, for callers that go on to act there.
+    @discardableResult
+    func switchBoard(_ id: String) -> CanvasController {
+        guard store.board(id) != nil, !(id == boardID && renderedBoardID == id) else { return self }
+        if let other = Windows.shared.showing(id), other.controller !== self {
+            other.bringForward()
+            return other.controller
+        }
         // A tween still running would write this board's viewport into the next one.
         canvas.cancelCamera()
         // You stay in the mode you're in (Harness or Code); callers that want
         // the other one (opening a chat, showing a tile) set it after.
         let mode = board.currentMode
-        store.currentBoardID = id
+        boardID = id
+        model?.boardID = id
+        if canvas.window?.isKeyWindow ?? true || Windows.shared.all.count <= 1 { store.currentBoardID = id }
         if board.currentMode != mode {
-            if mode == .harness { AppModel.current?.ensureHarness() }
-            store.update { $0.mode = mode }
+            if mode == .harness { model?.ensureHarness() }
+            store.update(id) { $0.mode = mode }
         }
         store.scheduleSave()
+        Windows.shared.saveSoon()
         reconcile()   // parks this board's full-screen tile and restores the other's
+        return self
     }
 
     /// Snap all tiles into a tidy grid (the "mosaic" layout command).
@@ -794,7 +859,7 @@ final class CanvasController: NSObject {
             x += t.frame.width + 44
             rowH = max(rowH, t.frame.height)
         }
-        store.update { b in for i in b.tiles.indices { if let f = frames[b.tiles[i].id] { b.tiles[i].frame = f } } }
+        store.update(board.id) { b in for i in b.tiles.indices { if let f = frames[b.tiles[i].id] { b.tiles[i].frame = f } } }
         reconcile()
         layoutSubagents()
         zoomToFit()
@@ -813,7 +878,7 @@ final class CanvasController: NSObject {
     func renameFrame(_ id: String) {
         guard let f = board.frames.first(where: { $0.id == id }) else { return }
         prompt(title: "Name this frame", value: f.title) { [weak self] s in
-            self?.store.update { b in if let i = b.frames.firstIndex(where: { $0.id == id }) { b.frames[i].title = s.isEmpty ? "Frame" : s } }
+            self?.store.update(self?.board.id ?? "") { b in if let i = b.frames.firstIndex(where: { $0.id == id }) { b.frames[i].title = s.isEmpty ? "Frame" : s } }
             self?.reconcile()
         }
     }
@@ -1114,24 +1179,29 @@ final class CanvasController: NSObject {
             reportToChat(id, result: String(tail.suffix(2500)), failed: s == .error)
         }
         // It no longer needs you: drop its "needs you" toasts.
-        if changed && t.state == .waiting && s != .waiting { model?.toasts.removeAll { $0.tileID == id && $0.kind == .attention } }
+        if changed && t.state == .waiting && s != .waiting {
+            for m in Windows.shared.models { m.toasts.removeAll { $0.tileID == id && $0.kind == .attention } }
+        }
         if changed { model?.objectWillChange.send(); updateAttentionBadge() }
-        if store.currentBoardID == store.findTile(id)?.board.id { reconcile() }
+        if board.id == store.findTile(id)?.board.id { reconcile() }
     }
 
     private func updateAttentionBadge() {
         let n = store.boards.flatMap(\.tiles).filter { $0.state == .waiting }.count
         NSApp.dockTile.badgeLabel = n > 0 && Prefs.shared.dockBadge ? "\(n)" : nil
-        model?.refreshAttention()
+        for m in Windows.shared.models { m.refreshAttention() }
+        if Windows.shared.all.isEmpty { model?.refreshAttention() }
     }
 
     private func notifyAttention(_ id: String) {
-        guard let (_, t) = store.findTile(id) else { return }
-        let visibleAndFocused = NSApp.isActive && focusedTileID == id
+        guard let (b, t) = store.findTile(id) else { return }
+        // Told in the window showing its workspace, else the frontmost one.
+        let shower = Windows.shared.showing(b.id)?.controller
+        let visibleAndFocused = NSApp.isActive && shower?.focusedTileID == id && shower?.canvas.window?.isKeyWindow == true
         if visibleAndFocused { return }
         let prefs = Prefs.shared
         if prefs.toasts {
-            model?.toast(.init(kind: .attention, title: t.displayName, body: t.statusMessage ?? "Needs your input", tileID: id))
+            (Windows.shared.model(forBoard: b.id) ?? model)?.toast(.init(kind: .attention, title: t.displayName, body: t.statusMessage ?? "Needs your input", tileID: id))
         }
         if prefs.sound { NSSound(named: "Glass")?.play() }
         if !NSApp.isActive && prefs.systemNotifications {
@@ -1295,7 +1365,7 @@ final class CanvasController: NSObject {
     // MARK: Workflows (stage D)
 
     /// Recent hand-offs per link, to stop runaway ping-pong between agents.
-    private var handoffLog: [String: [Date]] = [:]
+    private var handoffLog: [String: [Date]] { get { CanvasShared.s.handoffLog } set { CanvasShared.s.handoffLog = newValue } }
 
     /// Pipeline links: send a finished turn's result downstream.
     func handOff(from tileID: String, result: String) {
@@ -1655,7 +1725,7 @@ final class CanvasController: NSObject {
             // Not on screen: start the (new) session without a terminal.
             sessions[id] = nil
             setState(id, .idle, message: nil)
-            if let (b, t) = store.findTile(id), t.isTerminalBacked, b.id != store.currentBoardID {
+            if let (b, t) = store.findTile(id), t.isTerminalBacked, !Windows.shared.isShown(b.id) {
                 notRunning.remove(id)
                 Sessions.startHeadless(t, boardID: b.id)
             }
@@ -1689,7 +1759,7 @@ final class CanvasController: NSObject {
         case nil:
             break
         }
-        model?.toasts.removeAll { $0.tileID == tileID }
+        for m in Windows.shared.models { m.toasts.removeAll { $0.tileID == tileID } }
     }
 
     private func reconcileIfCurrent(_ id: String) {
@@ -1706,6 +1776,14 @@ final class CanvasController: NSObject {
     }
 
     private func poll() {
+        // Every window keeps its own board's git and layout fresh; the
+        // app-wide work (sessions, screens, runs) is done by one of them.
+        guard Windows.shared.all.isEmpty || Windows.shared.hub === self else {
+            for t in board.tiles where t.isTerminalBacked || t.kind == .diff { refreshGit(t.id) }
+            layoutSubagents()
+            reconcile()
+            return
+        }
         let pollStart = CACurrentMediaTime()
         defer { DevStats.pollMillis = (CACurrentMediaTime() - pollStart) * 1000 }
         pollRuns()
@@ -1762,7 +1840,7 @@ final class CanvasController: NSObject {
     /// starting them unseen would re-run their task.
     private func updateNotRunning(_ byID: [String: SessionInfo]) {
         var nr = Set<String>()
-        for b in store.boards where b.id != board.id {
+        for b in store.boards where b.id != board.id && !Windows.shared.isShown(b.id) {
             for t in b.tiles where t.isTerminalBacked && tileViews[t.id] == nil && !submitsInFlight.contains(t.id) {
                 if let sid = t.sessionID, byID[sid]?.alive == true { continue }
                 nr.insert(t.id)
@@ -1787,43 +1865,43 @@ final class CanvasController: NSObject {
         ("Do you want to proceed\\?|Do you want to make this edit|Do you want to create|Do you want to allow", "Waiting for your permission"),
         ("Allow command\\?|Approve this command|\\[y/N\\]|\\(y/n\\)", "Waiting for your approval"),
     ]
-    private var screenWaiting = Set<String>()
+    private var screenWaiting: Set<String> { get { CanvasShared.s.screenWaiting } set { CanvasShared.s.screenWaiting = newValue } }
     /// Watch tiles: the failure line currently shown (so it isn't re-reported).
-    var watchFailingLine: [String: String] = [:]
+    var watchFailingLine: [String: String] { get { CanvasShared.s.watchFailingLine } set { CanvasShared.s.watchFailingLine = newValue } }
     /// PR tiles: comment ids already seen.
-    var prSeenComments: [String: Set<String>] = [:]
+    var prSeenComments: [String: Set<String>] { get { CanvasShared.s.prSeenComments } set { CanvasShared.s.prSeenComments = newValue } }
     /// Dev servers: recent automatic restarts (for crash-loop backoff).
-    var serverRestarts: [String: [Date]] = [:]
+    var serverRestarts: [String: [Date]] { get { CanvasShared.s.serverRestarts } set { CanvasShared.s.serverRestarts = newValue } }
     /// Where the next new tile goes (set by "New agent here" and the canvas menu).
     /// Agent tiles whose agent process we've seen in the foreground.
-    var agentSeen = Set<String>()
+    var agentSeen: Set<String> { get { CanvasShared.s.agentSeen } set { CanvasShared.s.agentSeen = newValue } }
     /// Agent tiles → the agent CLI's process (group leader), from the last poll.
-    var agentPID: [String: pid_t] = [:]
+    var agentPID: [String: pid_t] { get { CanvasShared.s.agentPID } set { CanvasShared.s.agentPID = newValue } }
     /// Background sub-agents: Task tool_use_ids launched with run_in_background,
     /// and Claude's agent ids → their sub-agent tile (SubagentStop finishes them).
-    var backgroundToolUses = Set<String>()
-    var backgroundSubagents: [String: String] = [:]
+    var backgroundToolUses: Set<String> { get { CanvasShared.s.backgroundToolUses } set { CanvasShared.s.backgroundToolUses = newValue } }
+    var backgroundSubagents: [String: String] { get { CanvasShared.s.backgroundSubagents } set { CanvasShared.s.backgroundSubagents = newValue } }
     /// Agents whose background work ended without the agent picking up again yet.
-    var backgroundEndedAt: [String: Date] = [:]
+    var backgroundEndedAt: [String: Date] { get { CanvasShared.s.backgroundEndedAt } set { CanvasShared.s.backgroundEndedAt = newValue } }
     /// Agents with a queued message that couldn't be typed in yet: delivered
     /// as soon as their terminal is on screen again.
-    var pendingDelivery = Set<String>()
+    var pendingDelivery: Set<String> { get { CanvasShared.s.pendingDelivery } set { CanvasShared.s.pendingDelivery = newValue } }
     /// Run tiles: last poll, and polls in flight.
-    var runPolledAt: [String: Date] = [:]
-    var runLoading = Set<String>()
+    var runPolledAt: [String: Date] { get { CanvasShared.s.runPolledAt } set { CanvasShared.s.runPolledAt = newValue } }
+    var runLoading: Set<String> { get { CanvasShared.s.runLoading } set { CanvasShared.s.runLoading = newValue } }
     /// Run waits re-armed after a finished attempt: that attempt, and when.
     /// Until GitHub reports the rerun, its stale result isn't the answer.
-    var runRearmed: [String: (attempt: Int, at: Date)] = [:]
+    var runRearmed: [String: (attempt: Int, at: Date)] { get { CanvasShared.s.runRearmed } set { CanvasShared.s.runRearmed = newValue } }
     /// Remote Control sessions whose tile was closed.
-    var dismissedRemote = Set<String>()
+    var dismissedRemote: Set<String> { get { CanvasShared.s.dismissedRemote } set { CanvasShared.s.dismissedRemote = newValue } }
     /// Foreground pids already checked for `claude rc`, per tile.
-    var rcCheckedPID: [String: Int32] = [:]
+    var rcCheckedPID: [String: Int32] { get { CanvasShared.s.rcCheckedPID } set { CanvasShared.s.rcCheckedPID = newValue } }
     /// Hosts being restarted under Pitwall's settings.
-    var rcRestart: [String: RemoteRestart] = [:]
+    var rcRestart: [String: RemoteRestart] { get { CanvasShared.s.rcRestart } set { CanvasShared.s.rcRestart = newValue } }
     /// Agent → watch tile whose failure it was sent; rerun the watch when it finishes.
-    var fixRequests: [String: String] = [:]
+    var fixRequests: [String: String] { get { CanvasShared.s.fixRequests } set { CanvasShared.s.fixRequests = newValue } }
     var pendingPlacement: (point: CGPoint?, frameID: String?, expires: Date)?
-    private var scanInFlight = Set<String>()
+    private var scanInFlight: Set<String> { get { CanvasShared.s.scanInFlight } set { CanvasShared.s.scanInFlight = newValue } }
 
     static let imagePattern = try! NSRegularExpression(
         pattern: "(?:~|/)[^\\s'\"`<>|()\\[\\]]+?\\.(?:png|jpe?g|gif|webp|heic|tiff?)\\b", options: [.caseInsensitive])
@@ -2068,4 +2146,37 @@ final class MenuAction: NSMenuItem {
     }
     required init(coder: NSCoder) { fatalError() }
     @objc private func fire() { handler() }
+}
+
+/// Agent and tile bookkeeping that belongs to the app, not to a window: every
+/// window's controller reads and writes the same state, so a hook or a poll
+/// handled by one window is seen by all of them.
+final class CanvasShared {
+    static let s = CanvasShared()
+    var hookedTiles: Set<String> = []
+    var submitsInFlight: Set<String> = []
+    var notRunning: Set<String> = []
+    var markedNotRunning: Set<String> = []
+    var portalLog: [String: [Date]] = [:]
+    var pendingCollapse: [String: Date] = [:]
+    var portalSeen: [String: Date] = [:]
+    var handoffLog: [String: [Date]] = [:]
+    var screenWaiting: Set<String> = []
+    var watchFailingLine: [String: String] = [:]
+    var prSeenComments: [String: Set<String>] = [:]
+    var serverRestarts: [String: [Date]] = [:]
+    var agentSeen: Set<String> = []
+    var agentPID: [String: pid_t] = [:]
+    var backgroundToolUses: Set<String> = []
+    var backgroundSubagents: [String: String] = [:]
+    var backgroundEndedAt: [String: Date] = [:]
+    var pendingDelivery: Set<String> = []
+    var runPolledAt: [String: Date] = [:]
+    var runLoading: Set<String> = []
+    var runRearmed: [String: (attempt: Int, at: Date)] = [:]
+    var dismissedRemote: Set<String> = []
+    var rcCheckedPID: [String: Int32] = [:]
+    var rcRestart: [String: RemoteRestart] = [:]
+    var fixRequests: [String: String] = [:]
+    var scanInFlight: Set<String> = []
 }

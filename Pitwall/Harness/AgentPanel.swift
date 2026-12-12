@@ -2,7 +2,7 @@ import SwiftUI
 
 extension AppModel {
     func updateAgent(_ id: String, _ change: @escaping (inout HarnessAgent) -> Void) {
-        store.update { b in
+        store.update(boardID) { b in
             guard let i = b.harness?.agents.firstIndex(where: { $0.id == id }) else { return }
             change(&b.harness!.agents[i])
         }

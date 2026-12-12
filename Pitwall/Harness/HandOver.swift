@@ -12,7 +12,7 @@ extension HarnessSession {
     /// Ends the chat's engine and opens the conversation in a terminal tile.
     /// `remote`: with Remote Control on, so it also shows in the Claude app.
     func moveToWall(remote: Bool = false) {
-        guard let r = record, let sid = r.engineSessionID, let model = AppModel.current, let c = model.controller else { return }
+        guard let r = record, let sid = r.engineSessionID, let c0 = Windows.shared.controller(forBoard: boardID) else { return }
         var command: String
         switch engine.kind {
         case .claude: command = ClaudeIntegration.resumeCommand(launchedWith: nil, session: sid, transcript: nil)
@@ -22,7 +22,8 @@ extension HarnessSession {
         // The chat's engine stops; the next message here resumes it again.
         let id = self.id
         DispatchQueue.global().async { Sessions.kill(id) }
-        if Store.shared.currentBoardID != boardID { c.switchBoard(boardID) }
+        let c = c0.switchBoard(boardID)
+        guard let model = c.model else { return }
         model.setMode(.code)
         var t = Tile(kind: .agent, frame: .zero)
         t.cwd = r.cwd
@@ -67,7 +68,7 @@ extension CanvasController {
         r.fromTile = t.displayName
         // The terminal's claude must stop before the chat resumes the conversation.
         closeTile(id)
-        store.update { b in
+        store.update(board.id) { b in
             b.harness?.sessions.append(r)
             b.harness?.selectedSessionID = r.id
         }

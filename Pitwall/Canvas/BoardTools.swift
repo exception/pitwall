@@ -54,7 +54,7 @@ extension CanvasController {
     }
 
     func deleteLayout(_ id: String) {
-        store.update { $0.layouts?.removeAll { $0.id == id } }
+        store.update(board.id) { $0.layouts?.removeAll { $0.id == id } }
     }
 
     func promptSaveLayout() {
@@ -193,11 +193,11 @@ extension CanvasController {
     }
 
     func goToHit(_ h: SearchHit) {
-        if h.boardID != store.currentBoardID { switchBoard(h.boardID) }
+        let c = switchBoard(h.boardID)
         DispatchQueue.main.async {
-            self.flyTo(tileID: h.tileID, fill: false)
-            self.focus(tileID: h.tileID, makeFirstResponder: true)
-            self.tileView(h.tileID)?.flashReceive(color: Theme.amber)
+            c.flyTo(tileID: h.tileID, fill: false)
+            c.focus(tileID: h.tileID, makeFirstResponder: true)
+            c.tileView(h.tileID)?.flashReceive(color: Theme.amber)
         }
     }
 }

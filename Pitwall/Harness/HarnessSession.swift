@@ -372,7 +372,7 @@ final class HarnessSession: ObservableObject, Identifiable {
         }
         // Back from the wall: its terminal must stop before the chat resumes.
         if let moved = record?.movedToTile {
-            if wallTile != nil { AppModel.current?.controller?.closeTile(moved) }
+            if wallTile != nil { Windows.shared.controller(forTile: moved)?.closeTile(moved) }
             updateRecord { $0.movedToTile = nil }
             append(ChatItem(id: "back-\(moved)", kind: .divider("Picked back up from the wall")))
         }

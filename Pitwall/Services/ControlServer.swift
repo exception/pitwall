@@ -4,7 +4,8 @@ import QuartzCore
 
 /// Listens on the app socket for `pitwall` CLI, hook and MCP requests.
 final class ControlServer {
-    weak var controller: CanvasController?
+    /// Where requests act when they don't name a board: the frontmost window.
+    var controller: CanvasController? { Windows.shared.active?.controller }
     private var source: DispatchSourceRead?
     private var fd: Int32 = -1
     private var socketInode: ino_t = 0
@@ -123,14 +124,15 @@ final class ControlServer {
         var pending: ApprovalCenter.Pending?
         var tile = raw
         DispatchQueue.main.sync {
-            guard let ctl = self.controller, let id = ctl.resolveHookTile(raw, args: args), ctl.store.findTile(id) != nil else { return }
+            guard let c0 = self.controller, let id = c0.resolveHookTile(raw, args: args), c0.store.findTile(id) != nil,
+                  let ctl = Windows.shared.controller(forTile: id) else { return }
             tile = id
             pending = ApprovalCenter.shared.register(tileID: tile, args: args)
             ctl.permissionRequested(tile, pending!)
         }
         guard let p = pending else { return ok() }
         let decision = ApprovalCenter.shared.wait(p.id, timeout: 580)
-        DispatchQueue.main.async { self.controller?.permissionResolved(tile, p, decision) }
+        DispatchQueue.main.async { Windows.shared.controller(forTile: tile)?.permissionResolved(tile, p, decision) }
         guard let d = decision else { return ok() } // fall through to Claude's own prompt
         return ok(.object(["hookOutput": .string(ApprovalCenter.hookOutput(d, suggestions: p.suggestions))]))
     }
@@ -158,9 +160,17 @@ final class ControlServer {
     }
 
     private func handle(_ req: ControlRequest) -> ControlResponse {
-        guard let ctl = controller else { return fail("app not ready") }
+        guard let active = controller else { return fail("app not ready") }
         let args = req.args ?? [:]
         let from = args["from"]
+        // Act in the window showing the tile (or the caller's board) when
+        // there is one: only it has that tile's terminal on screen.
+        let ctl: CanvasController = {
+            let st = Store.shared
+            if let t = req.tileID, let c = Windows.shared.showing(st.findTile(t)?.board.id)?.controller { return c }
+            if let f = from, let c = Windows.shared.showing(st.findTile(f)?.board.id ?? st.findChat(f)?.board.id)?.controller { return c }
+            return active
+        }()
         let store = ctl.store
         // Place new tiles next to the tile that asked, on its board.
         func near(_ id: String?) -> CGPoint? {
@@ -196,7 +206,7 @@ final class ControlServer {
                 case .failure(let e): return fail(e.message)
                 }
             } else {
-                b = req.boardID.flatMap { store.board($0) } ?? store.current
+                b = req.boardID.flatMap { store.board($0) } ?? ctl.board
             }
             return ok(.array(b.tiles.map(describe)))
 
@@ -205,14 +215,15 @@ final class ControlServer {
             return ok(.array(store.boards.map { b in
                 var o: [String: JSONValue] = [
                     "id": .string(b.id), "name": .string(b.name),
-                    "current": .bool(b.id == store.currentBoardID), "yours": .bool(b.id == mine),
+                    "current": .bool(b.id == ctl.board.id), "yours": .bool(b.id == mine),
                     "agents": .number(Double(b.tiles.filter { Portals.isAgent($0, hooked: ctl.hookedTiles) }.count)),
                     "portals": .number(Double(store.portals.filter { $0.a.boardID == b.id || $0.b.boardID == b.id }.count)),
                 ]
                 if let r = b.root { o["root"] = .string(r) }
-                let v = b.id == store.currentBoardID ? ctl.canvas.viewport : b.viewport
+                let shower = Windows.shared.showing(b.id)?.controller
+                let v = shower?.canvas.viewport ?? b.viewport
                 o["viewport"] = .string("\(Int(v.origin.x)),\(Int(v.origin.y)),\(String(format: "%.3f", v.zoom))")
-                if b.id == store.currentBoardID, let f = ctl.focusedTileID { o["focused"] = .string(f) }
+                if let f = shower?.focusedTileID { o["focused"] = .string(f) }
                 return .object(o)
             }))
 
@@ -221,7 +232,7 @@ final class ControlServer {
             var at = near(from)
             if let fid = args["frame"] {
                 let b = actBoard
-                if b.id == store.currentBoardID && from == nil { ctl.pendingPlacement = (nil, fid, Date().addingTimeInterval(5)); at = nil }
+                if b.id == ctl.board.id && from == nil { ctl.pendingPlacement = (nil, fid, Date().addingTimeInterval(5)); at = nil }
                 else if b.frames.contains(where: { $0.id == fid }) { at = ctl.creating(on: b.id, quiet: true) { ctl.spot(in: fid, size: CanvasController.defaultSize(.terminal)) } }
             }
             let id = onCallerBoard { ctl.newTerminal(cwd: args["cwd"], command: cmd, at: at, name: args["title"]) }
@@ -418,6 +429,51 @@ final class ControlServer {
                                                     charactersIgnoringModifiers: String(ch), isARepeat: false, keyCode: 0) { w.sendEvent(e) }
                     }
                 }
+            case "windows":
+                // Tests: every window/tab, its workspace and mode.
+                let ws = Windows.shared
+                return ok(.array(ws.all.map { w in
+                    let win = w.window
+                    return .object([
+                        "board": .string(w.controller.board.name), "board_id": .string(w.controller.board.id),
+                        "mode": .string(w.controller.board.currentMode == .harness ? "harness" : "code"),
+                        "key": .bool(win?.isKeyWindow == true), "visible": .bool(win?.isVisible == true),
+                        "active": .bool(ws.active === w), "hub": .bool(ws.hub === w.controller),
+                        "tabs": .number(Double(win?.tabbedWindows?.count ?? 1)),
+                        "tab_bar": .bool(win?.tabGroup?.isTabBarVisible == true),
+                        "tab_inset": .number(Double(w.model.tabInset)),
+                        "tiles_on_screen": .number(Double(w.controller.tileViews.count)),
+                        "toasts": .array(w.model.toasts.map { .string($0.title) }),
+                        "tab_dot": .bool(win?.tab.accessoryView != nil), "on_screen": .bool(w.isOnScreen),
+                    ])
+                }))
+            case "opentab":
+                // Tests: "Open in New Pitwall Tab" on a workspace (name or id).
+                guard let b = store.boards.first(where: { $0.id == text || $0.name.caseInsensitiveCompare(text) == .orderedSame }),
+                      let w = Windows.shared.openTab(b.id) else { return fail("no such board") }
+                return ok(.string(w.controller.board.id))
+            case "closetab":
+                // Tests: closes the frontmost tab (the last window hides instead).
+                guard let w = Windows.shared.active?.window else { return fail("no window") }
+                w.performClose(nil)
+                return ok(.number(Double(Windows.shared.all.count)))
+            case "detachtab":
+                // Tests: "Move Tab to New Window" on the frontmost tab.
+                guard let w = Windows.shared.active?.window else { return fail("no window") }
+                w.moveTabToNewWindow(nil)
+                return ok()
+            case "removeboard":
+                // Tests: "Remove workspace" from the sidebar, without the prompt.
+                guard let b = store.boards.first(where: { $0.id == text || $0.name.caseInsensitiveCompare(text) == .orderedSame })
+                else { return fail("no such board") }
+                ctl.removeBoard(b.id)
+                return ok(.number(Double(Windows.shared.all.count)))
+            case "selecttab":
+                // Tests: brings a tab forward by its workspace.
+                guard let w = store.boards.first(where: { $0.id == text || $0.name.caseInsensitiveCompare(text) == .orderedSame })
+                        .flatMap({ Windows.shared.showing($0.id) }) else { return fail("not open") }
+                w.bringForward()
+                return ok()
             case "deletechat":
                 // Tests: what "Delete Chat…" does once confirmed (the open chat, or an id).
                 guard let id = text.isEmpty ? model.harness.selectedSessionID : text, model.harness.session(id) != nil
@@ -624,8 +680,9 @@ final class ControlServer {
                     }
                     return ok(.string("\(loc.x),\(loc.y)"))
                 }
-                guard p.count == 3, let tv = ctl.tileViews[p[0]], let x = Double(p[1]), let y = Double(p[2]),
-                      let w = ctl.canvas.window else { return fail("ui click <tile|window> <x> <y>") }
+                let tc = Windows.shared.controller(forTile: p[0]) ?? ctl
+                guard p.count == 3, let tv = tc.tileViews[p[0]], let x = Double(p[1]), let y = Double(p[2]),
+                      let w = tc.canvas.window else { return fail("ui click <tile|window> <x> <y>") }
                 let c = tv.content
                 let zoom = c.bounds.width > 0 ? c.bounds.width / max(tv.tile.frame.width, 1) : 1
                 let local = CGPoint(x: x * zoom, y: c.isFlipped ? y * zoom : c.bounds.height - y * zoom)
@@ -721,7 +778,7 @@ final class ControlServer {
             case "press":
                 // Tests: press a visible button in a tile by its accessibility label.
                 let p = text.split(separator: " ", maxSplits: 1).map(String.init)
-                guard p.count == 2, let tv = ctl.tileViews[p[0]] else { return fail("ui press <tile> <label>") }
+                guard p.count == 2, let tv = (Windows.shared.controller(forTile: p[0]) ?? ctl).tileViews[p[0]] else { return fail("ui press <tile> <label>") }
                 func find(_ v: NSView) -> NSButton? {
                     if let b = v as? NSButton, !b.isHiddenOrHasHiddenAncestor, b.accessibilityLabel() == p[1] { return b }
                     for s in v.subviews { if let b = find(s) { return b } }
@@ -736,9 +793,8 @@ final class ControlServer {
         case "board.new":
             guard let name = args["name"], !name.isEmpty else { return fail("name required") }
             // An agent adding a board doesn't take the user there.
-            let prev = store.currentBoardID
             let b = store.addBoard(name: name, root: args["root"], switchTo: false)
-            if from == nil { store.currentBoardID = prev; ctl.switchBoard(b.id) } else { ctl.model?.objectWillChange.send() }
+            if from == nil { ctl.switchBoard(b.id) } else { ctl.model?.objectWillChange.send() }
             return ok(.string(b.id))
 
         case "board.switch":
@@ -804,7 +860,7 @@ final class ControlServer {
             guard let id = onCallerBoard({ ctl.newPR(repo: repo, ref: args["ref"].flatMap { $0.isEmpty ? nil : $0 }, from: from) }) else { return fail("not a git repository: \(repo)") }
             if let from, store.findTile(from)?.tile.kind == .agent { ctl.addLink(from: id, to: from) }
             adopt(id)
-            if args["explain"] == "1", let b = store.findTile(id)?.board, b.id != store.currentBoardID {
+            if args["explain"] == "1", let b = store.findTile(id)?.board, !Windows.shared.isShown(b.id) {
                 return ok(.string("\(id) (on board \(b.name); it starts checking CI when that board is opened. For a background CI wait use wait_for pr)"))
             }
             return ok(.string(id))
@@ -825,8 +881,7 @@ final class ControlServer {
         case "tile.focus":
             guard let id = req.tileID, let (b, _) = store.findTile(id) else { return fail("no such tile") }
             // The one command that moves the view: it asks to show a tile.
-            if b.id != store.currentBoardID { ctl.switchBoard(b.id) }
-            ctl.flyTo(tileID: id, fill: false)
+            ctl.switchBoard(b.id).flyTo(tileID: id, fill: false)
             return ok()
 
         case "tile.read":
@@ -888,7 +943,9 @@ final class ControlServer {
 
         case "agent.hook":
             guard let raw = req.tileID, let id = ctl.resolveHookTile(raw, args: args) else { return ok() }
-            if let out = ctl.handleHook(tileID: id, args: args) { return ok(.object(["hookOutput": .string(out)])) }
+            // A remote session's tile may live in another window than its host.
+            let hc = Windows.shared.showing(store.findTile(id)?.board.id)?.controller ?? ctl
+            if let out = hc.handleHook(tileID: id, args: args) { return ok(.object(["hookOutput": .string(out)])) }
             return ok()
 
         case "link.list":

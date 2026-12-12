@@ -58,7 +58,7 @@ struct InboxView: View {
         guard let h = b.harness else { return [] }
         var out: [Item] = []
         // The chat on screen doesn't need a reminder.
-        let open = b.id == model.store.currentBoardID && b.currentMode == .harness && NSApp.isActive
+        let open = Windows.shared.isShown(b.id) && b.currentMode == .harness && NSApp.isActive
             ? h.selectedSessionID : nil
         for r in h.sessions {
             let agent = h.agent(r.agentID)?.name

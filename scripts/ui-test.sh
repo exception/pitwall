@@ -518,7 +518,51 @@ for c in json.load(sys.stdin):
   kill $TGPID 2>/dev/null
 }
 
-if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal harness away); fi
+win_field() { $H ui windows | python3 -c "import json,sys; print(next((str(w.get('$2')) for w in json.load(sys.stdin) if w['board']=='$1'), ''))"; }
+win_count() { $H ui windows | python3 -c "import json,sys; print(len(json.load(sys.stdin)))"; }
+
+scenario_tabs() {
+  echo "tabs: workspaces open in their own tabs and windows, and come back after a restart"
+  reset; start_app
+  $H board new Alpha >/dev/null; $H board new Beta >/dev/null; $H board new Gamma >/dev/null
+  $H board switch Alpha >/dev/null
+  A=$($H tile new --cwd $PWD --title "Alpha term"); sleep 1
+  $H ui opentab Beta >/dev/null; sleep 1.5
+  check "Beta opened in a second tab" '[[ $(win_count) == 2 && $(win_field Beta tabs) == 2 ]]'
+  check "tab bar shows and chrome moves below it" '[[ $(win_field Beta tab_bar) == True && $(win_field Beta tab_inset) != 0 ]]'
+  B=$($H tile new --cwd $PWD --title "Beta term"); sleep 1
+  check "new tile lands in the front tab" '$H tile list --board Beta | grep -q "$B"'
+  $H ui opentab Beta >/dev/null; sleep 0.5
+  check "a workspace opens only once" '[[ $(win_count) == 2 ]]'
+  $H ui selecttab Alpha; sleep 0.5
+  $H board switch Beta >/dev/null; sleep 0.5
+  check "switching to an open workspace brings its tab forward" '[[ $(win_field Beta on_screen) == True && $(win_field Alpha board_id) != "" ]]'
+  $H ui selecttab Alpha; sleep 0.5
+  PITWALL_TILE_ID=$B $H tile new --cwd $PWD --title "From Beta agent" >/dev/null; sleep 1.5
+  check "an agent's tile appears in its own (background) tab" '[[ $(win_field Beta tiles_on_screen) == 2 ]]'
+  echo '{"prompt":"go"}' | PITWALL_TILE_ID=$B $H hook UserPromptSubmit
+  echo '{"message":"Claude needs your permission to use Bash","notification_type":"permission_prompt"}' | PITWALL_TILE_ID=$B $H hook Notification; sleep 1.2
+  check "hook reaches a background tab's agent" '[[ $($H tile list --board Beta | python3 -c "import json,sys; print(next(t[\"state\"] for t in json.load(sys.stdin) if t[\"id\"]==\"$B\"))") == waiting ]]'
+  check "the hidden tab gets a needs-you dot" '[[ $(win_field Beta tab_dot) == True ]]'
+  check "its toast shows in the tab you can see" '$H ui windows | python3 -c "import json,sys; w={x[\"board\"]:x for x in json.load(sys.stdin)}; sys.exit(0 if w[\"Alpha\"][\"toasts\"] and not w[\"Beta\"][\"toasts\"] else 1)"'
+  echo '{}' | PITWALL_TILE_ID=$B $H hook Stop; sleep 0.8
+  check "dot clears once it's answered" '[[ $(win_field Beta tab_dot) == False ]]'
+  $H ui opentab Gamma >/dev/null; sleep 1; $H ui mode harness; sleep 1
+  check "each tab keeps its own mode" '[[ $(win_field Gamma mode) == harness && $(win_field Alpha mode) == code ]]'
+  $H ui detachtab; sleep 1.2
+  check "a tab moves to a window of its own" '[[ $(win_field Gamma tabs) == 1 && $(win_field Alpha tabs) == 2 ]]'
+  stop_app; start_app; sleep 1
+  check "windows and tabs come back after a restart" '[[ $(win_count) == 3 && $(win_field Gamma tabs) == 1 && $(win_field Beta tabs) == 2 && $(win_field Gamma mode) == harness ]]'
+  $H ui selecttab Beta; sleep 0.3; $H ui closetab >/dev/null; sleep 1
+  check "closing a tab closes it (agents keep running)" '[[ $(win_count) == 2 ]] && $H tile list --board Beta | grep -q "$B"'
+  $H ui removeboard Gamma >/dev/null; sleep 1
+  check "removing a workspace closes its window" '[[ $(win_count) == 1 ]]'
+  $H tile send $A $'echo tabs-ok-$((6*7))\n'; sleep 1
+  check "the remaining window's terminal still works" '$H tile read $A --bytes 2000 | grep -q "tabs-ok-42"'
+  stop_app
+}
+
+if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal harness away tabs); fi
 for s in $scenarios; do scenario_$s; done
 reset
 echo; [[ $FAILED == 0 ]] && echo "All UI scenarios passed. Screenshots: $OUT/" || { echo "Some UI scenarios FAILED. See $OUT/"; exit 1; }

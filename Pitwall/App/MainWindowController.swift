@@ -2,7 +2,8 @@ import AppKit
 import SwiftUI
 import Combine
 
-/// The single Pitwall window: canvas underneath, glass overlays on top.
+/// A Pitwall window (or tab) showing one workspace: canvas underneath,
+/// glass overlays on top. See `Windows` for the set of them.
 final class MainWindowController: NSWindowController, NSWindowDelegate {
     let model = AppModel()
     let canvas = CanvasView(frame: .zero)
@@ -25,8 +26,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     let devStats = DevStats()
     private var dispatchCenter: NSLayoutConstraint!
     private var bag = Set<AnyCancellable>()
+    /// Constraints that move down by the tab bar's height when it shows.
+    private var tabTop: [(c: NSLayoutConstraint, base: CGFloat)] = []
+    /// Space between the tab bar and the mode switch's row.
+    static let tabClearance: CGFloat = 20
+    private var layoutObservers: [NSKeyValueObservation] = []
+    /// The title bar's height without a tab bar (any window that measured it).
+    private static var plainTitlebar: CGFloat?
 
-    init() {
+    init(boardID: String, restoreFrame: NSRect? = nil) {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1440, height: 900),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
@@ -35,21 +43,36 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         window.title = "Pitwall"
         window.isMovableByWindowBackground = false
         window.minSize = NSSize(width: 760, height: 520)
-        window.tabbingMode = .disallowed
+        window.tabbingMode = .preferred
+        window.tabbingIdentifier = "Pitwall"
         // Restore the saved frame if there is one and it's still on a screen;
         // otherwise center. (AppKit nudges a (0,0) window up past the Dock, so
-        // checking for a zero origin never caught the first launch.)
-        let autosave = UserDefaults.pitwall === UserDefaults.standard
-        let restored = autosave && window.setFrameUsingName("PitwallMain")
-            && NSScreen.screens.contains { $0.visibleFrame.intersects(window.frame) }
-        if !restored { window.center() }
+        // checking for a zero origin never caught the first launch.) Only the
+        // first window autosaves; others come back from `Windows.restore`.
+        let first = Windows.shared.all.isEmpty
+        let autosave = UserDefaults.pitwall === UserDefaults.standard && first
+        if let f = restoreFrame, NSScreen.screens.contains(where: { $0.visibleFrame.intersects(f) }) {
+            window.setFrame(f, display: false)
+        } else {
+            let restored = autosave && window.setFrameUsingName("PitwallMain")
+                && NSScreen.screens.contains { $0.visibleFrame.intersects(window.frame) }
+            if !restored { window.center() }
+        }
         if autosave { window.setFrameAutosaveName("PitwallMain") }
         super.init(window: window)
         window.delegate = self
 
-        controller = CanvasController(canvas: canvas)
+        model.boardID = boardID
+        controller = CanvasController(canvas: canvas, boardID: boardID)
         controller.model = model
         model.controller = controller
+        Windows.shared.register(self)
+        updateTitle()
+        // The tab bar shows with two or more tabs: chrome moves below it.
+        layoutObservers = [
+            window.observe(\.contentLayoutRect) { [weak self] _, _ in DispatchQueue.main.async { self?.updateTabInset() } },
+            window.observe(\.tabGroup?.isTabBarVisible) { [weak self] _, _ in DispatchQueue.main.async { self?.updateTabInset() } },
+        ]
         buildViews()
         controller.reconcile()
         model.refreshAttention()
@@ -93,15 +116,29 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         model.search.controller = controller
         NotificationCenter.default.publisher(for: HarnessSession.needsYou)
             .compactMap { $0.object as? HarnessSession }
+            // Told once: in the window showing that workspace, else the frontmost.
+            .filter { [weak self] s in Windows.shared.model(forBoard: s.boardID) === self?.model }
             .sink { [weak self] s in self?.model.chatNeedsYou(s) }
             .store(in: &bag)
         DispatchQueue.main.async { HarnessSessions.shared.connectActive() }
         // Harness or Code, per workspace.
-        Store.shared.$boards.combineLatest(Store.shared.$currentBoardID)
+        Store.shared.$boards.combineLatest(model.$boardID)
             .map { boards, id in boards.first { $0.id == id }?.currentMode ?? .code }
             .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] mode in self?.showMode(mode) }
+            .store(in: &bag)
+        // The tab's title is its workspace's name, with a dot when it needs you.
+        Store.shared.$boards.combineLatest(model.$boardID)
+            .map { boards, id -> String in
+                let b = boards.first { $0.id == id }
+                let waiting = (b?.tiles.contains { $0.state == .waiting } ?? false)
+                    || (b?.harness?.sessions.contains { $0.needsYou == true || $0.state == .waiting } ?? false)
+                return (b?.name ?? "Pitwall") + (waiting ? "\u{1}" : "")
+            }
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] key in self?.updateTitle(needsYou: key.hasSuffix("\u{1}")) }
             .store(in: &bag)
         // ⌘V with an image while typing in the dispatch bar attaches it.
         pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
@@ -188,11 +225,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
             // Level with the traffic lights, just past them.
             modeBar.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 80),
-            modeBar.centerYAnchor.constraint(equalTo: content.topAnchor, constant: 15),
-            toolbar.topAnchor.constraint(equalTo: content.topAnchor, constant: 18),
+            modeBar.centerYAnchor.constraint(equalTo: content.topAnchor, constant: 31).tracksTabBar(in: &tabTop),
+            toolbar.topAnchor.constraint(equalTo: content.topAnchor, constant: 32).tracksTabBar(in: &tabTop),
 
             trailing.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -18),
-            trailing.topAnchor.constraint(equalTo: content.topAnchor, constant: 18),
+            trailing.topAnchor.constraint(equalTo: content.topAnchor, constant: 32).tracksTabBar(in: &tabTop),
 
             inbox.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
             inbox.topAnchor.constraint(equalTo: trailing.bottomAnchor, constant: 12),
@@ -219,10 +256,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             NSLayoutConstraint.activate([
                 h.leadingAnchor.constraint(equalTo: content.leadingAnchor),
                 h.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-                h.topAnchor.constraint(equalTo: content.topAnchor),
+                h.topAnchor.constraint(equalTo: content.topAnchor),  // pads itself under a tab bar
                 h.bottomAnchor.constraint(equalTo: content.bottomAnchor),
             ])
             harnessHost = h
+            applyTabInset()
         }
         // Crossfade: the incoming mode fades in over the outgoing one, which
         // hides when it's covered. The first show (launch) doesn't animate.
@@ -327,6 +365,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         let h = NSHostingView(rootView: view)
         h.translatesAutoresizingMaskIntoConstraints = false
         if #available(macOS 13.0, *) { h.sizingOptions = [.intrinsicContentSize] }
+        // Placed by constraints alone: the title bar's safe area (which grows
+        // with the tab bar) would push each overlay down by a different amount.
+        h.safeAreaRegions = []
         return h
     }
 
@@ -370,13 +411,82 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     // MARK: Window
 
     func windowDidBecomeKey(_ notification: Notification) {
+        Windows.shared.becameKey(self)
         if let id = controller.focusedTileID { controller.focus(tileID: id, makeFirstResponder: true) }
     }
 
+    func windowDidMove(_ notification: Notification) { Windows.shared.saveSoon() }
+    func windowDidResize(_ notification: Notification) { Windows.shared.saveSoon() }
+
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        // Closing the window hides it; agents keep running.
-        sender.orderOut(nil)
-        return false
+        // The last window hides (agents keep running); other tabs and windows close.
+        if Windows.shared.all.count <= 1 {
+            sender.orderOut(nil)
+            return false
+        }
+        Windows.shared.save()
+        return true
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard Windows.shared.all.count > 1 else { return }
+        for m in [inboxMonitor, pasteMonitor, scrollMonitor].compactMap({ $0 }) { NSEvent.removeMonitor(m) }
+        inboxMonitor = nil; pasteMonitor = nil; scrollMonitor = nil
+        bag.removeAll()
+        devStats.stop()
+        controller.tearDown()
+        Windows.shared.unregister(self)
+    }
+
+    /// The tab bar's "+": a tab on a workspace that isn't open yet.
+    override func newWindowForTab(_ sender: Any?) {
+        guard let id = Windows.shared.unopenedBoard() else { NSSound.beep(); return }
+        Windows.shared.openTab(id)
+    }
+
+    /// Visible on screen: not a tab behind another, minimized or hidden.
+    var isOnScreen: Bool {
+        guard let w = window, w.isVisible, !w.isMiniaturized else { return false }
+        if let g = w.tabGroup, g.windows.count > 1, g.selectedWindow !== w { return false }
+        return true
+    }
+
+    func bringForward() {
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    private func updateTabInset() {
+        guard let w = window, let content = w.contentView else { return }
+        let top = content.bounds.height - w.contentLayoutRect.maxY
+        let shown = w.tabGroup?.isTabBarVisible == true
+        if !shown { Self.plainTitlebar = top }
+        let plain = Self.plainTitlebar ?? NSWindow.frameRect(forContentRect: .zero, styleMask: [.titled]).height
+        let inset = shown ? max(0, top - plain) : 0
+        guard inset != model.tabInset else { return }
+        model.tabInset = inset
+        applyTabInset()
+        Windows.shared.saveSoon()
+    }
+
+    private func applyTabInset() {
+        for t in tabTop { t.c.constant = t.base + model.topShift }
+    }
+
+    private func updateTitle(needsYou: Bool = false) {
+        window?.title = controller.map { $0.board.name } ?? "Pitwall"
+        guard let tab = window?.tab else { return }
+        if needsYou, tab.accessoryView == nil {
+            let dot = NSView(frame: NSRect(x: 0, y: 0, width: 8, height: 8))
+            dot.wantsLayer = true
+            dot.layer?.cornerRadius = 4
+            dot.layer?.backgroundColor = Theme.amber.cgColor
+            dot.setAccessibilityLabel("Needs you")
+            NSLayoutConstraint.activate([dot.widthAnchor.constraint(equalToConstant: 8), dot.heightAnchor.constraint(equalToConstant: 8)])
+            tab.accessoryView = dot
+        } else if !needsYou {
+            tab.accessoryView = nil
+        }
     }
 }
 
@@ -407,4 +517,13 @@ struct ScrollLatch<Target: AnyObject> {
 
 extension NSLayoutConstraint {
     func withPriority(_ p: NSLayoutConstraint.Priority) -> NSLayoutConstraint { priority = p; return self }
+}
+
+private extension NSLayoutConstraint {
+    /// Registers a top constraint to move down by `AppModel.topShift` while
+    /// the tab bar shows. Keeps its own constant as the base.
+    func tracksTabBar(in list: inout [(c: NSLayoutConstraint, base: CGFloat)]) -> NSLayoutConstraint {
+        list.append((self, constant))
+        return self
+    }
 }

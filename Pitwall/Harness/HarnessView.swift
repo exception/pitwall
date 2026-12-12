@@ -13,16 +13,17 @@ extension AppModel {
         if mode == .harness { ensureHarness() }
         // Every way in (switch, ⌘1/⌘2, menu) slides the pill; the window crossfades.
         withAnimation(Prefs.shared.motion ? .spring(response: 0.32, dampingFraction: 0.82) : nil) {
-            store.update { $0.mode = mode }
+            store.update(boardID) { $0.mode = mode }
         }
     }
 
     /// Code mode, on that tile's board, flown to it.
     func showOnWall(_ tileID: String) {
         guard let (b, _) = store.findTile(tileID) else { return }
-        if b.id != store.currentBoardID { controller?.switchBoard(b.id) }
-        setMode(.code)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.goTo(tileID: tileID) }
+        // It may be open in another tab: carry on there.
+        let m = controller?.switchBoard(b.id).model ?? self
+        m.setMode(.code)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak m] in m?.goTo(tileID: tileID) }
     }
 
     /// A workspace opened in Harness mode for the first time gets an agent.
@@ -30,7 +31,7 @@ extension AppModel {
 
     func ensureHarness() {
         guard board.harness?.agents.isEmpty ?? true else { return }
-        store.update { b in
+        store.update(boardID) { b in
             var h = b.harness ?? HarnessData()
             h.agents.append(HarnessAgent(name: "Claude", engine: .claude, colorIndex: 1))
             b.harness = h
@@ -43,7 +44,7 @@ extension AppModel {
     func addAgent(from t: AgentTemplate) -> String {
         let id = addAgent(engine: .claude)
         let pretty = t.name.split(separator: "-").map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: " ")
-        store.update { b in
+        store.update(boardID) { b in
             guard let i = b.harness?.agents.firstIndex(where: { $0.id == id }) else { return }
             b.harness!.agents[i].name = pretty
             b.harness!.agents[i].instructions = t.instructions
@@ -64,7 +65,7 @@ extension AppModel {
         let used = Set(harness.agents.map(\.colorIndex))
         let color = (1..<Theme.boardColors.count).first { !used.contains($0) } ?? harness.agents.count
         let a = HarnessAgent(name: name, engine: engine, colorIndex: color)
-        store.update { b in b.harness?.agents.append(a) }
+        store.update(boardID) { b in b.harness?.agents.append(a) }
         return a.id
     }
 
@@ -80,7 +81,7 @@ extension AppModel {
         ensureHarness()
         guard let agent = agentID.flatMap({ harness.agent($0) }) ?? harness.agents.first else { return nil }
         let r = HarnessSessionRecord(agentID: agent.id, cwd: board.root ?? Self.scratchFolder(agent))
-        store.update { b in
+        store.update(boardID) { b in
             b.harness?.sessions.append(r)
             b.harness?.selectedSessionID = r.id
         }
@@ -90,7 +91,10 @@ extension AppModel {
 
     /// Shows a chat from anywhere (Inbox, toasts): its workspace, Harness mode, the chat.
     func openChat(board: String, session: String) {
-        if board != store.currentBoardID { controller?.switchBoard(board) }
+        if board != boardID, let m = controller?.switchBoard(board).model, m !== self {
+            m.openChat(board: board, session: session)   // open in another tab
+            return
+        }
         store.update(board) { b in
             b.mode = .harness
             b.harness?.selectedSessionID = session
@@ -103,11 +107,12 @@ extension AppModel {
 
     /// A chat needs the user; tell them unless they're looking at it.
     func chatNeedsYou(_ s: HarnessSession) {
-        let looking = NSApp.isActive && s.boardID == store.currentBoardID && board.currentMode == .harness
+        let isKey = controller?.canvas.window?.isKeyWindow ?? true
+        let looking = NSApp.isActive && isKey && s.boardID == boardID && board.currentMode == .harness
             && harness.selectedSessionID == s.id
         if looking { return }
         // Open on screen (the app just isn't frontmost): the card is already there.
-        let onScreen = s.boardID == store.currentBoardID && board.currentMode == .harness && harness.selectedSessionID == s.id
+        let onScreen = s.boardID == boardID && board.currentMode == .harness && harness.selectedSessionID == s.id
         let title = [s.agent?.name, s.record?.displayTitle].compactMap { $0 }.joined(separator: " · ")
         let body = s.openAsks.first.map { "Wants to use \($0.tool): \($0.summary)" } ?? "Needs your input"
         let prefs = Prefs.shared
@@ -131,7 +136,7 @@ extension AppModel {
     }
 
     func moveAgent(_ id: String, by delta: Int) {
-        store.update { b in
+        store.update(boardID) { b in
             guard var agents = b.harness?.agents, let i = agents.firstIndex(where: { $0.id == id }) else { return }
             let j = i + delta
             guard agents.indices.contains(j) else { return }
@@ -142,7 +147,7 @@ extension AppModel {
 
     func moveAgent(_ id: String, before target: String) {
         guard id != target else { return }
-        store.update { b in
+        store.update(boardID) { b in
             guard var agents = b.harness?.agents, let i = agents.firstIndex(where: { $0.id == id }) else { return }
             let a = agents.remove(at: i)
             let j = agents.firstIndex(where: { $0.id == target }) ?? agents.count
@@ -152,7 +157,7 @@ extension AppModel {
     }
 
     func selectSession(_ id: String) {
-        store.update { b in
+        store.update(boardID) { b in
             b.harness?.selectedSessionID = id
             // Opening a finished chat is seeing it.
             if let i = b.harness?.sessions.firstIndex(where: { $0.id == id }), b.harness!.sessions[i].state == .done {
@@ -170,7 +175,7 @@ extension AppModel {
         HarnessSessions.shared.existing(id)?.shutDown()
         HarnessSessions.shared.forget(id)
         toasts.removeAll { $0.chatSessionID == id }
-        store.update { b in
+        store.update(boardID) { b in
             guard var h = b.harness else { return }
             h.sessions.removeAll { $0.id == id }
             if h.selectedSessionID == id {
@@ -216,6 +221,12 @@ struct HarnessView: View {
             }
         }
         .animation(Motion.when(Motion.ease(0.3)), value: model.loadoutOpen)
+        // Under the tab bar (two or more tabs): the title bar row and tab bar
+        // sit above, with the sidebar's color carried up behind them.
+        .padding(.top, model.topShift)
+        .background(alignment: .topLeading) {
+            Color(ns: Theme.sidebarFill).frame(width: 264, height: model.topShift)
+        }
         .background(Color(ns: Theme.canvas))
         .ignoresSafeArea()
     }
@@ -397,7 +408,7 @@ struct HarnessSidebar: View {
         .frame(width: 264)
         .frame(maxHeight: .infinity, alignment: .top)
         .modifier(DeleteChatAlert(chat: $deleting, model: model))
-        .background(Color(ns: Theme.dynamic(light: Theme.hex(0xF4F5F7), dark: Theme.hex(0x16171A))))
+        .background(Color(ns: Theme.sidebarFill))
     }
 
     /// Everything that needs the user, every workspace and both modes.

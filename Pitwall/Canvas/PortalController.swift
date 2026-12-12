@@ -153,6 +153,10 @@ extension CanvasController {
     func removeBoard(_ id: String) {
         for p in store.portals where p.a.boardID == id || p.b.boardID == id { closePortal(p.id, by: .boardRemoved(id)) }
         store.removeBoard(id)
+        // Windows that showed it: close the tab, or (the last one) move on.
+        for w in Windows.shared.all where w.controller.boardID == id {
+            if Windows.shared.all.count > 1 { w.window?.close() } else { w.controller.switchBoard(store.current.id) }
+        }
         reconcile()
     }
 
@@ -243,8 +247,8 @@ extension CanvasController {
         let arrive = { [weak self] in
             guard let self else { return }
             self.canvas.cancelCamera()
-            self.switchBoard(farBoard.id)
-            DispatchQueue.main.async { self.portalArrive(at: far.tileID) }
+            let c = self.switchBoard(farBoard.id)
+            DispatchQueue.main.async { c.portalArrive(at: far.tileID) }
         }
         if farBoard.id == src.id {
             flyTo(tileID: far.tileID, fill: false)
@@ -271,7 +275,7 @@ extension CanvasController {
     }
 
     /// Flies to the far tile and plays the arrival out of its ring.
-    private func portalArrive(at tileID: String) {
+    fileprivate func portalArrive(at tileID: String) {
         guard let t = board.tile(tileID) else { return }
         let insets = model?.canvasInsets ?? NSEdgeInsets(top: 80, left: 300, bottom: 140, right: 40)
         let target = canvas.viewport(fitting: t.frame.insetBy(dx: -24, dy: -24),

@@ -94,9 +94,17 @@ enum ImageAttachments {
 
 /// UI state shared by the SwiftUI overlays.
 final class AppModel: ObservableObject {
-    /// The window's model, for views deep in the harness that act on the wall.
-    static weak var current: AppModel?
+    /// The frontmost window's model, for views deep in the harness that act on the wall.
+    static var current: AppModel? { Windows.shared.active?.model }
     weak var controller: CanvasController?
+    /// The workspace this window shows.
+    @Published var boardID: String = Store.shared.currentBoardID
+    /// Height of the window's tab bar when it shows (two or more tabs), so
+    /// chrome that sits in the title bar row moves below it.
+    @Published var tabInset: CGFloat = 0
+    /// How far the top chrome moves down while the tab bar shows: below it,
+    /// with the mode switch clear of it.
+    var topShift: CGFloat { tabInset > 0 ? tabInset + MainWindowController.tabClearance : 0 }
     let store = Store.shared
 
     /// Zoom lives in its own object (only the zoom pill watches it), and only
@@ -147,7 +155,6 @@ final class AppModel: ObservableObject {
     private var bag = Set<AnyCancellable>()
 
     init() {
-        Self.current = self
         store.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { self?.objectWillChange.send() }
         }.store(in: &bag)
@@ -157,7 +164,7 @@ final class AppModel: ObservableObject {
         NSEdgeInsets(top: 76, left: 290, bottom: 150, right: 30)
     }
 
-    var board: Board { store.current }
+    var board: Board { store.board(boardID) ?? store.current }
 
     var sortedTiles: [Tile] {
         board.tiles.filter { $0.kind != .subagent }.sorted {
@@ -293,8 +300,8 @@ final class AppModel: ObservableObject {
     func addBoard() {
         chooseFile(directories: true) { [weak self] url in
             guard let self else { return }
-            _ = self.store.addBoard(name: url.lastPathComponent, root: url.path)
-            self.controller?.reconcile()
+            let b = self.store.addBoard(name: url.lastPathComponent, root: url.path, switchTo: false)
+            self.controller?.switchBoard(b.id)
         }
     }
 
@@ -309,17 +316,17 @@ final class AppModel: ObservableObject {
         guard let id = t.tileID else { return }
         if let p = ApprovalCenter.shared.pending(for: id) {
             ApprovalCenter.shared.decide(p.id, allow ? .allow : .deny)
-        } else if let s = controller?.surface(for: id) {
+        } else if let c = Windows.shared.controller(forTile: id) ?? controller, let s = c.surface(for: id) {
             s.sendText(allow ? "1" : "3")
-            controller?.setState(id, .working)
+            c.setState(id, .working)
         }
         dismiss(t)
     }
 
     func goTo(tileID: String) {
         guard let ctl = controller else { return }
-        if let (b, _) = store.findTile(tileID), b.id != store.currentBoardID { ctl.switchBoard(b.id) }
-        ctl.flyTo(tileID: tileID, fill: false)
+        let c = store.findTile(tileID).map { ctl.switchBoard($0.board.id) } ?? ctl
+        c.flyTo(tileID: tileID, fill: false)
     }
 
     /// Total estimated spend of agents on the current board.
@@ -328,8 +335,8 @@ final class AppModel: ObservableObject {
     /// Jumps through a toast's portal from whichever end is on screen.
     func jump(_ t: Toast) {
         guard let pid = t.portalID, let p = store.portal(pid), let ctl = controller else { goTo(t); return }
-        let from = store.findTile(p.a.tileID)?.board.id == store.currentBoardID ? p.a.tileID
-            : (store.findTile(p.b.tileID)?.board.id == store.currentBoardID ? p.b.tileID : p.a.tileID)
+        let from = store.findTile(p.a.tileID)?.board.id == boardID ? p.a.tileID
+            : (store.findTile(p.b.tileID)?.board.id == boardID ? p.b.tileID : p.a.tileID)
         ctl.jumpThroughPortal(pid, from: from)
         dismiss(t)
     }
@@ -351,8 +358,8 @@ final class AppModel: ObservableObject {
             return
         }
         guard let id = t.tileID, let ctl = controller else { return }
-        if let (b, _) = store.findTile(id), b.id != store.currentBoardID { ctl.switchBoard(b.id) }
-        ctl.flyTo(tileID: id, fill: false)
+        let c = store.findTile(id).map { ctl.switchBoard($0.board.id) } ?? ctl
+        c.flyTo(tileID: id, fill: false)
         dismiss(t)
     }
 }

@@ -98,7 +98,7 @@ extension HarnessSession {
         }
         guard let s = HarnessSessions.shared.session(r.id, boardID: boardID) else { return nil }
         if f == nil { s.append(ChatItem(id: "fork-note", kind: .divider(note))) }
-        AppModel.current?.selectSession(r.id)
+        Windows.shared.showing(boardID)?.model.selectSession(r.id)
         return r.id
     }
 

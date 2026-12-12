@@ -31,6 +31,8 @@ enum Theme {
 
     // Status
     static let amber = hex(0xF5A524)
+    /// The solid sidebars of Harness and Code.
+    static let sidebarFill = dynamic(light: hex(0xF4F5F7), dark: hex(0x16171A))
     static let amberText = dynamic(light: hex(0x8A5300), dark: hex(0xF7B54A))
     static let green = dynamic(light: hex(0x16874A), dark: hex(0x3DD68C))
     static let blue = dynamic(light: hex(0x2563EB), dark: hex(0x5B9CFF))

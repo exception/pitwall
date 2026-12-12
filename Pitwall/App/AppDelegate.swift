@@ -3,7 +3,9 @@ import UserNotifications
 
 @main
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate, NSMenuDelegate {
-    private var main: MainWindowController!
+    private var launched = false
+    /// The window menus and notifications act on: the frontmost one.
+    private var main: MainWindowController? { Windows.shared.active }
     private var goMenu: NSMenu?
     private var layoutsMenu: NSMenu?
     private let control = ControlServer()
@@ -56,14 +58,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             GhosttyRuntime.shared.reloadConfig()
         }
 
-        main = MainWindowController()
-        control.controller = main.controller
+        let first = Windows.shared.restore()
+        launched = true
         control.start()
         AwayRelay.shared.start()
         Scheduler.shared.start()
         NSApp.mainMenu = buildMenu()
         _ = Updater.shared  // starts scheduled update checks (release builds)
-        main.showWindow(nil)
+        first.showWindow(nil)
+        first.window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         // Test/debug hook: open Settings on a section at launch.
         if ProcessInfo.processInfo.environment["PITWALL_OPEN_SETTINGS"] != nil { SettingsWindowController.shared.show() }
@@ -80,13 +83,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if Self.isTestHost || main == nil { return }
+        if Self.isTestHost || !launched { return }
+        Windows.shared.save()
         Store.shared.saveNow()
         control.stop()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        main.showWindow(nil)
+        if !flag { main?.showWindow(nil) }
         return true
     }
 
@@ -107,19 +111,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             return
         }
         if let sid = info["chatSession"] as? String, let b = info["chatBoard"] as? String {
-            main.showWindow(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            if b != Store.shared.currentBoardID { main.controller.switchBoard(b) }
-            main.controller.model?.setMode(.harness)
-            main.controller.model?.selectSession(sid)
+            if let w = Windows.shared.reveal(b) {
+                w.model.setMode(.harness)
+                w.model.selectSession(sid)
+            }
             done()
             return
         }
-        if let id = response.notification.request.content.userInfo["tile"] as? String {
-            main.showWindow(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            if let (b, _) = Store.shared.findTile(id), b.id != Store.shared.currentBoardID { main.controller.switchBoard(b.id) }
-            main.controller.flyTo(tileID: id, fill: false)
+        if let id = response.notification.request.content.userInfo["tile"] as? String,
+           let (b, _) = Store.shared.findTile(id), let w = Windows.shared.reveal(b.id) {
+            w.controller.flyTo(tileID: id, fill: false)
         }
         done()
     }
@@ -145,8 +146,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     // MARK: Menu
 
     private func buildMenu() -> NSMenu {
-        let ctl = main.controller!
-        let model = main.model
+        // Menu items act on whichever window is in front when they're chosen.
+        var ctl: CanvasController { Windows.shared.active!.controller }
+        var model: AppModel { Windows.shared.active!.model }
         let bar = NSMenu()
 
         func menu(_ title: String, _ items: [NSMenuItem]) {
@@ -174,7 +176,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
         menu("File", [
             MenuAction("New Agent…", key: "n") { [weak self] in
-                self?.main.showWindow(nil)
+                self?.main?.showWindow(nil)
                 if model.board.currentMode == .harness { model.newChat() } else { model.focusDispatch() }
             },
             MenuAction("New Terminal", key: "t") { _ = ctl.newTerminal() },
@@ -191,6 +193,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             key(MenuAction("Add Workspace…", key: "o") { model.addBoard() }, [.command, .shift]),
             .separator(),
             MenuAction("Close Tile", key: "w") { if let id = ctl.focusedTileID { ctl.closeTile(id) } },
+            key(MenuAction("Close Tab", key: "w") { Windows.shared.active?.window?.performClose(nil) }, [.command, .shift]),
             key(MenuAction("Rename Tile…", key: "r") { if let id = ctl.focusedTileID { ctl.renameTile(id) } }, [.command, .shift]),
         ])
 
@@ -203,7 +206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v"),
             NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"),
             .separator(),
-            MenuAction("Search Terminals…", key: "f") { [weak self] in self?.main.showWindow(nil); model.searchOpen = true },
+            MenuAction("Search Terminals…", key: "f") { [weak self] in self?.main?.showWindow(nil); model.searchOpen = true },
         ])
 
         let appearance = NSMenu(title: "Appearance")
@@ -255,7 +258,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
         let windowMenu = NSMenu(title: "Window")
         windowMenu.addItem(NSMenuItem(title: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m"))
-        windowMenu.addItem(MenuAction("Show Pitwall", key: "1") { [weak self] in self?.main.showWindow(nil) }.withMods([.command, .option]))
+        windowMenu.addItem(MenuAction("Show Pitwall", key: "1") { [weak self] in self?.main?.showWindow(nil) }.withMods([.command, .option]))
         let wi = NSMenuItem(title: "Window", action: nil, keyEquivalent: "")
         wi.submenu = windowMenu
         bar.addItem(wi)
@@ -266,15 +269,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     func menuNeedsUpdate(_ menu: NSMenu) {
         if menu === layoutsMenu, let ctl = main?.controller {
             menu.removeAllItems()
-            menu.addItem(MenuAction("Save Layout…", key: "s") { ctl.promptSaveLayout() }.withMods([.command, .option]))
+            menu.addItem(MenuAction("Save Layout…", key: "s") { Windows.shared.active?.controller.promptSaveLayout() }.withMods([.command, .option]))
             let list = ctl.board.layouts ?? []
             if !list.isEmpty { menu.addItem(.separator()) }
             for (i, l) in list.enumerated() {
-                menu.addItem(MenuAction(l.name, key: i < 9 ? "\(i + 1)" : "") { ctl.restoreLayout(l.id) }.withMods([.control]))
+                menu.addItem(MenuAction(l.name, key: i < 9 ? "\(i + 1)" : "") { Windows.shared.active?.controller.restoreLayout(l.id) }.withMods([.control]))
             }
             if !list.isEmpty {
                 let del = NSMenu(title: "Delete Layout")
-                for l in list { del.addItem(MenuAction(l.name) { ctl.deleteLayout(l.id) }) }
+                for l in list { del.addItem(MenuAction(l.name) { Windows.shared.active?.controller.deleteLayout(l.id) }) }
                 let di = NSMenuItem(title: "Delete Layout", action: nil, keyEquivalent: "")
                 di.submenu = del
                 menu.addItem(.separator())
@@ -285,23 +288,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         guard menu === goMenu, let ctl = main?.controller else { return }
         menu.removeAllItems()
         let waiting = Store.shared.boards.flatMap(\.tiles).filter { $0.state == .waiting }.count
-        let next = MenuAction(waiting > 0 ? "Next Agent Needing You (\(waiting))" : "Next Agent Needing You", key: "j") { ctl.nextAttention() }
+        let next = MenuAction(waiting > 0 ? "Next Agent Needing You (\(waiting))" : "Next Agent Needing You", key: "j") { Windows.shared.active?.controller.nextAttention() }
         next.isEnabled = waiting > 0 || Store.shared.boards.flatMap(\.tiles).contains { $0.state == .done }
         menu.autoenablesItems = false
         menu.addItem(next)
-        menu.addItem(MenuAction("Inbox", key: "i") { [weak self] in self?.main.model.inboxOpen.toggle() })
+        menu.addItem(MenuAction("Inbox", key: "i") { [weak self] in self?.main?.model.inboxOpen.toggle() })
         menu.addItem(.separator())
         for (i, b) in Store.shared.boards.enumerated() {
-            let item = MenuAction(b.name, key: i < 9 ? "\(i + 1)" : "") { ctl.switchBoard(b.id) }.withMods([.command, .control])
-            item.state = b.id == Store.shared.currentBoardID ? .on : .off
-            let a = main.model.activity(on: b)
+            let item = MenuAction(b.name, key: i < 9 ? "\(i + 1)" : "") { Windows.shared.active?.controller.switchBoard(b.id) }.withMods([.command, .control])
+            // ✓ this window's workspace; – one open in another tab.
+            item.state = b.id == ctl.board.id ? .on : (Windows.shared.isShown(b.id) ? .mixed : .off)
+            let a = main?.model.activity(on: b) ?? BoardActivity()
             if a.waiting > 0 { item.badge = NSMenuItemBadge(count: a.waiting) }
             else if a.failing + a.done > 0 { item.badge = NSMenuItemBadge(string: a.summary) }
             item.image = Theme.swatch(b.colorIndex)
             menu.addItem(item)
         }
         menu.addItem(.separator())
-        menu.addItem(MenuAction("Add Workspace…") { [weak self] in self?.main.model.addBoard() })
+        menu.addItem(MenuAction("Add Workspace…") { [weak self] in self?.main?.model.addBoard() })
+        let tabs = NSMenu(title: "Open in New Tab")
+        for b in Store.shared.boards where !Windows.shared.isShown(b.id) {
+            let i = MenuAction(b.name) { Windows.shared.openTab(b.id) }
+            i.image = Theme.swatch(b.colorIndex)
+            tabs.addItem(i)
+        }
+        let ti = NSMenuItem(title: "Open Workspace in New Tab", action: nil, keyEquivalent: "")
+        ti.submenu = tabs
+        ti.isEnabled = !tabs.items.isEmpty
+        menu.addItem(ti)
     }
 
     /// Symlinks the bundled helper to /usr/local/bin/pitwall (asks for permission via osascript).

@@ -76,7 +76,7 @@ extension CanvasController {
                             width: u.width + Self.framePad * 2, height: u.height + FrameGroup.headerHeight + Self.framePad)
         let grown = CanvasView.snap(f.frame.union(needed))
         if grown != f.frame {
-            store.update { b in
+            store.update(board.id) { b in
                 if let i = b.frames.firstIndex(where: { $0.id == id }) { b.frames[i].frame = grown }
                 // Inside means member: loose tiles the frame now covers join it.
                 for j in b.tiles.indices where b.tiles[j].frameGroupID == nil && b.tiles[j].kind != .subagent && grown.contains(b.tiles[j].frame) {
@@ -209,10 +209,10 @@ extension CanvasController {
             x += t.frame.width + 44
             rowH = max(rowH, t.frame.height)
         }
-        store.update { b in for i in b.tiles.indices { if let r = frames[b.tiles[i].id] { b.tiles[i].frame = r } } }
+        store.update(board.id) { b in for i in b.tiles.indices { if let r = frames[b.tiles[i].id] { b.tiles[i].frame = r } } }
         // Shrink-wrap: tidy is the one action allowed to make a frame smaller.
         if let m = minimumRect(of: id) {
-            store.update { b in if let i = b.frames.firstIndex(where: { $0.id == id }) { b.frames[i].frame = CanvasView.snap(m) } }
+            store.update(board.id) { b in if let i = b.frames.firstIndex(where: { $0.id == id }) { b.frames[i].frame = CanvasView.snap(m) } }
         }
         reconcile()
         layoutSubagents()
@@ -235,7 +235,7 @@ extension CanvasController {
     }
 
     func deleteFrame(_ id: String) {
-        store.update { b in
+        store.update(board.id) { b in
             b.frames.removeAll { $0.id == id }
             for i in b.tiles.indices where b.tiles[i].frameGroupID == id { b.tiles[i].frameGroupID = nil }
         }
@@ -253,7 +253,7 @@ extension CanvasController {
             r = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
         }
         r = CanvasView.snap(r)
-        store.update { b in if let i = b.frames.firstIndex(where: { $0.id == id }) { b.frames[i].frame = r } }
+        store.update(board.id) { b in if let i = b.frames.firstIndex(where: { $0.id == id }) { b.frames[i].frame = r } }
         if let v = frameViews[id], let f = board.frames.first(where: { $0.id == id }) {
             v.update(f)
             v.frame = canvas.toView(f.visibleFrame)

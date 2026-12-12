@@ -64,7 +64,7 @@ struct WorkspacePicker: View {
         }
         .frame(width: 320)
         .onAppear {
-            cursor = store.boards.firstIndex { $0.id == store.currentBoardID } ?? 0
+            cursor = store.boards.firstIndex { $0.id == model.boardID } ?? 0
             searching = true
         }
     }
@@ -77,7 +77,7 @@ struct WorkspacePicker: View {
     }
 
     private func row(_ b: Board, index i: Int) -> some View {
-        let current = b.id == store.currentBoardID
+        let current = b.id == model.boardID
         let all = store.boards.firstIndex { $0.id == b.id } ?? 0
         return Button { pick(i) } label: {
             HStack(spacing: 10) {
@@ -89,6 +89,10 @@ struct WorkspacePicker: View {
                     HStack(spacing: 6) {
                         Text(b.name).font(.system(size: 13, weight: current ? .semibold : .regular)).lineLimit(1)
                         if current { Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Color(ns: Theme.blue)) }
+                        else if Windows.shared.isShown(b.id) {
+                            Image(systemName: "macwindow.on.rectangle").font(.system(size: 10)).foregroundStyle(.secondary)
+                                .help("Open in another tab")
+                        }
                     }
                     Text(Self.subtitle(b, activity: model.activity(on: b)))
                         .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
@@ -105,6 +109,7 @@ struct WorkspacePicker: View {
         }
         .buttonStyle(.plain)
         .onHover { if $0 { cursor = i } }
+        .contextMenu { WorkspaceTabItems(model: model, boardID: b.id) }
         .accessibilityLabel("\(b.name)\(current ? ", current" : "")")
     }
 

@@ -258,7 +258,7 @@ extension CanvasController {
     }
 
     private func reconcileIfCurrentBoard(_ id: String) {
-        if store.findTile(id)?.board.id == store.currentBoardID { reconcile() }
+        if store.findTile(id)?.board.id == board.id { reconcile() }
     }
 
     /// A wait (command or run) finished: wake its agent with the result.

@@ -9,13 +9,14 @@ struct SidebarView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Color.clear.frame(height: 30) // the title bar row: traffic lights and the mode switch (as in Harness)
+            Color.clear.frame(height: 30 + model.topShift) // the title bar row: traffic lights and the mode switch (as in Harness)
             VStack(alignment: .leading, spacing: 2) {
                 ForEach(model.store.boards) { b in
-                    BoardRow(board: b, selected: b.id == model.store.currentBoardID, activity: model.activity(on: b), portalTo: model.portalPeers(of: b)) {
+                    BoardRow(board: b, selected: b.id == model.boardID, activity: model.activity(on: b), portalTo: model.portalPeers(of: b)) {
                         model.controller?.switchBoard(b.id)
                     }
                     .contextMenu {
+                        WorkspaceTabItems(model: model, boardID: b.id)
                         Button("Rename…") { renameBoard(b) }
                         if model.store.boards.count > 1 {
                             Button("Remove workspace") { model.controller?.removeBoard(b.id) }
@@ -62,7 +63,7 @@ struct SidebarView: View {
         .frame(width: 264)
         .frame(maxHeight: .infinity, alignment: .top)
         // The same sidebar as Harness mode: solid, full height, a hairline at its edge.
-        .background(Color(ns: Theme.dynamic(light: Theme.hex(0xF4F5F7), dark: Theme.hex(0x16171A))))
+        .background(Color(ns: Theme.sidebarFill))
         .overlay(alignment: .trailing) { Divider().opacity(0.6) }
         .ignoresSafeArea()
     }
@@ -98,6 +99,12 @@ struct BoardRow: View {
                 Text(board.name)
                     .fontWeight(selected ? .semibold : .regular)
                     .lineLimit(1)
+                if !selected && Windows.shared.isShown(board.id) {
+                    Image(systemName: "macwindow.on.rectangle")
+                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                        .help("Open in another tab")
+                        .accessibilityLabel("Open in another tab")
+                }
                 Spacer(minLength: 4)
                 if let peer = portalTo.first {
                     Image(systemName: "hurricane")
