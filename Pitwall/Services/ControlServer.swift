@@ -507,6 +507,25 @@ final class ControlServer {
                 else { return fail("no such chat") }
                 model.toggleFavorite(id)
                 return ok(.bool(model.harness.session(id)?.favorite == true))
+            case "shell":
+                // Tests: what "!<command>" + ⏎ in the open chat's composer does; "state"
+                // lists the commands not sent yet, "send" is Send now.
+                guard let s = model.selectedSession else { return fail("no harness session") }
+                if text == "state" {
+                    return ok(.array(s.shellRuns.map { .string("\($0.running ? "running" : "exit=\($0.exitCode ?? -1)") \($0.command) | \(ShellBlock.clean($0.stdout))") }))
+                }
+                if text == "send" { s.send(""); return ok() }
+                s.runShell(text)
+                return ok()
+            case "setdraft":
+                // Tests: "<chat id> <text>" puts text in that (closed) chat's composer;
+                // the view picks it up when the chat opens.
+                let parts = text.split(separator: " ", maxSplits: 1).map(String.init)
+                guard let id = parts.first, model.harness.session(id) != nil else { return fail("ui setdraft <chat id> <text>") }
+                model.store.update(model.boardID) { b in
+                    if let i = b.harness?.sessions.firstIndex(where: { $0.id == id }) { b.harness!.sessions[i].draft = parts.count > 1 ? parts[1] : "" }
+                }
+                return ok()
             case "chatdraft":
                 guard let r = model.selectedSession?.record else { return fail("no harness session") }
                 return ok(.string(r.draft ?? ""))
@@ -591,8 +610,7 @@ final class ControlServer {
                 return ok()
             case "newchat":
                 // Tests: what the sidebar's New chat button does.
-                model.newChat()
-                return ok()
+                return ok(.string(model.newChat() ?? ""))
             case "window":
                 // Tests: "window 1000x600" resizes the main window; prints its size.
                 guard let w = NSApp.windows.first(where: { $0.windowController is MainWindowController }) else { return fail("no window") }

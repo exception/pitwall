@@ -887,6 +887,9 @@ struct ChatPane: View {
                                 .arrive(item.id, in: session, eligible: item.arrives && (session.position(of: item.id) ?? 0) >= floor)
                                 .id(item.id)
                         }
+                        ForEach(session.shellRuns) { run in
+                            ShellRunCard(run: run, session: session, agentName: agent?.name ?? "the agent").id(run.id)
+                        }
                         if !session.liveText.isEmpty {
                             (session.liveThinking ? AnyView(ThinkingView(text: session.liveText, live: true)) : AnyView(MessageText(text: session.liveText, streaming: true)))
                                 .id("live")
@@ -905,6 +908,10 @@ struct ChatPane: View {
                     // Sending something pins the chat again.
                     if case .user? = session.items.last?.kind { atBottom = true }
                     if atBottom { proxy.scrollTo("bottom", anchor: .bottom) }
+                }
+                .onChange(of: session.shellRuns.map(\.id)) { _, _ in
+                    atBottom = true
+                    proxy.scrollTo("bottom", anchor: .bottom)
                 }
                 .onChange(of: session.liveText.count / 40) { _, _ in
                     if atBottom { proxy.scrollTo("bottom", anchor: .bottom) }
@@ -1035,6 +1042,9 @@ struct ChatPane: View {
 
     private func composer(_ r: HarnessSessionRecord?, _ a: HarnessAgent?) -> some View {
         let busy = session.state == .working || session.state == .waiting
+        // `!` at the start runs a shell command instead of messaging the agent.
+        let shell = draft.hasPrefix("!") && files.isEmpty
+        let pink = Color(ns: Theme.shell)
         return VStack(spacing: 4) {
             if let act = session.activity {
                 ActivityBar(activity: act, tint: AgentAvatar.color(a), tokens: session.turnTokens)
@@ -1077,9 +1087,10 @@ struct ChatPane: View {
                             if press.modifiers.contains(.command) { submit(interrupt: true); return .handled }
                             return .ignored
                         }
-                        .accessibilityLabel("Message")
+                        .foregroundStyle(shell ? pink : Color.primary)
+                        .accessibilityLabel(shell ? "Shell command" : "Message")
                 }
-                .font(.system(size: 14))
+                .font(.system(size: shell ? 13.5 : 14, design: shell ? .monospaced : .default))
                 HStack(spacing: 8) {
                     Button(action: chooseFiles) {
                         Image(systemName: "paperclip").font(.system(size: 13)).foregroundStyle(.secondary)
@@ -1089,7 +1100,12 @@ struct ChatPane: View {
                     .accessibilityLabel("Attach")
                     loadoutMenu(r, a)
                     Spacer()
+                    if shell {
+                        Text("⏎ run in \(((r?.cwd ?? "~") as NSString).lastPathComponent) · output goes to \(a?.name ?? "the agent")")
+                            .font(.system(size: 11)).foregroundStyle(pink.opacity(0.8)).lineLimit(1)
+                    } else {
                     Text(busy ? (session.engine.kind == .codex ? "⏎ queue · ⌘⏎ steer" : "⏎ queue · ⌘⏎ interrupt") : "⏎ send · ⇧⏎ new line").font(.system(size: 11)).foregroundStyle(.tertiary)
+                    }
                     if busy {
                         Button { session.interrupt() } label: {
                             Image(systemName: "stop.fill").font(.system(size: 10)).frame(width: 26, height: 26)
@@ -1099,16 +1115,19 @@ struct ChatPane: View {
                         .accessibilityLabel("Stop")
                     }
                     Button { submit() } label: {
-                        Image(systemName: "arrow.up").font(.system(size: 12, weight: .bold)).foregroundStyle(.white)
+                        Image(systemName: shell ? "play.fill" : "arrow.up").font(.system(size: shell ? 10 : 12, weight: .bold)).foregroundStyle(.white)
                             .frame(width: 26, height: 26)
-                            .background(Circle().fill(draft.isEmpty && files.isEmpty ? Color.secondary.opacity(0.4) : Color(ns: Theme.blue)))
+                            .background(Circle().fill(draft.isEmpty && files.isEmpty ? Color.secondary.opacity(0.4) : shell ? pink : Color(ns: Theme.blue)))
                     }
-                    .buttonStyle(.plain).disabled(draft.isEmpty && files.isEmpty).accessibilityLabel("Send")
+                    .buttonStyle(.plain).disabled(draft.isEmpty && files.isEmpty).accessibilityLabel(shell ? "Run" : "Send")
                 }
             }
             .padding(14)
             .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color(ns: Theme.tile)))
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.primary.opacity(focused ? 0.16 : 0.08)))
+            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(pink.opacity(shell ? 0.07 : 0)).allowsHitTesting(false))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(shell ? pink.opacity(focused ? 0.7 : 0.45) : Color.primary.opacity(focused ? 0.16 : 0.08), lineWidth: shell ? 1.5 : 1))
+            .animation(Motion.when(Motion.ease(0.15)), value: shell)
             .shadow(color: .black.opacity(0.06), radius: 10, y: 3)
             .zIndex(1)
         }
@@ -1215,6 +1234,14 @@ struct ChatPane: View {
     private func submit() { submit(interrupt: false) }
 
     private func submit(interrupt: Bool) {
+        if draft.hasPrefix("!") && files.isEmpty {
+            let cmd = draft.dropFirst().trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cmd.isEmpty else { return }
+            draft = ""
+            saveDraft()
+            session.runShell(cmd)
+            return
+        }
         let typed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !typed.isEmpty || !files.isEmpty else { return }
         let t = Attachments.compose(typed, files)
@@ -1514,6 +1541,12 @@ struct ChatItemView: View {
         switch item.kind {
         case .user(let t) where WallMessage(t) != nil:
             WallMessageCard(message: WallMessage(t)!)
+        case .user(let t) where ShellBlock.parse(t) != nil:
+            let p = ShellBlock.parse(t)!
+            VStack(alignment: .trailing, spacing: 8) {
+                ForEach(Array(p.blocks.enumerated()), id: \.offset) { _, b in ShellBlockCard(block: b) }
+                if !p.text.isEmpty { ChatItemView(item: ChatItem(id: item.id + "-text", kind: .user(p.text)), session: session) }
+            }
         case .user(let t):
             let parts = Attachments.split(t)
             HStack {
@@ -1777,7 +1810,14 @@ struct QueueTray: View {
                         if !parts.files.isEmpty {
                             Label("\(parts.files.count)", systemImage: "paperclip").font(.system(size: 11)).foregroundStyle(.secondary)
                         }
-                        Text(parts.text).font(.system(size: 13)).lineLimit(2).truncationMode(.tail)
+                        if let sh = ShellBlock.parse(parts.text) {
+                            // A `!` command's output reads as the command, not its tags.
+                            Text(sh.blocks.map { "! " + $0.command }.joined(separator: " · "))
+                                .font(.system(size: 12.5, design: .monospaced)).foregroundStyle(Color(ns: Theme.shell)).lineLimit(1)
+                            if !sh.text.isEmpty { Text(sh.text).font(.system(size: 13)).lineLimit(2).truncationMode(.tail) }
+                        } else {
+                            Text(parts.text).font(.system(size: 13)).lineLimit(2).truncationMode(.tail)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     Button(session.engine.kind == .codex ? "Steer now" : "Send now") { session.sendQueuedNow(i) }

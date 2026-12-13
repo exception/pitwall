@@ -454,6 +454,20 @@ PITWALL_FAKE_ARGV_LOG=$PWD/$OUT/argv.log exec python3 $PWD/scripts/fake-engine.p
   sleep 1
   $H ui snapshot $PWD/$OUT/harness-sidebar.png >/dev/null
 
+  # 2d. "!" in the composer runs a shell command in the chat's folder; its output
+  # waits for the next message (or Send now) in Claude Code's bash-mode tags.
+  local SHC=$($H ui newchat | tr -d '"'); sleep 0.5
+  $H ui chat "--open $FORK" >/dev/null; sleep 0.5
+  $H ui setdraft "$SHC ! aws sso login --sso-session coup" >/dev/null
+  $H ui chat "--open $SHC" >/dev/null; sleep 0.5
+  $H ui shell 'echo pw-shell-out; echo pw-err >&2; exit 3' >/dev/null
+  sleep 2
+  check "shell command ran ($($H ui shell state | tr -d '\n'))" '$H ui shell state | grep -q "exit=3 echo pw-shell-out.*| pw-shell-out"'
+  $H ui snapshot $PWD/$OUT/harness-shell.png >/dev/null
+  $H ui shell send >/dev/null; sleep 3
+  check "shell output went to the agent" 'grep -q "bash-input>echo pw-shell-out" $PITWALL_HOME/chats/$SHC.log && grep -q "pw-err.*exit code 3" $PITWALL_HOME/chats/$SHC.log'
+  $H ui snapshot $PWD/$OUT/harness-shell-sent.png >/dev/null
+
   # 3. Codex asks before a command; Allow sends "accept".
   echo $FIX/codex/05_approvals_command_filechange.jsonl > $FAKE/codex.fixture
   ID=$($H ui chat "--agent codex Run touch cx_accept.txt")

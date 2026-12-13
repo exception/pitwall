@@ -202,6 +202,8 @@ final class HarnessSession: ObservableObject, Identifiable {
     /// When the current turn began, and output tokens so far in it.
     @Published var turnStartedAt: Date?
     @Published var turnTokens = 0
+    /// `!` commands run from the composer whose output hasn't gone to the agent yet.
+    @Published private(set) var shellRuns: [ShellRun] = []
 
     let engine: ChatEngine
     private var link: ChatLink?
@@ -372,13 +374,30 @@ final class HarnessSession: ObservableObject, Identifiable {
 
     // MARK: User actions
 
+    /// Runs a `!` command in the chat's folder; its output goes with the next message.
+    func runShell(_ command: String) {
+        let cwd = record?.cwd ?? FileManager.default.homeDirectoryForCurrentUser.path
+        var env = agent?.env ?? [:]
+        if let local = agent?.local, engine.kind == .claude { env.merge(Ollama.claudeEnv(local)) { $1 } }
+        shellRuns.append(ShellRun(command: command, cwd: cwd, env: env))
+    }
+
+    func discardShell(_ id: String) {
+        shellRuns.first { $0.id == id }?.stop()
+        shellRuns.removeAll { $0.id == id }
+    }
+
     func send(_ text: String) {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { return }
+        let typed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let done = shellRuns.filter { !$0.running }
+        guard !typed.isEmpty || !done.isEmpty else { return }
         if let cap = overTokenCap {
             append(ChatItem(id: "cap-\(items.count)", kind: .notice("This chat has used its \(Self.tokens(cap)) token cap, so Pitwall didn't send that. Raise the cap under Limits in the loadout to keep going.", isError: true)))
             return
         }
+        // Finished `!` commands go first, as Claude Code sends them; running ones wait.
+        shellRuns.removeAll { !$0.running }
+        let t = (done.map(\.context) + (typed.isEmpty ? [] : [typed])).joined(separator: "\n\n")
         // Back from the wall: its terminal must stop before the chat resumes.
         if let moved = record?.movedToTile {
             if wallTile != nil { Windows.shared.controller(forTile: moved)?.closeTile(moved) }
@@ -389,8 +408,9 @@ final class HarnessSession: ObservableObject, Identifiable {
         // An engine may hold the message until it's ready; it still has to be running.
         if out.isEmpty { if outputSink == nil && (link == nil || !running) { wantsStart = true; start() } } else { deliver(out) }
         if record?.title == nil {
-            let words = Attachments.split(t).text
-            updateRecord { $0.title = words.isEmpty ? "Attachment" : ClaudeIntegration.name(fromTask: words) }
+            let words = Attachments.split(typed).text
+            let title = !words.isEmpty ? ClaudeIntegration.name(fromTask: words) : done.first.map { "! " + $0.command } ?? "Attachment"
+            updateRecord { $0.title = title }
         }
     }
 

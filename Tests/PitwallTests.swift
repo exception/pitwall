@@ -578,3 +578,18 @@ final class PitwallTests: XCTestCase {
         XCTAssertNil(Portals.context(for: "t-none", boards: boards, portals: portals))
     }
 }
+
+final class ShellBlockTests: XCTestCase {
+    func testRoundTripAndText() {
+        let b = ShellBlock(command: "aws sso login", stdout: "ok", stderr: "")
+        let msg = b.tagged + "\n\ndone, go on"
+        let p = ShellBlock.parse(msg)
+        XCTAssertEqual(p?.blocks, [b])
+        XCTAssertEqual(p?.text, "done, go on")
+        XCTAssertNil(ShellBlock.parse("plain message"))
+    }
+
+    func testCleanStripsColorAndProgress() {
+        XCTAssertEqual(ShellBlock.clean("\u{1B}[32mgreen\u{1B}[0m\n10%\r50%\r100%\n"), "green\n100%")
+    }
+}
