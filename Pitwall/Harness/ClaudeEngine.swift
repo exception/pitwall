@@ -61,6 +61,9 @@ final class ClaudeEngine: ChatEngine {
         argv += Self.loadoutFlags(s, skills: LoadoutCatalog.claudeSkills(cwd: r?.cwd),
                                   integrations: LoadoutCatalog.integrations(cwd: r?.cwd))
         var env = a?.env ?? [:]
+        // Wait for MCP servers (claude.ai connectors connect in the background
+        // otherwise, and miss the first message).
+        env["MCP_CONNECTION_NONBLOCKING"] = "false"
         if let local = a?.local { env.merge(Ollama.claudeEnv(local)) { $1 } }
         return ChatLink.Start(argv: argv, cwd: r?.cwd, env: env)
     }
@@ -71,19 +74,31 @@ final class ClaudeEngine: ChatEngine {
     /// are strict: Pitwall's own plus the chosen ones, nothing else.
     static func loadoutFlags(_ s: HarnessSession, skills: [SkillInfo], integrations: [IntegrationInfo]) -> [String] {
         var argv: [String] = []
+        var settings: [String: Any] = [:]
         let off = s.skillsOff(in: skills)
-        if !off.isEmpty,
-           let d = try? JSONSerialization.data(withJSONObject: ["skillOverrides": Dictionary(uniqueKeysWithValues: off.map { ($0, "off") })],
-                                                options: .sortedKeys) {
+        if !off.isEmpty { settings["skillOverrides"] = Dictionary(uniqueKeysWithValues: off.map { ($0, "off") }) }
+        let on = s.integrationsOn(in: integrations)
+        let onNames = Set(on.map(\.name))
+        var servers: [String: Any] = ["pitwall": s.pitwallIntegration]
+        for i in on where i.passesSpec { servers[i.name] = i.specObject }
+        // Chrome is a flag, and works in strict mode.
+        argv.append(on.contains { $0.kind == .chrome } ? "--chrome" : "--no-chrome")
+        // Strict mode also drops claude.ai connectors, which can't be written into
+        // a config file. With any connector on, everything else that's off is
+        // denied by name instead.
+        let connectors = on.contains { $0.kind == .connector }
+        if connectors {
+            let denied = integrations.filter { !onNames.contains($0.name) && $0.kind != .chrome && $0.source != "Codex config" }
+            if !denied.isEmpty { settings["deniedMcpServers"] = denied.map { ["serverName": $0.claudeName] } }
+        }
+        if !settings.isEmpty, let d = try? JSONSerialization.data(withJSONObject: settings, options: .sortedKeys) {
             argv += ["--settings", String(decoding: d, as: UTF8.self)]
         }
-        var servers: [String: Any] = ["pitwall": s.pitwallIntegration]
-        for i in s.integrationsOn(in: integrations) { servers[i.name] = i.specObject }
         let file = PitwallPaths.support.appendingPathComponent("chat-mcp", isDirectory: true).appendingPathComponent(s.id + ".json")
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let d = try? JSONSerialization.data(withJSONObject: ["mcpServers": servers], options: [.prettyPrinted, .sortedKeys]) {
             try? d.write(to: file, options: .atomic)
-            argv += ["--mcp-config", file.path, "--strict-mcp-config"]
+            argv += ["--mcp-config", file.path] + (connectors ? [] : ["--strict-mcp-config"])
         }
         if let b = s.resolved(\.budgetUSD)?.value, b > 0 { argv += ["--max-budget-usd", String(format: "%.2f", b)] }
         if let f = s.resolved(\.fallbackModel)?.value, f != s.chosenModel { argv += ["--fallback-model", f] }

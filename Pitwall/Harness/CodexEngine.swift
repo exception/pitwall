@@ -631,8 +631,9 @@ final class CodexEngine: ChatEngine {
         var pitwall = s.pitwallIntegration
         pitwall["type"] = nil
         var servers: [String: Any] = ["pitwall": pitwall]
-        for i in integrations {
-            if s.integrationOn(i.name) {
+        // claude.ai connectors and Chrome are Claude Code's own.
+        for i in integrations where i.passesSpec {
+            if s.integrationOn(i) {
                 let o = i.specObject
                 var c: [String: Any] = [:]
                 if let u = o["url"] { c["url"] = u } else {

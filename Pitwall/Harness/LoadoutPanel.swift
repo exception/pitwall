@@ -44,7 +44,7 @@ struct LoadoutPanel: View {
     private func reload() {
         let cwd = session.record?.cwd
         skills = isClaude ? LoadoutCatalog.claudeSkills(cwd: cwd) : CodexEngine.knownSkills
-        integrations = LoadoutCatalog.integrations(cwd: cwd)
+        integrations = LoadoutCatalog.integrations(cwd: cwd).filter { isClaude || $0.passesSpec }
     }
 
     // MARK: Header
@@ -294,7 +294,7 @@ struct LoadoutPanel: View {
                       from: nil, isOn: true, locked: true, set: { _ in })
             ForEach(integrations) { i in
                 toggleRow(title: i.name, detail: i.summary, source: i.source,
-                          from: session.resolved(\.integrations, name: i.name)?.from, isOn: session.integrationOn(i.name),
+                          from: session.resolved(\.integrations, name: i.name)?.from, isOn: session.integrationOn(i),
                           set: { v in setIntegration(i.name, v) },
                           reset: session.resolved(\.integrations, name: i.name)?.from == level ? { setIntegration(i.name, nil) } : nil)
             }

@@ -124,10 +124,14 @@ extension HarnessSession {
         resolved(\.skills, name: name)?.value ?? !onlyChosenSkills
     }
 
-    /// Whether an integration loads. Strict: off unless some level turns it on.
-    func integrationOn(_ name: String) -> Bool {
-        resolved(\.integrations, name: name)?.value ?? false
+    /// Whether an integration loads: its own setting at the closest level, else
+    /// its default (off for MCP servers; on for claude.ai connectors, and
+    /// Chrome as Claude Code's own setting says).
+    func integrationOn(_ name: String, default on: Bool = false) -> Bool {
+        resolved(\.integrations, name: name)?.value ?? on
     }
+
+    func integrationOn(_ i: IntegrationInfo) -> Bool { integrationOn(i.name, default: i.defaultOn) }
 
     /// Installed skills this chat hides from the engine.
     func skillsOff(in catalog: [SkillInfo]) -> [String] {
@@ -136,7 +140,7 @@ extension HarnessSession {
 
     /// The integrations this chat loads (besides Pitwall's own, always on).
     func integrationsOn(in catalog: [IntegrationInfo]) -> [IntegrationInfo] {
-        catalog.filter { integrationOn($0.name) }
+        catalog.filter { integrationOn($0) }
     }
 
     /// Changes one level's fields. Skills and integrations take effect after
@@ -188,11 +192,29 @@ struct SkillInfo: Identifiable, Hashable {
 /// An MCP server Pitwall can give an agent, in Claude Code's config shape
 /// (`command`/`args`/`env`, or `type: http` with `url`/`headers`).
 struct IntegrationInfo: Identifiable, Equatable {
+    enum Kind: Equatable {
+        /// An MCP server from a config file; Pitwall passes its definition.
+        case server
+        /// A plugin's MCP server (Claude Code names it `plugin:<plugin>:<server>`).
+        case plugin
+        /// A claude.ai connector: Claude Code connects it with the account, so
+        /// it can't go in a config file. Claude only.
+        case connector
+        /// Claude in Chrome (`--chrome`). Claude only.
+        case chrome
+    }
     var name: String
-    /// "~/.claude.json", ".mcp.json", a plugin's name, "Codex config".
+    /// "~/.claude.json", ".mcp.json", a plugin's name, "Codex config", "claude.ai".
     var source: String
     var spec: [String: JSONValue]
+    var kind: Kind = .server
+    var defaultOn = false
     var id: String { name }
+
+    /// Claude Code's own name for it, as in `deniedMcpServers`.
+    var claudeName: String { kind == .plugin ? "plugin:\(source):\(name)" : name }
+    /// Pitwall writes its definition into the chat's MCP config.
+    var passesSpec: Bool { kind == .server || kind == .plugin }
 
     var isRemote: Bool {
         if case .string(let t)? = spec["type"], t == "http" || t == "sse" { return true }
@@ -201,6 +223,8 @@ struct IntegrationInfo: Identifiable, Equatable {
 
     /// "stdio · npx" or "http · mcp.sentry.dev".
     var summary: String {
+        if kind == .connector { return "claude.ai connector" }
+        if kind == .chrome { return "Browse and act in your Chrome" }
         if isRemote, case .string(let u)? = spec["url"] { return "http · " + (URL(string: u)?.host ?? u) }
         if case .string(let c)? = spec["command"] { return "stdio · " + (c as NSString).lastPathComponent }
         return "MCP"
@@ -225,17 +249,19 @@ enum LoadoutCatalog {
     /// own. The first definition of a name wins.
     static func integrations(cwd: String?, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [IntegrationInfo] {
         var out: [IntegrationInfo] = []
-        func add(_ servers: Any?, _ source: String) {
+        func add(_ servers: Any?, _ source: String, kind: IntegrationInfo.Kind = .server) {
             guard let servers = servers as? [String: Any] else { return }
             for (name, spec) in servers.sorted(by: { $0.key < $1.key }) {
                 guard name != "pitwall", let d = spec as? [String: Any],
                       let data = try? JSONSerialization.data(withJSONObject: d),
                       let v = try? JSONDecoder().decode([String: JSONValue].self, from: data) else { continue }
-                out.append(IntegrationInfo(name: name, source: source, spec: v))
+                out.append(IntegrationInfo(name: name, source: source, spec: v, kind: kind))
             }
         }
         let claudeJSON = home.appendingPathComponent(".claude.json")
+        var claudeConfig: [String: Any] = [:]
         if let d = try? Data(contentsOf: claudeJSON), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+            claudeConfig = o
             if let cwd, let p = (o["projects"] as? [String: Any])?[cwd] as? [String: Any] { add(p["mcpServers"], "this folder") }
             add(o["mcpServers"], "~/.claude.json")
         }
@@ -247,13 +273,27 @@ enum LoadoutCatalog {
         var projectDirs: [URL] = []
         if let cwd { projectDirs = [URL(fileURLWithPath: cwd).appendingPathComponent(".claude", isDirectory: true)] }
         for (namespace, root) in SlashCommands.enabledPlugins(claudeHome: claudeHome, projectDirs: projectDirs) {
-            if let d = try? Data(contentsOf: root.appendingPathComponent(".mcp.json")),
-               let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+            func servers(in file: URL) -> Any? {
+                guard let d = try? Data(contentsOf: file), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return nil }
                 // Plugins write either {"mcpServers": {...}} or the servers directly.
-                add(o["mcpServers"] ?? o, namespace)
+                return o["mcpServers"] ?? o
+            }
+            add(servers(in: root.appendingPathComponent(".mcp.json")), namespace, kind: .plugin)
+            // Or in the manifest: the servers, or a file of them.
+            if let d = try? Data(contentsOf: root.appendingPathComponent(".claude-plugin/plugin.json")),
+               let m = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                if let path = m["mcpServers"] as? String { add(servers(in: root.appendingPathComponent(path)), namespace, kind: .plugin) }
+                else { add(m["mcpServers"], namespace, kind: .plugin) }
             }
         }
         add(codexServers(home: home), "Codex config")
+        // What a terminal Claude Code session also gets: Chrome (on if Claude Code
+        // has it on by default) and the account's claude.ai connectors (on).
+        out.append(IntegrationInfo(name: "Claude in Chrome", source: "Claude Code", spec: [:], kind: .chrome,
+                                   defaultOn: claudeConfig["claudeInChromeDefaultEnabled"] as? Bool ?? false))
+        for name in (claudeConfig["claudeAiMcpEverConnected"] as? [String] ?? []).sorted() where name != "claude.ai Claude Code Remote" {
+            out.append(IntegrationInfo(name: name, source: "claude.ai", spec: [:], kind: .connector, defaultOn: true))
+        }
         var seen = Set<String>()
         return out.filter { seen.insert($0.name).inserted }
     }

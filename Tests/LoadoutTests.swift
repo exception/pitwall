@@ -75,6 +75,34 @@ final class LoadoutTests: XCTestCase {
         XCTAssertEqual(Set(servers.keys), ["pitwall", "railway", "sentry"])
         XCTAssertEqual(argv.firstIndex(of: "--max-budget-usd").map { argv[$0 + 1] }, "5.00")
         XCTAssertEqual(argv.firstIndex(of: "--fallback-model").map { argv[$0 + 1] }, "sonnet")
+        XCTAssertTrue(argv.contains("--no-chrome"))
+    }
+
+    /// claude.ai connectors and Chrome default on; with a connector on, strict mode
+    /// (which drops connectors) gives way to denying what's off by name.
+    func testConnectorsAndChrome() throws {
+        let more = integrations + [
+            IntegrationInfo(name: "figma", source: "figma", spec: ["command": .string("figma")], kind: .plugin),
+            IntegrationInfo(name: "Claude in Chrome", source: "Claude Code", spec: [:], kind: .chrome, defaultOn: true),
+            IntegrationInfo(name: "claude.ai groundcover", source: "claude.ai", spec: [:], kind: .connector, defaultOn: true),
+            IntegrationInfo(name: "claude.ai Slack", source: "claude.ai", spec: [:], kind: .connector, defaultOn: true),
+        ]
+        session.editLoadout(.session, restart: false) { $0.integrations = ["claude.ai Slack": false] }
+        let argv = ClaudeEngine.loadoutFlags(session, skills: skills, integrations: more)
+        XCTAssertTrue(argv.contains("--chrome"))
+        XCTAssertFalse(argv.contains("--strict-mcp-config"))
+        let settings = try XCTUnwrap(argv.firstIndex(of: "--settings").map { argv[$0 + 1] })
+        let denied = try XCTUnwrap((try JSONSerialization.jsonObject(with: Data(settings.utf8)) as? [String: Any])?["deniedMcpServers"] as? [[String: String]])
+        XCTAssertEqual(Set(denied.compactMap { $0["serverName"] }), ["claude.ai Slack", "plugin:figma:figma"])
+
+        // Every connector off: strict again.
+        session.editLoadout(.session, restart: false) { $0.integrations = ["claude.ai Slack": false, "claude.ai groundcover": false, "Claude in Chrome": false] }
+        let strict = ClaudeEngine.loadoutFlags(session, skills: skills, integrations: more)
+        XCTAssertTrue(strict.contains("--strict-mcp-config"))
+        XCTAssertTrue(strict.contains("--no-chrome"))
+        // Codex never gets them.
+        let c = CodexEngine.threadConfig(session, skills: skills, integrations: more)
+        XCTAssertNil((c["mcp_servers"] as? [String: Any])?["claude.ai groundcover"])
     }
 
     func testCodexThreadConfig() throws {
