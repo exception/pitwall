@@ -216,6 +216,7 @@ final class ClaudeEngine: ChatEngine {
                     let input = b["input"] as? [String: Any] ?? [:]
                     s.append(ChatItem(id: tid, kind: .tool(ToolCall(name: name, summary: Self.summary(name, input),
                                                                     detail: input["description"] as? String,
+                                                                    readPath: name == "Read" ? input["file_path"] as? String : nil,
                                                                     diffs: FileDiff.claude(tool: name, input: input)))))
                     s.liveText = ""
                 default: break
@@ -310,6 +311,7 @@ final class ClaudeEngine: ChatEngine {
                 let input = b["input"] as? [String: Any] ?? [:]
                 s.append(ChatItem(id: tid, kind: .tool(ToolCall(name: name, summary: Self.summary(name, input),
                                                                 detail: input["description"] as? String,
+                                                                readPath: name == "Read" ? input["file_path"] as? String : nil,
                                                                 diffs: FileDiff.claude(tool: name, input: input))), parent: parent))
             default: break
             }

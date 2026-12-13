@@ -1,3 +1,4 @@
+import QuickLook
 import SwiftUI
 import AppKit
 import ImageIO
@@ -195,6 +196,68 @@ struct FlowRow: Layout {
             s.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
             x += size.width + spacing
             row = max(row, size.height)
+        }
+    }
+}
+
+
+/// Read the local file on demand. Keep only a small, orientation-correct
+/// thumbnail in the transcript, even for very large screenshots.
+struct ReadImagePreview: View {
+    let url: URL
+    @State private var thumbnail: CGImage?
+    @State private var unavailable = false
+    @State private var preview: URL?
+
+    static func load(_ url: URL) async -> CGImage? {
+        await Task.detached(priority: .utility) { () -> CGImage? in
+            guard (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
+                  let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 240,
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        }.value
+    }
+
+    var body: some View {
+        Button {
+            preview = url
+        } label: {
+            HStack(spacing: 8) {
+                Text("Read").font(.system(size: 12, weight: .semibold))
+                Text(url.lastPathComponent).font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 0)
+                if unavailable {
+                    Text("Image unavailable").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    if let thumbnail {
+                        Image(decorative: thumbnail, scale: 2).resizable().scaledToFit()
+                            .frame(maxWidth: 108, maxHeight: 64)
+                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                    } else {
+                        Color.clear.frame(width: 108, height: 64)
+                    }
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(thumbnail == nil)
+        .accessibilityLabel("Preview " + url.lastPathComponent)
+        .help(unavailable ? url.path : "Quick Look  " + url.path)
+        .quickLookPreview($preview)
+        .task(id: url) {
+            let image = await Self.load(url)
+            guard !Task.isCancelled else { return }
+            thumbnail = image
+            unavailable = image == nil
         }
     }
 }

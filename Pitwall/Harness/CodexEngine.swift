@@ -28,6 +28,7 @@ final class CodexEngine: ChatEngine {
     let permissionModes = [
         EngineOption(id: "untrusted", label: "Ask", detail: "Asks before anything that isn't known to be safe"),
         EngineOption(id: "on-request", label: "Auto in sandbox", detail: "Works freely inside a sandbox; asks to step outside it"),
+        EngineOption(id: "auto_review", label: "Approve for me", detail: "Codex reviews requests and can approve or deny them on your behalf."),
         EngineOption(id: "read-only", label: "Read only", detail: "Reads files; asks before any change"),
     ]
 
@@ -61,8 +62,7 @@ final class CodexEngine: ChatEngine {
         var out = [request("initialize", ["clientInfo": ["name": "pitwall", "title": "Pitwall", "version": Self.appVersion],
                                          "capabilities": ["experimentalApi": true]]),
                    line(["method": "initialized", "params": [String: Any]()])]
-        var params: [String: Any] = ["approvalsReviewer": "user"]
-        params.merge(policy(s.chosenPermissionMode)) { $1 }
+        var params = Self.policy(s.chosenPermissionMode)
         if let cwd = r?.cwd { params["cwd"] = cwd }
         params.merge(modelParams(s)) { $1 }
         if let i = s.combinedInstructions { params["developerInstructions"] = i }
@@ -94,19 +94,20 @@ final class CodexEngine: ChatEngine {
     }
 
     /// Codex has no "ask about everything" mode; untrusted is the closest.
-    private func policy(_ mode: String?) -> [String: Any] {
-        switch mode ?? "untrusted" {
-        case "on-request": return ["approvalPolicy": "on-request", "sandbox": "workspace-write"]
-        case "read-only": return ["approvalPolicy": "on-request", "sandbox": "read-only"]
-        default: return ["approvalPolicy": "untrusted", "sandbox": "workspace-write"]
-        }
+    static func policy(_ mode: String?) -> [String: Any] {
+        let onRequest = ["on-request", "read-only", "auto_review"].contains(mode ?? "")
+        return ["approvalPolicy": onRequest ? "on-request" : "untrusted",
+                "approvalsReviewer": mode == "auto_review" ? "auto_review" : "user",
+                "sandbox": mode == "read-only" ? "read-only" : "workspace-write"]
     }
 
-    private func turnPolicy(_ mode: String?) -> [String: Any] {
-        let p = policy(mode)
+    static func turnPolicy(_ mode: String?) -> [String: Any] {
+        var p = policy(mode)
         let sandbox: [String: Any] = p["sandbox"] as? String == "read-only"
             ? ["type": "readOnly"] : ["type": "workspaceWrite", "networkAccess": false]
-        return ["approvalPolicy": p["approvalPolicy"]!, "sandboxPolicy": sandbox]
+        p["sandbox"] = nil
+        p["sandboxPolicy"] = sandbox
+        return p
     }
 
     // MARK: Reading
@@ -127,9 +128,14 @@ final class CodexEngine: ChatEngine {
         case "thread/started":
             if let t = params["thread"] as? [String: Any], let id = t["id"] as? String { gotThread(id, s) }
         case "turn/started":
-            turnID = (params["turn"] as? [String: Any])?["id"] as? String
+            let turn = params["turn"] as? [String: Any]
+            turnID = turn?["id"] as? String
             outputAtTurnStart = totalOutput
             s.beginTurn()
+            // Reconnecting to a long-running turn should preserve its actual elapsed time.
+            if let timestamp = turn?["startedAt"] as? TimeInterval, timestamp > 0 {
+                s.turnStartedAt = min(Date(), Date(timeIntervalSince1970: timestamp))
+            }
             if s.state != .waiting { s.setState(.working) }
         case "turn/completed":
             let t = params["turn"] as? [String: Any] ?? [:]
@@ -306,7 +312,7 @@ final class CodexEngine: ChatEngine {
             let tool = item["tool"] as? String ?? "tool"
             return ToolCall(name: "mcp__\(server)__\(tool)", summary: "\(server) › \(tool)")
         case "dynamicToolCall":
-            return ToolCall(name: item["tool"] as? String ?? "Tool", summary: item["namespace"] as? String ?? "")
+            return ToolCall(name: item["tool"] as? String ?? "Tool", summary: item["namespace"] as? String ?? "", namespace: item["namespace"] as? String)
         case "webSearch":
             return ToolCall(name: "WebSearch", summary: item["query"] as? String ?? "")
         case "collabAgentToolCall", "subAgentActivity":
@@ -315,7 +321,8 @@ final class CodexEngine: ChatEngine {
             let ms = item["durationMs"] as? Int ?? 0
             return ToolCall(name: "Wait", summary: "\(ms / 1000)s")
         case "imageView":
-            return ToolCall(name: "Read", summary: (item["path"] as? String).map { ($0 as NSString).lastPathComponent } ?? "image")
+            let path = item["path"] as? String
+            return ToolCall(name: "Read", summary: path.map { ($0 as NSString).lastPathComponent } ?? "image", readPath: path)
         case "imageGeneration":
             return ToolCall(name: "Image", summary: "")
         default:
@@ -448,7 +455,7 @@ final class CodexEngine: ChatEngine {
                 let input = params["input"] as? [[String: Any]] ?? []
                 let text = input.compactMap { $0["text"] as? String }.joined(separator: "\n")
                 s.append(ChatItem(id: "u-\(o["id"] ?? s.items.count)", kind: .user(text)))
-                if method == "turn/start" { s.beginTurn() }
+                if method == "turn/start" { s.beginTurn(effort: params["effort"] as? String) }
                 s.setState(.working)
             case "thread/resume", "thread/start":
                 needsThread = false
@@ -520,8 +527,7 @@ final class CodexEngine: ChatEngine {
     }
 
     private func threadStart(_ s: HarnessSession) -> Data {
-        var params: [String: Any] = ["approvalsReviewer": "user"]
-        params.merge(policy(s.chosenPermissionMode)) { $1 }
+        var params = Self.policy(s.chosenPermissionMode)
         if let cwd = s.record?.cwd { params["cwd"] = cwd }
         params.merge(modelParams(s)) { $1 }
         if let i = s.combinedInstructions { params["developerInstructions"] = i }
@@ -540,7 +546,7 @@ final class CodexEngine: ChatEngine {
         if a?.local == nil, models.first(where: { $0.id == (s.chosenModel ?? s.model) })?.speeds != nil {
             params["serviceTierForTurn"] = s.chosenSpeed ?? "default"
         }
-        params.merge(turnPolicy(s.chosenPermissionMode)) { $1 }
+        params.merge(Self.turnPolicy(s.chosenPermissionMode)) { $1 }
         _ = (r, a)
         return request("turn/start", params)
     }

@@ -41,7 +41,27 @@ final class AwayRelay: ObservableObject {
         var resolvedHere = false
     }
 
-    private var sent: [String: Sent] = [:]
+    @Published private(set) var forwarded: [String: [String]] = [:]
+    private var sent: [String: Sent] = [:] {
+        didSet {
+            var channels: [String: Set<String>] = [:]
+            for message in sent.values where !message.resolvedHere {
+                guard case .chat(_, let id, _, _) = message.target, !message.refs.isEmpty else { continue }
+                channels[id, default: []].formUnion(message.refs.map(\.channel))
+            }
+            let next = channels.mapValues { $0.sorted() }
+            if next != forwarded { forwarded = next }
+        }
+    }
+
+    func takeBack(_ id: String) {
+        guard let chat = Store.shared.findChat(id) else { return }
+        Store.shared.update(chat.board.id) { board in
+            guard let index = board.harness?.sessions.firstIndex(where: { $0.id == id }) else { return }
+            board.harness?.sessions[index].remoteChannel = nil
+        }
+    }
+
     /// Messages about a chat (cards, notices, approvals): a reply to one goes to that chat.
     var chatRefs: [MessageRef: String] = [:]
     private var tokens: [String: String] = [:]
@@ -390,6 +410,9 @@ final class AwayRelay: ObservableObject {
     }
 
     func unpair(_ c: AwayChannel) {
+        for board in Store.shared.boards {
+            for chat in board.harness?.sessions ?? [] where chat.remoteChannel == c.id { takeBack(chat.id) }
+        }
         update { cfg in
             if c.id == "telegram" { cfg.telegram = .init() } else { cfg.slack = .init() }
         }
