@@ -81,6 +81,8 @@ struct HarnessSessionRecord: Codable, Identifiable, Equatable {
     var forkedFrom: ForkPoint?
     /// Moved to a terminal tile on the wall (its id).
     var movedToTile: String?
+    /// The paired channel that sent the latest chat message.
+    var remoteChannel: String?
     /// Continued from a terminal tile (its name).
     var fromTile: String?
     /// Text typed in the composer but not sent yet.

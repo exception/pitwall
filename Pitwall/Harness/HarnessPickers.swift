@@ -94,24 +94,7 @@ struct ModelPicker: View {
             Divider().padding(.vertical, 8)
             section("Effort")
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 2) {
-                    ForEach(efforts) { e in
-                        let on = e.id == effortID
-                        Button { setEffort(e.id) } label: {
-                            Text(e.label).font(.system(size: 11, weight: on ? .semibold : .regular))
-                                .lineLimit(1).minimumScaleFactor(0.8)
-                                .frame(maxWidth: .infinity).frame(height: 24)
-                                .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(on ? Color(ns: Theme.blue).opacity(0.9) : Color.clear))
-                                .foregroundStyle(on ? Color.white : Color.primary.opacity(0.8))
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(on ? .isSelected : [])
-                    }
-                }
-                .padding(2)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.06)))
+                options(efforts, selected: effortID, set: setEffort)
                 Text(efforts.first { $0.id == effortID }?.detail ?? "The model's default amount of reasoning.")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -126,7 +109,7 @@ struct ModelPicker: View {
                 let all = [EngineOption(id: "default", label: "Standard", detail: "Normal speed and usage")] + speeds
                 let on = speed ?? "default"
                 VStack(alignment: .leading, spacing: 8) {
-                    segmented(all, selected: on, set: setSpeed)
+                    options(all, selected: on, set: setSpeed)
                     Text(all.first { $0.id == on }?.detail ?? "").font(.system(size: 11)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -138,7 +121,81 @@ struct ModelPicker: View {
         .onAppear { if engine.kind == .codex { CodexModels.shared.refresh() } }
     }
 
-    private func segmented(_ options: [EngineOption], selected: String, set: @escaping (String) -> Void) -> some View {
+    // Reserve room for the widest selected label in every equal-width segment.
+    static func fits(_ choices: [EngineOption], width: CGFloat) -> Bool {
+        let font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        let widest = choices.map { ceil(($0.label as NSString).size(withAttributes: [.font: font]).width) }.max() ?? 0
+        return CGFloat(choices.count) * (widest + 14) + 2 <= width
+    }
+
+    @ViewBuilder private func options(_ choices: [EngineOption], selected: String?, set: @escaping (String) -> Void) -> some View {
+        if Self.fits(choices, width: 340 - 32) {
+            segmented(choices, selected: selected, set: set)
+        } else {
+            OptionMenu(choices: choices, selected: selected, set: set)
+        }
+    }
+
+    private struct OptionMenu: View {
+        let choices: [EngineOption]
+        let selected: String?
+        let set: (String) -> Void
+        @State private var open = false
+
+        var body: some View {
+            let label = choices.first { $0.id == selected }?.label ?? "Default"
+            Button { open.toggle() } label: {
+                HStack(spacing: 6) {
+                    if selected == "persistent" {
+                        Image(systemName: "infinity").foregroundStyle(Color.persistentEffort)
+                    }
+                    Text(label)
+                        .font(.system(size: 12, weight: .medium))
+                    Spacer()
+                    Image(systemName: "chevron.up.chevron.down").font(.system(size: 10)).foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 10).frame(maxWidth: .infinity, minHeight: 28)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.07)))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(label)
+            .popover(isPresented: $open) {
+                ScrollView {
+                    VStack(spacing: 2) {
+                        ForEach(choices) { choice in
+                            let on = choice.id == selected
+                            Button {
+                                open = false
+                                set(choice.id)
+                            } label: {
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
+                                        .opacity(on ? 1 : 0).frame(width: 14)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(choice.label).font(.system(size: 12, weight: .semibold))
+                                        if !choice.detail.isEmpty {
+                                            Text(choice.detail).font(.system(size: 11)).foregroundStyle(.secondary)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                        }
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(8).background(HoverFill(selected: on)).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(on ? .isSelected : [])
+                        }
+                    }
+                    .padding(6)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(width: 308, height: min(360, CGFloat(choices.count) * 52 + 12))
+            }
+        }
+    }
+
+    private func segmented(_ options: [EngineOption], selected: String?, set: @escaping (String) -> Void) -> some View {
         HStack(spacing: 2) {
             ForEach(options) { o in
                 let on = o.id == selected
@@ -255,7 +312,7 @@ struct PermissionPicker: View {
         case "default", "untrusted": return "hand.raised"
         case "acceptEdits", "on-request": return "bolt.shield"
         case "plan", "read-only": return "eye"
-        case "auto": return "sparkles"
+        case "auto", "auto_review": return "sparkles"
         default: return "lock.shield"
         }
     }
