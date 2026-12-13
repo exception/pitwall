@@ -517,6 +517,17 @@ final class ControlServer {
                 if text == "send" { s.send(""); return ok() }
                 s.runShell(text)
                 return ok()
+            case "arrow":
+                // Tests: "up" / "down" pressed in the focused view (the composer), as a real key event.
+                guard let w = ctl.canvas.window, text == "up" || text == "down" else { return fail("ui arrow up|down") }
+                let up = text == "up"
+                let ch = String(UnicodeScalar(UInt16(up ? NSUpArrowFunctionKey : NSDownArrowFunctionKey))!)
+                for type in [NSEvent.EventType.keyDown, .keyUp] {
+                    if let e = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [.numericPad, .function], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                windowNumber: w.windowNumber, context: nil, characters: ch, charactersIgnoringModifiers: ch,
+                                                isARepeat: false, keyCode: up ? 126 : 125) { w.sendEvent(e) }
+                }
+                return ok()
             case "setdraft":
                 // Tests: "<chat id> <text>" puts text in that (closed) chat's composer;
                 // the view picks it up when the chat opens.

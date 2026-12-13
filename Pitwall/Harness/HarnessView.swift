@@ -816,6 +816,7 @@ struct ChatPane: View {
     @ObservedObject var model: AppModel
     @ObservedObject var session: HarnessSession
     @State private var draft = ""
+    @State private var history = PromptHistory()
     @FocusState private var focused: Bool
     /// Items from here on arrived while the chat was open (they animate in).
     @State private var floor: Int
@@ -1087,6 +1088,15 @@ struct ChatPane: View {
                             if press.modifiers.contains(.command) { submit(interrupt: true); return .handled }
                             return .ignored
                         }
+                        // ↑ / ↓: earlier prompts, while the composer is empty or shows one.
+                        .onKeyPress(keys: [.upArrow, .downArrow], phases: .down) { press in
+                            guard press.modifiers.isDisjoint(with: [.shift, .command, .option, .control]) else { return .ignored }
+                            let entries = PromptHistory.entries(session.items)
+                            let next = press.key == .upArrow ? history.up(draft: draft, entries: entries) : history.down(draft: draft, entries: entries)
+                            guard let next else { return .ignored }
+                            draft = next
+                            return .handled
+                        }
                         .foregroundStyle(shell ? pink : Color.primary)
                         .accessibilityLabel(shell ? "Shell command" : "Message")
                 }
@@ -1104,7 +1114,10 @@ struct ChatPane: View {
                         Text("⏎ run in \(((r?.cwd ?? "~") as NSString).lastPathComponent) · output goes to \(a?.name ?? "the agent")")
                             .font(.system(size: 11)).foregroundStyle(pink.opacity(0.8)).lineLimit(1)
                     } else {
-                    Text(busy ? (session.engine.kind == .codex ? "⏎ queue · ⌘⏎ steer" : "⏎ queue · ⌘⏎ interrupt") : "⏎ send · ⇧⏎ new line").font(.system(size: 11)).foregroundStyle(.tertiary)
+                    let sent = session.items.contains { if case .user = $0.kind { return true }; return false }
+                    Text((busy ? (session.engine.kind == .codex ? "⏎ queue · ⌘⏎ steer" : "⏎ queue · ⌘⏎ interrupt") : "⏎ send · ⇧⏎ new line")
+                         + (draft.isEmpty && sent ? " · ↑ earlier" : ""))
+                        .font(.system(size: 11)).foregroundStyle(.tertiary)
                     }
                     if busy {
                         Button { session.interrupt() } label: {
@@ -1234,6 +1247,7 @@ struct ChatPane: View {
     private func submit() { submit(interrupt: false) }
 
     private func submit(interrupt: Bool) {
+        history.reset()
         if draft.hasPrefix("!") && files.isEmpty {
             let cmd = draft.dropFirst().trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cmd.isEmpty else { return }

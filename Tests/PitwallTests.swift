@@ -593,3 +593,36 @@ final class ShellBlockTests: XCTestCase {
         XCTAssertEqual(ShellBlock.clean("\u{1B}[32mgreen\u{1B}[0m\n10%\r50%\r100%\n"), "green\n100%")
     }
 }
+
+final class PromptHistoryTests: XCTestCase {
+    private let items: [ChatItem] = [
+        ChatItem(id: "1", kind: .user("first")),
+        ChatItem(id: "2", kind: .assistant("ok")),
+        ChatItem(id: "3", kind: .user(ShellBlock(command: "aws sso login", stdout: "", stderr: "").tagged)),
+        ChatItem(id: "4", kind: .user("[Pitwall message from \"Fix\" (tile t-1234abcd)] done")),
+        ChatItem(id: "5", kind: .user("second")),
+        ChatItem(id: "6", kind: .user("second")),
+    ]
+
+    func testEntries() {
+        XCTAssertEqual(PromptHistory.entries(items), ["second", "! aws sso login", "first"])
+    }
+
+    func testBrowse() {
+        let e = PromptHistory.entries(items)
+        var h = PromptHistory()
+        XCTAssertNil(h.up(draft: "typing", entries: e), "a draft keeps the arrow")
+        XCTAssertEqual(h.up(draft: "", entries: e), "second")
+        XCTAssertEqual(h.up(draft: "second", entries: e), "! aws sso login")
+        XCTAssertEqual(h.up(draft: "! aws sso login", entries: e), "first")
+        XCTAssertEqual(h.up(draft: "first", entries: e), "first", "stays at the oldest")
+        XCTAssertEqual(h.down(draft: "first", entries: e), "! aws sso login")
+        XCTAssertEqual(h.down(draft: "! aws sso login", entries: e), "second")
+        XCTAssertEqual(h.down(draft: "second", entries: e), "")
+        XCTAssertNil(h.index)
+        // Editing a recalled prompt stops browsing: the arrows move the caret again.
+        _ = h.up(draft: "", entries: e)
+        XCTAssertNil(h.up(draft: "second, but edited", entries: e))
+        XCTAssertNil(h.down(draft: "second, but edited", entries: e))
+    }
+}
