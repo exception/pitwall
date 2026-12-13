@@ -148,7 +148,7 @@ extension AwayRelay {
             return
         }
         let busy = s.state == .working || s.state == .waiting
-        s.send(text)
+        s.send(text, via: c.id)
         let name = rec.agent?.name ?? "the agent"
         let note = busy ? "Queued for \(name): it's mid-turn, so it goes when this turn ends." : "Sent to \(name)."
         c.send("✓ " + AwayFormat.italic(note), buttons: [[ChannelButton(label: "⚙︎ Chat", data: "c|\(sid)|card")]]) { [weak self] ref in

@@ -337,6 +337,7 @@ struct HarnessSidebar: View {
     @State private var dragGrab: CGFloat = 0
     @State private var agentFrames: [String: CGRect] = [:]
     @ObservedObject private var chats = HarnessSessions.shared
+    @ObservedObject private var relay = AwayRelay.shared
     @ObservedObject private var approvals = ApprovalCenter.shared
     @State private var addingAgent = false
     @State private var deleting: HarnessSessionRecord?
@@ -622,12 +623,17 @@ struct HarnessSidebar: View {
                      children: Int = 0, folded: Bool = false) -> some View {
         let hovered = hoverRow == r.id
         let fav = r.favorite == true
+        let live = chats.existing(r.id)
+        let uses = r.state == .working ? live?.connectors ?? [] : []
+        let forwarded = r.state == .waiting ? relay.forwarded[r.id] ?? [] : []
         return HStack(spacing: 6) {
             Button { model.selectSession(r.id) } label: {
                 HStack(spacing: 8) {
                     if avatar {
                         AgentAvatar(agent: agent, size: 22)
-                            .overlay(alignment: .bottomTrailing) { stateMark(r.state).offset(x: 3, y: 3) }
+                            .overlay(alignment: .bottomTrailing) {
+                                if r.remoteChannel == nil { stateMark(r.state).offset(x: 3, y: 3) }
+                            }
                     } else {
                         stateMark(r.state).frame(width: 11)
                     }
@@ -638,13 +644,34 @@ struct HarnessSidebar: View {
                         }
                     }
                     Spacer(minLength: 4)
-                    if !hovered && !fav && children == 0 {
+                    if !hovered && !fav && children == 0 && uses.isEmpty && r.remoteChannel == nil && forwarded.isEmpty {
                         Text(r.lastActiveAt.elapsedShort).font(.system(size: 11)).foregroundStyle(.tertiary)
                     }
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .overlay(alignment: .leading) {
+                if avatar, let channel = r.remoteChannel {
+                    RemoteBadge(channel: channel, sessionID: r.id, conversation: true)
+                        .offset(x: 10, y: 8)
+                        .transition(.opacity)
+                }
+            }
+            .animation(Motion.when(.easeOut(duration: 0.16)), value: r.remoteChannel)
+            if let channel = r.remoteChannel {
+                if avatar { stateMark(r.state) }
+                else { RemoteBadge(channel: channel, sessionID: r.id, conversation: true) }
+            }
+            ForEach(forwarded.filter { $0 != r.remoteChannel }, id: \.self) { channel in
+                RemoteBadge(channel: channel, sessionID: r.id, conversation: false)
+            }
+            if !uses.isEmpty {
+                ConnectorStack(uses: uses) { item in
+                    model.selectSession(r.id)
+                    live?.revealTool = item
+                }
+            }
             if children > 0 {
                 Button { model.toggleCollapsed(r.id) } label: {
                     HStack(spacing: 3) {
@@ -670,7 +697,7 @@ struct HarnessSidebar: View {
         .contentShape(Rectangle())
         .onHover { hoverRow = $0 ? r.id : (hoverRow == r.id ? nil : hoverRow) }
         .matchedGeometryEffect(id: r.id, in: rows)
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
         .accessibilityLabel("\(r.displayTitle), \(r.state.label)\(fav ? ", favorite" : "")\(children > 0 ? ", \(children) wall agents" : "")")
         .contextMenu {
             Button(fav ? "Remove from Favorites" : "Add to Favorites") { model.toggleFavorite(r.id) }
@@ -918,6 +945,12 @@ struct ChatPane: View {
                     if atBottom { proxy.scrollTo("bottom", anchor: .bottom) }
                 }
                 .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
+                .onChange(of: session.revealTool, initial: true) { _, target in
+                    guard let target else { return }
+                    atBottom = false
+                    session.revealTool = nil
+                    DispatchQueue.main.async { proxy.scrollTo(target, anchor: .center) }
+                }
                 .overlay(alignment: .bottom) {
                     if !atBottom {
                         Button {
@@ -1048,7 +1081,9 @@ struct ChatPane: View {
         let pink = Color(ns: Theme.shell)
         return VStack(spacing: 4) {
             if let act = session.activity {
-                ActivityBar(activity: act, tint: AgentAvatar.color(a), tokens: session.turnTokens)
+                ActivityBar(activity: act, tint: AgentAvatar.color(a), tokens: session.turnTokens,
+                            persistent: session.turnEffort == "persistent", connectors: session.connectors,
+                            jump: { session.revealTool = $0 })
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             if let err = session.lastError {
@@ -1108,16 +1143,16 @@ struct ChatPane: View {
                     }
                     .buttonStyle(.plain).help("Attach files, images or videos (or paste or drop them)")
                     .accessibilityLabel("Attach")
-                    loadoutMenu(r, a)
+                    loadoutMenu(r, a).layoutPriority(1)
                     Spacer()
                     if shell {
                         Text("⏎ run in \(((r?.cwd ?? "~") as NSString).lastPathComponent) · output goes to \(a?.name ?? "the agent")")
                             .font(.system(size: 11)).foregroundStyle(pink.opacity(0.8)).lineLimit(1)
                     } else {
                     let sent = session.items.contains { if case .user = $0.kind { return true }; return false }
-                    Text((busy ? (session.engine.kind == .codex ? "⏎ queue · ⌘⏎ steer" : "⏎ queue · ⌘⏎ interrupt") : "⏎ send · ⇧⏎ new line")
-                         + (draft.isEmpty && sent ? " · ↑ earlier" : ""))
-                        .font(.system(size: 11)).foregroundStyle(.tertiary)
+                    Text((busy ? (session.engine.kind == .codex ? "⏎ queue    ⌘⏎ steer" : "⏎ queue    ⌘⏎ interrupt") : "⏎ send    ⇧⏎ new line")
+                         + (draft.isEmpty && sent ? "    ↑ earlier" : ""))
+                        .font(.system(size: 11)).foregroundStyle(.tertiary).lineLimit(1)
                     }
                     if busy {
                         Button { session.interrupt() } label: {
@@ -1181,11 +1216,13 @@ struct ChatPane: View {
         let model = session.chosenModel
         let effort = session.chosenEffort
         let perm = session.chosenPermissionMode ?? e.permissionModes.first?.id ?? "default"
-        let current = e.models.first { $0.id == model }
+        let current = e.models.first { $0.id == (model ?? session.model) }
+            ?? (model == nil && session.model == nil ? e.models.first { $0.isDefault } : nil)
         // The alias the user picked, with the version it runs ("Haiku 5.5").
         let running = Self.prettyModel(session.model)
-        let modelLabel = current.flatMap { c in running.flatMap { $0.lowercased().hasPrefix(c.label.lowercased()) ? $0 : nil } ?? c.label }
-            ?? running ?? "Default model"
+        let displayName = current.flatMap { c in running.flatMap { $0.lowercased().hasPrefix(c.label.lowercased()) ? $0 : nil } ?? c.label }
+            ?? Self.prettyModel(model) ?? running ?? "Default model"
+        let modelLabel = displayName.replacingOccurrences(of: "(?<=\\d)-(?=[A-Z])", with: " ", options: .regularExpression)
         let efforts = e.efforts(for: current?.id ?? model)
         let effortID = effort ?? current?.defaultEffort
         let level = effortID.flatMap { id in efforts.firstIndex { $0.id == id } }.map { $0 + 1 }
@@ -1202,8 +1239,12 @@ struct ChatPane: View {
         }
         return AnyView(HStack(spacing: 6) {
             PickerPill {
-                Text(modelLabel)
-                if let level {
+                Text(modelLabel).lineLimit(1)
+                if effortID == "persistent" {
+                    Text("Persistent").foregroundStyle(Color.persistentEffort).fixedSize()
+                } else if efforts.count > 5, let option = efforts.first(where: { $0.id == effortID }) {
+                    Text(option.label).foregroundStyle(.primary).fixedSize()
+                } else if let level {
                     EffortMeter(level: level, of: efforts.count)
                         .help("Effort: " + (efforts.first { $0.id == effortID }?.label ?? ""))
                 }
@@ -1237,6 +1278,11 @@ struct ChatPane: View {
 
     static func prettyModel(_ id: String?) -> String? {
         guard let id else { return nil }
+        if id.lowercased().hasPrefix("gpt-") {
+            return id.split(separator: "-").map { part in
+                part.lowercased() == "gpt" ? "GPT" : part.capitalized
+            }.joined(separator: " ").replacingOccurrences(of: "GPT ", with: "GPT-")
+        }
         // claude-sonnet-5-5 → Sonnet 5.5
         let parts = id.replacingOccurrences(of: "claude-", with: "").split(separator: "-")
         guard let name = parts.first else { return id }
@@ -1641,21 +1687,38 @@ struct ToolRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Button { if expandable { withAnimation(Motion.when(.spring(duration: 0.3, bounce: 0))) { open.toggle() } } } label: {
+            if !pending, let url = call.imageURL(cwd: session.record?.cwd) {
                 HStack(spacing: 8) {
                     icon
-                    Text(call.name).font(.system(size: 12, weight: .semibold))
-                    Text(call.summary).font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary)
-                        .lineLimit(1).truncationMode(.middle)
-                    Spacer(minLength: 0)
+                    ReadImagePreview(url: url).id(url)
                     trailing
                     if expandable {
-                        Chevron(open: open).foregroundStyle(.tertiary)
+                        Button(action: toggleDetails) { Chevron(open: open) }
+                            .buttonStyle(.plain).help("Show tool output")
                     }
                 }
-                .contentShape(Rectangle())
+            } else {
+                Button(action: toggleDetails) {
+                    HStack(spacing: 8) {
+                        icon
+                        if let use = ConnectorUse(call, itemID: "") {
+                            ConnectorIcon(id: use.id)
+                            Text(use.name).font(.system(size: 12, weight: .semibold)).help(call.name)
+                        } else {
+                            Text(call.name).font(.system(size: 12, weight: .semibold))
+                        }
+                        Text(call.summary).font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle)
+                        Spacer(minLength: 0)
+                        trailing
+                        if expandable {
+                            Chevron(open: open).foregroundStyle(.tertiary)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
             if pending, let ask { approval(ask) }
             if let tile = wallTile, Store.shared.findTile(tile) != nil {
                 HStack {
@@ -1689,7 +1752,12 @@ struct ToolRow: View {
         .animation(Motion.when(Motion.ease(0.22)), value: pending)
     }
 
-    private var expandable: Bool { call.result != nil || (call.diffs != nil && call.status != .failed) }
+    private func toggleDetails() {
+        guard expandable else { return }
+        withAnimation(Motion.when(.spring(duration: 0.3, bounce: 0))) { open.toggle() }
+    }
+
+    private var expandable: Bool { call.result?.isEmpty == false || (call.diffs != nil && call.status != .failed) }
 
     @ViewBuilder private var trailing: some View {
         if pending {

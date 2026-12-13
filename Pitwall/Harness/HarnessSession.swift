@@ -41,12 +41,24 @@ struct ToolCall: Equatable {
     var summary: String
     var detail: String?
     var result: String?
+    /// Preserve the original path separately from the short transcript label.
+    var readPath: String?
+    var namespace: String?
     var status: Status = .running
     var startedAt = Date()
     /// Set when this call started a subagent.
     var sub: Subagent?
     /// What an edit changed, file by file.
     var diffs: [FileDiff]?
+
+    func imageURL(cwd: String?) -> URL? {
+        guard status == .done, name == "Read", let readPath, !readPath.isEmpty,
+              Attachments.isImage(readPath) else { return nil }
+        let path = (readPath as NSString).expandingTildeInPath
+        if path.hasPrefix("/") { return URL(fileURLWithPath: path, isDirectory: false) }
+        guard let cwd, cwd.hasPrefix("/") else { return nil }
+        return URL(fileURLWithPath: cwd, isDirectory: true).appendingPathComponent(path, isDirectory: false).standardizedFileURL
+    }
 }
 
 /// A tool waiting for the user's yes or no.
@@ -201,6 +213,7 @@ final class HarnessSession: ObservableObject, Identifiable {
     @Published var lastError: String?
     /// When the current turn began, and output tokens so far in it.
     @Published var turnStartedAt: Date?
+    private(set) var turnEffort: String?
     @Published var turnTokens = 0
     /// `!` commands run from the composer whose output hasn't gone to the agent yet.
     @Published private(set) var shellRuns: [ShellRun] = []
@@ -387,7 +400,7 @@ final class HarnessSession: ObservableObject, Identifiable {
         shellRuns.removeAll { $0.id == id }
     }
 
-    func send(_ text: String) {
+    func send(_ text: String, via channel: String? = nil) {
         let typed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let done = shellRuns.filter { !$0.running }
         guard !typed.isEmpty || !done.isEmpty else { return }
@@ -395,6 +408,7 @@ final class HarnessSession: ObservableObject, Identifiable {
             append(ChatItem(id: "cap-\(items.count)", kind: .notice("This chat has used its \(Self.tokens(cap)) token cap, so Pitwall didn't send that. Raise the cap under Limits in the loadout to keep going.", isError: true)))
             return
         }
+        if record?.remoteChannel != channel { updateRecord { $0.remoteChannel = channel } }
         // Finished `!` commands go first, as Claude Code sends them; running ones wait.
         shellRuns.removeAll { !$0.running }
         let t = (done.map(\.context) + (typed.isEmpty ? [] : [typed])).joined(separator: "\n\n")
@@ -525,7 +539,48 @@ final class HarnessSession: ObservableObject, Identifiable {
 
     // MARK: Used by engines
 
+    @Published private(set) var connectors: [ConnectorUse] = []
+    @Published var revealTool: String?
+    private var activeCalls: [String: ConnectorUse] = [:]
+    private var recentCalls: [ConnectorUse] = []
+
+    private func track(_ item: ChatItem) {
+        if case .user = item.kind, item.parent == nil, state != .working { clearConnectors() }
+        guard case .tool(let tool) = item.kind else { return }
+        if tool.status == .running {
+            guard let use = ConnectorUse(tool, itemID: item.parent ?? item.id) else { return }
+            activeCalls[item.id] = use
+            recentCalls.removeAll { $0.id == use.id }
+            recentCalls.insert(use, at: 0)
+            refreshConnectors()
+        } else if let use = activeCalls.removeValue(forKey: item.id) {
+            if let other = activeCalls.values.first(where: { $0.id == use.id }) {
+                if let index = recentCalls.firstIndex(of: use) { recentCalls[index] = other }
+                refreshConnectors()
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak self] in
+                guard let self, !self.activeCalls.values.contains(where: { $0.id == use.id }) else { return }
+                self.recentCalls.removeAll { $0 == use }
+                self.refreshConnectors()
+            }
+        }
+    }
+
+    private func refreshConnectors() {
+        guard connectors != recentCalls else { return }
+        connectors = recentCalls
+        HarnessSessions.shared.objectWillChange.send()
+    }
+
+    private func clearConnectors() {
+        activeCalls.removeAll()
+        recentCalls.removeAll()
+        refreshConnectors()
+    }
+
     func append(_ item: ChatItem) {
+        track(item)
         if let i = index[item.id] { items[i] = item; return }
         index[item.id] = items.count
         items.append(item)
@@ -534,6 +589,7 @@ final class HarnessSession: ObservableObject, Identifiable {
     func update(_ id: String, _ change: (inout ChatItem) -> Void) {
         guard let i = index[id] else { return }
         change(&items[i])
+        track(items[i])
     }
 
     func item(_ id: String) -> ChatItem? { index[id].map { items[$0] } }
@@ -560,8 +616,9 @@ final class HarnessSession: ObservableObject, Identifiable {
     }
 
     /// Called by engines when a user message reaches the engine.
-    func beginTurn() {
+    func beginTurn(effort: String? = nil) {
         guard state != .working && state != .waiting else { return }
+        turnEffort = effort ?? chosenEffort ?? engine.models.first { $0.id == (chosenModel ?? model) }?.defaultEffort
         turnStartedAt = Date()
         turnTokens = 0
     }
@@ -615,6 +672,8 @@ final class HarnessSession: ObservableObject, Identifiable {
         }
         state = s
         if s != .working && s != .waiting {
+            clearConnectors()
+            turnEffort = nil
             turnStartedAt = nil
             if restartPending { restartAfterTurn() }
         }

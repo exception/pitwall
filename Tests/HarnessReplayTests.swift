@@ -312,3 +312,75 @@ final class HarnessReplayTests: XCTestCase {
         XCTAssertEqual(MessageText.blocks("| a | b |"), [.prose("| a | b |")])
     }
 }
+
+extension HarnessReplayTests {
+    func testReviewerIsOptInAndSandboxRemainsOn() throws {
+        for mode in ["untrusted", "on-request", "auto_review", "read-only", "unknown"] {
+            let reviewer = mode == "auto_review" ? "auto_review" : "user"
+            XCTAssertEqual(CodexEngine.policy(mode)["approvalsReviewer"] as? String, reviewer)
+            let turn = CodexEngine.turnPolicy(mode)
+            XCTAssertEqual(turn["approvalsReviewer"] as? String, reviewer)
+            let sandbox = try XCTUnwrap(turn["sandboxPolicy"] as? [String: Any])
+            XCTAssertEqual(sandbox["type"] as? String, mode == "read-only" ? "readOnly" : "workspaceWrite")
+            if mode == "auto_review" {
+                XCTAssertEqual(turn["approvalPolicy"] as? String, "on-request")
+                XCTAssertEqual(sandbox["networkAccess"] as? Bool, false)
+            }
+        }
+    }
+
+    func testConcurrentConnectors() throws {
+        let s = session(CodexEngine())
+        s.setState(.working)
+        for (index, name) in ["mcp__claude-in-chrome__navigate", "mcp__linear__list_issues",
+                              "mcp__linear__search_issues", "Shell", "mcp__pitwall__open"].enumerated() {
+            s.append(ChatItem(id: String(index), kind: .tool(ToolCall(name: name, summary: "Notion"))))
+        }
+        XCTAssertEqual(s.connectors.map(\.name), ["Linear", "Chrome"])
+        XCTAssertEqual(s.connectors.first?.action, "Searching issues")
+        XCTAssertEqual(s.connectors.first?.itemID, "2")
+        s.setState(.done)
+        XCTAssertTrue(s.connectors.isEmpty)
+        let dynamic = try XCTUnwrap(CodexEngine.toolCall(["type": "dynamicToolCall", "namespace": "notion", "tool": "get_page"]))
+        XCTAssertEqual(ConnectorUse(dynamic, itemID: "d")?.name, "Notion")
+    }
+
+    @MainActor func testLongEffortPickerAndTimer() {
+        let choices = ["Low", "Medium", "High", "Extra high", "Max", "Ultra", "Persistent"]
+            .map { EngineOption(id: $0, label: $0, detail: "") }
+        XCTAssertFalse(ModelPicker.fits(choices, width: 308))
+        XCTAssertTrue(ModelPicker.fits(Array(choices.prefix(3)), width: 308))
+        XCTAssertEqual(ChatPane.prettyModel("gpt-6.3-astra"), "GPT-6.3 Astra")
+        XCTAssertEqual(ElapsedText.format(39200), "10h 53m 20s")
+    }
+
+    func testPersistentTurnResumesWithOriginalClock() {
+        let engine = CodexEngine()
+        let s = session(engine)
+        engine.ingest(tag: "i", json: ["method": "turn/start", "params": ["effort": "persistent"]], session: s)
+        engine.ingest(tag: "o", json: ["method": "turn/started", "params": ["turn": ["id": "turn", "startedAt": 1700000000.0]]], session: s)
+        XCTAssertEqual(s.turnEffort, "persistent")
+        XCTAssertEqual(s.turnStartedAt, Date(timeIntervalSince1970: 1700000000))
+        s.setState(.done)
+        XCTAssertNil(s.turnEffort)
+    }
+}
+
+extension HarnessReplayTests {
+    func testImageReadPreviewsOnlyCompletedImages() throws {
+        let path = "/tmp/first folder/screen.png"
+        var call = try XCTUnwrap(CodexEngine.toolCall(["type": "imageView", "path": path]))
+        XCTAssertEqual(call.summary, "screen.png")
+        XCTAssertNil(call.imageURL(cwd: nil))
+        call.status = .done
+        XCTAssertEqual(call.imageURL(cwd: nil)?.path, path)
+        call.readPath = "relative/screen.JPG"
+        XCTAssertNil(call.imageURL(cwd: nil))
+        XCTAssertEqual(call.imageURL(cwd: "/tmp/project")?.path, "/tmp/project/relative/screen.JPG")
+        call.status = .denied
+        XCTAssertNil(call.imageURL(cwd: "/tmp/project"))
+        call.status = .done
+        call.readPath = "/tmp/script.swift"
+        XCTAssertNil(call.imageURL(cwd: nil))
+    }
+}
