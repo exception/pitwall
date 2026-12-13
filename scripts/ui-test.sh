@@ -448,6 +448,12 @@ PITWALL_FAKE_ARGV_LOG=$PWD/$OUT/argv.log exec python3 $PWD/scripts/fake-engine.p
   check "wall agent's result came back to the chat" 'grep -q "Pitwall message from .*Printed wall-done" $PITWALL_HOME/chats/$ID.log'
   $H ui snapshot $PWD/$OUT/harness-delegation.png >/dev/null
 
+  # 2c. Starring a chat lists it under Favorites; its wall agent nests under it.
+  local STAR=$($H ui favorite $ID); sleep 2
+  check "starring a chat saves it ($STAR)" '[[ $STAR == true ]] && grep -q "\"favorite\" *: *true" $PITWALL_HOME/boards/$BID.json'
+  sleep 1
+  $H ui snapshot $PWD/$OUT/harness-sidebar.png >/dev/null
+
   # 3. Codex asks before a command; Allow sends "accept".
   echo $FIX/codex/05_approvals_command_filechange.jsonl > $FAKE/codex.fixture
   ID=$($H ui chat "--agent codex Run touch cx_accept.txt")

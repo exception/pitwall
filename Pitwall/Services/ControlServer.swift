@@ -501,6 +501,12 @@ final class ControlServer {
                 else { return fail("no such chat") }
                 model.deleteChat(id)
                 return ok(.string(model.harness.selectedSessionID ?? ""))
+            case "favorite":
+                // Tests: star or unstar a chat (the open one, or an id), like its sidebar star.
+                guard let id = text.isEmpty ? model.harness.selectedSessionID : text, model.harness.session(id) != nil
+                else { return fail("no such chat") }
+                model.toggleFavorite(id)
+                return ok(.bool(model.harness.session(id)?.favorite == true))
             case "chatdraft":
                 guard let r = model.selectedSession?.record else { return fail("no harness session") }
                 return ok(.string(r.draft ?? ""))

@@ -18,6 +18,9 @@ struct HarnessData: Codable, Equatable {
     var selectedSessionID: String?
     /// The workspace's loadout defaults for its agents.
     var defaults: LoadoutFields?
+    /// Sidebar sections ("favorites", "recent", "agents") and chats whose
+    /// wall agents are folded away.
+    var collapsed: [String]?
 }
 
 /// A persistent persona that owns sessions and the loadout they inherit.
@@ -82,6 +85,8 @@ struct HarnessSessionRecord: Codable, Identifiable, Equatable {
     var fromTile: String?
     /// Text typed in the composer but not sent yet.
     var draft: String?
+    /// Starred: listed under Favorites in the sidebar.
+    var favorite: Bool?
 
     var displayTitle: String { (title?.isEmpty == false ? title : nil) ?? "New chat" }
 }

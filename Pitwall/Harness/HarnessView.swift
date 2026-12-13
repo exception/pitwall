@@ -162,6 +162,22 @@ extension AppModel {
         }
     }
 
+    func toggleFavorite(_ id: String) {
+        store.update(boardID) { b in
+            guard let i = b.harness?.sessions.firstIndex(where: { $0.id == id }) else { return }
+            b.harness!.sessions[i].favorite = b.harness!.sessions[i].favorite == true ? nil : true
+        }
+    }
+
+    /// Folds a sidebar section, or a chat's wall agents, away (or back).
+    func toggleCollapsed(_ key: String) {
+        store.update(boardID) { b in
+            var c = Set(b.harness?.collapsed ?? [])
+            if c.contains(key) { c.remove(key) } else { c.insert(key) }
+            b.harness?.collapsed = c.isEmpty ? nil : c.sorted()
+        }
+    }
+
     func selectSession(_ id: String) {
         store.update(boardID) { b in
             b.harness?.selectedSessionID = id
@@ -325,12 +341,27 @@ struct HarnessSidebar: View {
     @State private var addingAgent = false
     @State private var deleting: HarnessSessionRecord?
     @State private var pickingWorkspace = false
+    @State private var hoverRow: String?
     @Namespace private var rows
 
     var body: some View {
         let h = model.harness
         let needs = h.sessions.filter { $0.needsYou == true || $0.state == .waiting }
         let needIDs = Set(needs.map(\.id))
+        let collapsed = Set(h.collapsed ?? [])
+        // Wall agents each chat started, and the ones of those waiting on the user.
+        let chatIDs = Set(h.sessions.map(\.id))
+        let started = Dictionary(grouping: model.store.boards.flatMap(\.tiles).filter {
+            $0.kind == .agent && $0.delegatedBy.map(chatIDs.contains) == true
+        }, by: { $0.delegatedBy! })
+        let waitingTiles = h.sessions.flatMap { started[$0.id] ?? [] }.filter { $0.state == .waiting }
+        let favorites = h.sessions.filter { $0.favorite == true }.sorted { $0.lastActiveAt > $1.lastActiveAt }
+        // Across agents, minus what's already listed above. With one agent its
+        // own list is already the recent one.
+        let recent = h.agents.count > 1
+            ? Array(h.sessions.filter { $0.favorite != true && !needIDs.contains($0.id) }
+                .sorted { $0.lastActiveAt > $1.lastActiveAt }.prefix(4))
+            : []
         VStack(alignment: .leading, spacing: 12) {
             Color.clear.frame(height: 30) // traffic lights and the mode switch
             workspaceMenu
@@ -362,12 +393,28 @@ struct HarnessSidebar: View {
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
-                    if !needs.isEmpty {
-                        header("Needs you", count: needs.count)
-                        ForEach(needs) { r in row(r, agent: h.agent(r.agentID), selected: h.selectedSessionID == r.id) }
+                    if !needs.isEmpty || !waitingTiles.isEmpty {
+                        header("Needs you", count: needs.count + waitingTiles.count)
+                        ForEach(needs) { r in row(r, agent: h.agent(r.agentID), selected: h.selectedSessionID == r.id, avatar: true, matched: true) }
+                        ForEach(waitingTiles) { t in wallRow(t, from: t.delegatedBy.flatMap { h.session($0) }) }
                         Spacer().frame(height: 10)
                     }
-                    ForEach(h.agents) { a in
+                    if !favorites.isEmpty {
+                        section("favorites", "Favorites", count: favorites.count, collapsed: collapsed)
+                        if !collapsed.contains("favorites") {
+                            ForEach(favorites) { r in row(r, agent: h.agent(r.agentID), selected: h.selectedSessionID == r.id, avatar: true) }
+                        }
+                        Spacer().frame(height: 10)
+                    }
+                    if !recent.isEmpty {
+                        section("recent", "Recent", count: nil, collapsed: collapsed)
+                        if !collapsed.contains("recent") {
+                            ForEach(recent) { r in row(r, agent: h.agent(r.agentID), selected: h.selectedSessionID == r.id, avatar: true) }
+                        }
+                        Spacer().frame(height: 10)
+                    }
+                    section("agents", "Agents", count: nil, collapsed: collapsed)
+                    if !collapsed.contains("agents") { ForEach(h.agents) { a in
                         let lifted = dragAgent == a.id
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 8) {
@@ -406,7 +453,13 @@ struct HarnessSidebar: View {
                                 .onEnded { _ in withAnimation(Motion.when(.snappy)) { dragAgent = nil } }
                                 .exclusively(before: TapGesture().onEnded { model.editingAgentID = a.id }))
                             // A chat that needs you moves up to Needs you, and back when it's handled.
-                            ForEach(h.sessions(of: a.id).filter { !needIDs.contains($0.id) }) { r in row(r, agent: a, selected: h.selectedSessionID == r.id) }
+                            ForEach(h.sessions(of: a.id).filter { !needIDs.contains($0.id) }) { r in
+                                let kids = started[r.id] ?? []
+                                row(r, agent: a, selected: h.selectedSessionID == r.id, matched: true, children: kids.count, folded: collapsed.contains(r.id))
+                                if !collapsed.contains(r.id) {
+                                    ForEach(Array(kids.enumerated()), id: \.element.id) { i, t in childRow(t, last: i == kids.count - 1) }
+                                }
+                            }
                             if h.sessions(of: a.id).isEmpty {
                                 Text("No chats yet").font(.system(size: 12)).foregroundStyle(.tertiary).padding(.horizontal, 38).padding(.vertical, 4)
                             }
@@ -420,7 +473,7 @@ struct HarnessSidebar: View {
                         .scaleEffect(lifted ? 1.02 : 1, anchor: .center)
                         .offset(y: lifted ? dragY - dragGrab - (agentFrames[a.id]?.minY ?? 0) : 0)
                         .zIndex(lifted ? 1 : 0)
-                    }
+                    } }
                 }
                 .coordinateSpace(name: "agents")
                 .onPreferenceChange(AgentFrames.self) { agentFrames = $0 }
@@ -430,6 +483,7 @@ struct HarnessSidebar: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 12)
         .animation(Motion.when(.spring(duration: 0.3, bounce: 0.12)), value: needIDs)
+        .animation(Motion.when(.snappy), value: collapsed)
         .frame(width: 264)
         .frame(maxHeight: .infinity, alignment: .top)
         .modifier(DeleteChatAlert(chat: $deleting, model: model))
@@ -510,12 +564,13 @@ struct HarnessSidebar: View {
 
     private func header(_ title: String, count: Int) -> some View {
         HStack {
-            Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+            Text(title.uppercased()).font(.system(size: 10.5, weight: .semibold)).kerning(0.6).foregroundStyle(.secondary)
+            Spacer()
             Text("\(count)").font(.system(size: 10, weight: .bold)).contentTransition(.numericText(value: Double(count)))
                 .padding(.horizontal, 5).padding(.vertical, 1)
                 .background(Capsule().fill(Color(ns: Theme.amber).opacity(0.25))).foregroundStyle(Color(ns: Theme.amberText))
         }
-        .padding(.horizontal, 10).padding(.bottom, 2)
+        .padding(.leading, 23).padding(.trailing, 10).padding(.top, 2).padding(.bottom, 3)
     }
 
     private func action(_ icon: String, _ title: String, key: String, _ run: @escaping () -> Void) -> some View {
@@ -532,42 +587,172 @@ struct HarnessSidebar: View {
         .buttonStyle(.plain)
     }
 
-    private func row(_ r: HarnessSessionRecord, agent: HarnessAgent?, selected: Bool) -> some View {
-        Button { model.selectSession(r.id) } label: {
-            HStack(spacing: 8) {
-                Group {
-                    if r.state == .working || r.state == .waiting {
-                        ActivityGlyph(phase: r.state == .waiting ? .waiting : .thinking, tint: Color(ns: Theme.color(for: r.state)))
-                            .frame(width: 11, height: 11)
-                    } else {
-                        Circle().fill(Color(ns: Theme.color(for: r.state))).frame(width: 7, height: 7)
-                            .opacity(r.state == .idle ? 0.6 : 1)
-                    }
-                }
-                .frame(width: 11)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(r.displayTitle).font(.system(size: 13, weight: selected ? .semibold : .regular)).lineLimit(1)
-                    if let p = r.preview, !p.isEmpty {
-                        Text(p).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                }
-                Spacer(minLength: 4)
-                Text(r.lastActiveAt.elapsedShort).font(.system(size: 11)).foregroundStyle(.tertiary)
+    /// A sidebar section's title; click it to fold the section away.
+    private func section(_ key: String, _ title: String, count: Int?, collapsed: Set<String>) -> some View {
+        let folded = collapsed.contains(key)
+        return Button { model.toggleCollapsed(key) } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
+                    .rotationEffect(.degrees(folded ? -90 : 0))
+                Text(title.uppercased()).font(.system(size: 10.5, weight: .semibold)).kerning(0.6)
+                Spacer()
+                if let count { Text("\(count)").font(.system(size: 11)).monospacedDigit() }
             }
-            .padding(.leading, 14).padding(.trailing, 10).padding(.vertical, 5)
-            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(selected ? Color.primary.opacity(0.08) : .clear))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 10).padding(.top, 2).padding(.bottom, 3)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .matchedGeometryEffect(id: r.id, in: rows)
-        .accessibilityLabel("\(r.displayTitle), \(r.state.label)")
+        .accessibilityLabel("\(title), \(folded ? "collapsed" : "expanded")")
+    }
+
+    /// A chat. Under its agent it's indented; elsewhere (Needs you, Favorites,
+    /// Recent) it carries its agent's avatar. `children` wall agents fold under it.
+    private func row(_ r: HarnessSessionRecord, agent: HarnessAgent?, selected: Bool, avatar: Bool = false,
+                     matched: Bool = false, children: Int = 0, folded: Bool = false) -> some View {
+        let hovered = hoverRow == r.id
+        let fav = r.favorite == true
+        return HStack(spacing: 6) {
+            Button { model.selectSession(r.id) } label: {
+                HStack(spacing: 8) {
+                    if avatar {
+                        AgentAvatar(agent: agent, size: 22)
+                            .overlay(alignment: .bottomTrailing) { stateMark(r.state).offset(x: 3, y: 3) }
+                    } else {
+                        stateMark(r.state).frame(width: 11)
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(r.displayTitle).font(.system(size: 13, weight: selected ? .semibold : .regular)).lineLimit(1)
+                        if let sub = avatar ? agent?.name : r.preview, !sub.isEmpty {
+                            Text(sub).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    if !hovered && !fav && children == 0 {
+                        Text(r.lastActiveAt.elapsedShort).font(.system(size: 11)).foregroundStyle(.tertiary)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if children > 0 {
+                Button { model.toggleCollapsed(r.id) } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "chevron.down").font(.system(size: 7, weight: .bold)).rotationEffect(.degrees(folded ? -90 : 0))
+                        Text(children == 1 ? "1 agent" : "\(children) agents").font(.system(size: 11))
+                    }
+                    .foregroundStyle(.secondary).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(folded ? "Show the wall agents this chat started" : "Hide the wall agents this chat started")
+            }
+            if fav || hovered {
+                Button { model.toggleFavorite(r.id) } label: {
+                    Image(systemName: fav ? "star.fill" : "star").font(.system(size: 11))
+                        .foregroundStyle(fav ? Color(ns: Theme.amber) : Color.secondary)
+                }
+                .buttonStyle(.plain)
+                .help(fav ? "Remove from Favorites" : "Add to Favorites")
+            }
+        }
+        .padding(.leading, avatar ? 8 : 14).padding(.trailing, 10).padding(.vertical, avatar ? 4 : 5)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(selected ? Color.primary.opacity(0.08) : .clear))
+        .contentShape(Rectangle())
+        .onHover { hoverRow = $0 ? r.id : (hoverRow == r.id ? nil : hoverRow) }
+        .modifier(MatchedRow(id: r.id, ns: rows, on: matched))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(r.displayTitle), \(r.state.label)\(fav ? ", favorite" : "")\(children > 0 ? ", \(children) wall agents" : "")")
         .contextMenu {
+            Button(fav ? "Remove from Favorites" : "Add to Favorites") { model.toggleFavorite(r.id) }
+            Divider()
             Button("Delete Chat…", role: .destructive) { deleting = r }
         }
     }
+
+    @ViewBuilder private func stateMark(_ s: AgentState) -> some View {
+        if s == .working || s == .waiting {
+            ActivityGlyph(phase: s == .waiting ? .waiting : .thinking, tint: Color(ns: Theme.color(for: s)))
+                .frame(width: 11, height: 11)
+        } else {
+            Circle().fill(Color(ns: Theme.color(for: s))).frame(width: 7, height: 7)
+                .opacity(s == .idle ? 0.6 : 1)
+        }
+    }
+
+    /// A wall agent a chat started, nested under that chat.
+    private func childRow(_ t: Tile, last: Bool) -> some View {
+        Button { model.showOnWall(t.id) } label: {
+            HStack(spacing: 8) {
+                TreeElbow(last: last).stroke(Color.primary.opacity(0.18), lineWidth: 1).frame(width: 12)
+                stateMark(t.state).frame(width: 11)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(t.displayName).font(.system(size: 12.5)).lineLimit(1)
+                    if let m = t.statusMessage, !m.isEmpty {
+                        Text(m).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "arrow.up.forward").font(.system(size: 9)).foregroundStyle(.tertiary)
+            }
+            .padding(.leading, 18).padding(.trailing, 10).padding(.vertical, 3)
+            .frame(minHeight: 26)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Show on wall")
+        .accessibilityLabel("Wall agent \(t.displayName), \(t.state.label)")
+        .contextMenu { Button("Show on Wall") { model.showOnWall(t.id) } }
+    }
+
+    /// A wall agent waiting on the user, in Needs you.
+    private func wallRow(_ t: Tile, from chat: HarnessSessionRecord?) -> some View {
+        Button { model.showOnWall(t.id) } label: {
+            HStack(spacing: 8) {
+                RoundedRectangle(cornerRadius: 22 * 0.3, style: .continuous).fill(Color.primary.opacity(0.08))
+                    .frame(width: 22, height: 22)
+                    .overlay(Image(systemName: "rectangle.on.rectangle.angled").font(.system(size: 10)).foregroundStyle(.secondary))
+                    .overlay(alignment: .bottomTrailing) { stateMark(t.state).offset(x: 3, y: 3) }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(t.displayName).font(.system(size: 13)).lineLimit(1)
+                    Text(chat.map { "On the wall · from \($0.displayTitle)" } ?? "On the wall")
+                        .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "arrow.up.forward").font(.system(size: 9)).foregroundStyle(.tertiary)
+            }
+            .padding(.leading, 8).padding(.trailing, 10).padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Show on wall")
+        .accessibilityLabel("Wall agent \(t.displayName) needs you")
+    }
 }
 
-/// Asks before a chat goes; it can't be brought back.
+/// Only rows that move between Needs you and their agent glide; the copies
+/// in Favorites and Recent would fight them for the same id.
+private struct MatchedRow: ViewModifier {
+    let id: String
+    let ns: Namespace.ID
+    let on: Bool
+    func body(content: Content) -> some View {
+        if on { content.matchedGeometryEffect(id: id, in: ns) } else { content }
+    }
+}
+
+/// The line from a chat down to one of its wall agents.
+private struct TreeElbow: Shape {
+    let last: Bool
+    func path(in r: CGRect) -> Path {
+        var p = Path()
+        p.move(to: CGPoint(x: r.minX + 1, y: r.minY))
+        p.addLine(to: CGPoint(x: r.minX + 1, y: last ? r.midY : r.maxY))
+        p.move(to: CGPoint(x: r.minX + 1, y: r.midY))
+        p.addLine(to: CGPoint(x: r.maxX, y: r.midY))
+        return p
+    }
+}
+
 private struct AgentFrames: PreferenceKey {
     static var defaultValue: [String: CGRect] = [:]
     static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
