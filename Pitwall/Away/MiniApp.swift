@@ -125,6 +125,13 @@ final class MiniApp: ObservableObject {
         case ("GET", "/api/chat"):
             guard let id = req.query["id"] else { return .status(400, "id") }
             return .json(api.chat(id))
+        case ("GET", "/api/sent"):
+            guard let p = req.query["id"].flatMap(PhoneSends.shared.find) else { return .status(404, "Not found") }
+            return .json(api.phone(p))
+        case ("GET", "/api/sentfile"):
+            guard let id = req.query["id"], let i = req.query["i"].flatMap(Int.init),
+                  let u = PhoneSends.shared.fileURL(id, i), let d = try? Data(contentsOf: u) else { return .status(404, "Not found") }
+            return .file(d, type: Self.mime(u.pathExtension))
         case ("GET", "/api/peek"):
             return .json(["text": api.peek(req.query["tile"] ?? "")])
         case ("GET", "/api/wait"):
@@ -145,6 +152,20 @@ final class MiniApp: ObservableObject {
                 return .json(["error": "\(error)"], status: 400)
             }
         default: return .status(404, "Not found")
+        }
+    }
+
+    static func mime(_ ext: String) -> String {
+        switch ext.lowercased() {
+        case "html", "htm": return "text/html; charset=utf-8"
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "gif": return "image/gif"
+        case "webp": return "image/webp"
+        case "heic": return "image/heic"
+        case "pdf": return "application/pdf"
+        case "txt", "md", "log", "csv", "json": return "text/plain; charset=utf-8"
+        default: return "application/octet-stream"
         }
     }
 

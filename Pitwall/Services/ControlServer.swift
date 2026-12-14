@@ -1105,6 +1105,28 @@ final class ControlServer {
             }
             return ok(.array(starter + list + peers))
 
+        case "phone.send":
+            // An agent (or the CLI) sends a message and files to the user's phone.
+            var name = "Pitwall", context: String?
+            if let chat {
+                name = chat.agent?.name ?? "Harness agent"
+                context = chat.board.name + " · " + chat.chat.displayTitle
+            } else if let f = from, let (b, t) = store.findTile(f) {
+                name = t.displayName
+                context = b.name
+            }
+            let paths = (args["files"] ?? "").split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+            switch PhoneSends.shared.send(from: from ?? "", fromName: name, context: context, chatID: chat?.chat.id,
+                                          title: args["title"], text: args["text"] ?? "", paths: paths, cwd: args["cwd"]) {
+            case .failure(let e): return fail(e.message)
+            case .success(let p):
+                if chat == nil, let f = from, store.findTile(f) != nil {
+                    ctl.model?.toast(.init(kind: .info, title: "\(name) sent to your phone", body: p.title ?? String(p.text.prefix(120)), tileID: f))
+                }
+                let files = p.files.isEmpty ? "" : " with \(p.files.count) file\(p.files.count == 1 ? "" : "s")"
+                return ok(.string("Sending to the user's phone on Telegram\(files) (\(p.id)). It shows highlighted in Pitwall too; don't repeat it in your reply."))
+            }
+
         case "link.send":
             guard let from, let to = req.tileID else { return fail("tile_id required") }
             switch ctl.sendMessage(from: from, to: to, text: args["text"] ?? "") {

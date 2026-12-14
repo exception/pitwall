@@ -611,6 +611,100 @@ scenario_tabs() {
 }
 
 # Signed Telegram launch data for user $1 with bot token $2 (what the Mini App sends).
+scenario_phone() {
+  echo "phone: agents send messages and files to Telegram, highlighted in the chat and the Mini App"
+  reset
+  local FAKE=$PWD/$OUT/fake-bin TG=18767 FILES=$PWD/$OUT/phone-files
+  mkdir -p $FAKE $PITWALL_HOME $FILES
+  print -r -- "#!/bin/zsh
+exec python3 $PWD/scripts/fake-engine.py \"\$(cat $FAKE/claude.fixture)\" \"\$@\"" > $FAKE/claude
+  chmod +x $FAKE/claude
+  python3 scripts/fake-telegram.py $TG >/dev/null 2>&1 & local TGPID=$!
+  print -r -- '{"telegram-bot":"123:test"}' > $PITWALL_HOME/secrets.json; chmod 600 $PITWALL_HOME/secrets.json
+  print -r -- '{"telegram":{"ownerID":"777","chatID":"777","botName":"fake_bot"},"slack":{}}' > $PITWALL_HOME/channels.json
+  defaults write dev.pitwall.app.isolated miniApp -bool true
+  # A real (small) PNG and an HTML report to send.
+  python3 - $FILES/lap-chart.png <<'PY'
+import struct, sys, zlib
+w, h = 240, 120
+rows = b"".join(b"\x00" + bytes(c for x in range(w) for c in ((40, 110, 230) if (x // 20 + y // 20) % 2 else (230, 240, 255))) for y in range(h))
+chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+open(sys.argv[1], "wb").write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+PY
+  print -r -- '<!doctype html><title>Lap report</title><h1>Lap report</h1><p>Best lap 1:42.3</p>' > $FILES/lap-report.html
+  export PITWALL_CLAUDE_BIN=$FAKE/claude PITWALL_TELEGRAM_API=http://127.0.0.1:$TG PITWALL_MINIAPP_DIR=$PWD/miniapp
+  start_app
+  $H ui mode harness >/dev/null
+  tglog() { curl -s http://127.0.0.1:$TG/_log; }
+
+  # 1. The CLI sends what the tool sends: the message, then the files as replies.
+  local OUTP=$($H phone "Best lap **1:42.3** on the new setup." --title "Setup B is faster" --file $FILES/lap-chart.png --file $FILES/lap-report.html)
+  local P=$(print -r -- "$OUTP" | grep -o 'p-[0-9a-f]\{8\}' | head -1)
+  check "send accepted ($P)" '[[ $P == p-* ]]'
+  sleep 3
+  local SENT=$(tglog | python3 -c "
+import json,sys
+log=json.load(sys.stdin)
+msg=[c for c in log if c['method']=='sendMessage' and 'Setup B is faster' in c['params'].get('text','')]
+ph=[c for c in log if c['method']=='sendPhoto']; doc=[c for c in log if c['method']=='sendDocument']
+ok = msg and '<b>Setup B is faster</b>' in msg[0]['params']['text'] and '<b>1:42.3</b>' in msg[0]['params']['text']
+ok = ok and ph and ph[0]['params']['photo']['file']=='lap-chart.png' and ph[0]['params']['photo']['size']>100
+ok = ok and doc and doc[0]['params']['document']['file']=='lap-report.html' and ph[0]['params']['reply_to_message_id']==doc[0]['params']['reply_to_message_id']
+print('yes' if ok else 'no')")
+  check "Telegram got the message (HTML), the chart as a photo and the report as a document" '[[ $SENT == yes ]]'
+  check "the send is marked delivered, with copies of its files" 'grep -q "\"status\":\"sent\"" $PITWALL_HOME/phone/sends.json && [[ -s $PITWALL_HOME/phone/$P/lap-report.html ]]'
+  check "a missing file is refused" '! $H phone "x" --file $FILES/nope.png 2>/dev/null'
+  check "an empty send is refused" '! $H phone "" 2>/dev/null'
+
+  # 2. From a chat's Pitwall MCP server: named after the chat's agent.
+  local ID=$($H ui newchat | tr -d '"'); sleep 1
+  local BID=$(cd "$PITWALL_HOME/boards" && ls -t | head -1 | sed 's/\.json$//')
+  local R=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"send_to_phone","arguments":{"text":"From the chat","files":["lap-chart.png"]}}}' \
+    | (HABS="$PWD/$H"; cd $FILES && env -u PITWALL_TILE_ID -u PITWALL_SOCKET PITWALL_CHAT_ID=$ID PITWALL_BOARD_ID=$BID "$HABS" mcp) | tail -1)
+  local P2=$(print -r -- "$R" | grep -o 'p-[0-9a-f]\{8\}' | head -1)
+  check "send_to_phone works from a chat, relative paths too ($P2)" '[[ $P2 == p-* ]]'
+  sleep 2
+  check "the message names the chat's agent and workspace" 'tglog | python3 -c "import json,sys; sys.exit(0 if any(c[\"params\"].get(\"text\",\"\").startswith(\"📲 <b>Claude</b> · \") for c in json.load(sys.stdin)) else 1)"'
+
+  # 3. A chat whose agent called send_to_phone shows it as a highlighted card.
+  python3 - $FAKE/phone.jsonl "$P" <<'PY'
+import json, sys
+p = sys.argv[2]
+rows = [
+  {"dir": "send", "msg": {"type": "user"}},
+  {"dir": "recv", "msg": {"type": "system", "subtype": "init", "session_id": "s-phone", "model": "claude-haiku-5-5"}},
+  {"dir": "recv", "msg": {"type": "assistant", "message": {"content": [{"type": "text", "text": "Setup B is faster; sending you the chart and the report."}]}}},
+  {"dir": "recv", "msg": {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_p1", "name": "mcp__pitwall__send_to_phone",
+     "input": {"title": "Setup B is faster", "text": "Best lap 1:42.3", "files": ["lap-chart.png", "lap-report.html"]}}]}}},
+  {"dir": "recv", "msg": {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_p1",
+     "content": [{"type": "text", "text": f"Sending to the user's phone on Telegram with 2 files ({p})."}]}]}}},
+  {"dir": "recv", "msg": {"type": "assistant", "message": {"content": [{"type": "text", "text": "Sent to your phone."}]}}},
+  {"dir": "recv", "msg": {"type": "result", "subtype": "success", "result": "Sent to your phone.", "duration_ms": 900}},
+]
+open(sys.argv[1], "w").write("\n".join(json.dumps(r) for r in rows) + "\n")
+PY
+  echo $FAKE/phone.jsonl > $FAKE/claude.fixture
+  local CH=$($H ui chat "--agent claude Compare the setups and send me the results"); sleep 1
+  wait_chat done 20
+  sleep 1
+  $H ui snapshot $PWD/$OUT/phone-card.png >/dev/null
+  check "the chat finished" '$H ui chatstate | grep -q "^done"'
+
+  # 4. The Mini App shows the card and serves the files, only to the paired owner.
+  local n=0; until [[ -s $PITWALL_HOME/run/miniapp.json ]] || (( ++n > 20 )); do sleep 0.25; done
+  local PORT=$(python3 -c "import json; print(json.load(open('$PITWALL_HOME/run/miniapp.json'))['port'])" 2>/dev/null)
+  local U=http://127.0.0.1:$PORT AUTH=$(initdata 777 123:test) STRANGER=$(initdata 999 123:test)
+  check "Mini App chat has the phone card" 'curl -s -H "X-Init-Data: $AUTH" "$U/api/chat?id=$CH" | grep -q "\"k\":\"phone\".*\"sent\":\"$P\"\|\"sent\":\"$P\".*\"k\":\"phone\""'
+  check "Mini App serves the HTML report" 'curl -s "$U/api/sentfile?id=$P&i=1&auth=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$AUTH")" | grep -q "Best lap 1:42.3"'
+  check "and not to a stranger" '[[ $(curl -s -o /dev/null -w "%{http_code}" -H "X-Init-Data: $STRANGER" "$U/api/sentfile?id=$P&i=1") == 401 ]]'
+  curl -s http://127.0.0.1:$TG/_log > $OUT/phone-telegram.json
+  defaults delete dev.pitwall.app.isolated miniApp 2>/dev/null
+  unset PITWALL_CLAUDE_BIN PITWALL_TELEGRAM_API PITWALL_MINIAPP_DIR
+  stop_app
+  kill $TGPID 2>/dev/null
+}
+
 initdata() { python3 - "$1" "$2" <<'PY'
 import hmac, hashlib, json, sys, time, urllib.parse
 user, token = sys.argv[1], sys.argv[2]
@@ -708,7 +802,7 @@ exec python3 $PWD/scripts/fake-engine.py \"\$(cat $FAKE/claude.fixture)\" \"\$@\
   kill $TGPID 2>/dev/null
 }
 
-if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal harness away miniapp tabs); fi
+if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal harness away miniapp phone tabs); fi
 for s in $scenarios; do scenario_$s; done
 reset
 echo; [[ $FAILED == 0 ]] && echo "All UI scenarios passed. Screenshots: $OUT/" || { echo "Some UI scenarios FAILED. See $OUT/"; exit 1; }

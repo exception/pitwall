@@ -60,6 +60,9 @@
     load: async () => { state = await call("GET", "/api/state"); API.connected = true; return state; },
     chat: (cid) => call("GET", "/api/chat?id=" + encodeURIComponent(cid)),
     peek: async (tid) => (await call("GET", "/api/peek?tile=" + encodeURIComponent(tid))).text,
+    sent: (id) => call("GET", "/api/sent?id=" + encodeURIComponent(id)),
+    // Images and the HTML viewer load straight from the Mac, so the signature rides in the URL.
+    fileURL: (id, i) => "/api/sentfile?" + new URLSearchParams({ id, i: String(i), auth }),
     send: (chat, text) => post("send", { chat, text }),
     newChat: (o) => post("new", o),
     answer: (ask, decision, answers) => post("answer", { ask, decision, answers }),
