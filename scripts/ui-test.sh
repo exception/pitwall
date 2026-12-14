@@ -448,8 +448,8 @@ PITWALL_FAKE_ARGV_LOG=$PWD/$OUT/argv.log exec python3 $PWD/scripts/fake-engine.p
   check "wall agent's result came back to the chat" 'grep -q "Pitwall message from .*Printed wall-done" $PITWALL_HOME/chats/$ID.log'
   $H ui snapshot $PWD/$OUT/harness-delegation.png >/dev/null
 
-  # 2b'. Two chats the user links see each other in list_links and message both
-  # ways; an unlinked chat still can't, and a chat can't link to a tile.
+  # 2b'. Chats of a workspace see each other in list_links and message both ways;
+  # pairing marks two as working together; a chat can't pair with a tile.
   local CA CB CC
   CA=$($H ui newchat | tr -d '"'); sleep 1; CB=$($H ui newchat | tr -d '"'); sleep 1; CC=$($H ui newchat | tr -d '"'); sleep 1
   check "three chats to link ($CA $CB $CC)" '[[ $CA == h-* && $CB == h-* && $CC == h-* && $CA != $CB ]]'
@@ -459,7 +459,6 @@ PITWALL_FAKE_ARGV_LOG=$PWD/$OUT/argv.log exec python3 $PWD/scripts/fake-engine.p
   # relation <chat> <peer>: what <chat>'s list_links says <peer> is (paired | workspace | absent).
   relation() { as_chat $1 list_links "{}" | python3 -c "import json,sys; r=json.loads(json.loads(sys.stdin.read())['result']['content'][0]['text']); print(next((x['relation'] for x in r if x['id']=='$2'), 'absent'))"; }
   check "chats in a workspace see each other before pairing ($(relation $CA $CB) $(relation $CB $CC))" '[[ $(relation $CA $CB) == workspace && $(relation $CC $CA) == workspace ]]'
-  check "unpaired chats can't message" 'as_chat $CA send_message "{\"tile_id\":\"$CB\",\"text\":\"hi\"}" | grep -q "isn.t paired"'
   check "a chat doesn't link to a tile" '! $H link $CA $TILE 2>/dev/null'
   $H link $CA $CB >/dev/null; sleep 1
   check "chat link saved" 'grep -q "\"chatLinks\"" $PITWALL_HOME/boards/$BID.json'
@@ -471,10 +470,11 @@ PITWALL_FAKE_ARGV_LOG=$PWD/$OUT/argv.log exec python3 $PWD/scripts/fake-engine.p
   sleep 2
   check "B got A's message" 'grep -q "Pitwall message from .*$CA.*ping-from-a" $PITWALL_HOME/chats/$CB.log'
   check "A got B's message" 'grep -q "Pitwall message from .*$CB.*pong-from-b" $PITWALL_HOME/chats/$CA.log'
-  check "unpaired C still can't" 'as_chat $CC send_message "{\"tile_id\":\"$CA\",\"text\":\"hi\"}" | grep -q "isn.t paired"'
+  check "unpaired C can message A too" 'as_chat $CC send_message "{\"tile_id\":\"$CA\",\"text\":\"hello-from-c\"}" | grep -q delivered'
   check "wall agent can't message another chat" 'mcp_call $TILE send_message "{\"tile_id\":\"$CB\",\"text\":\"hi\"}" | grep -q "Only tiles"'
   $H link $CA $CB --remove >/dev/null; sleep 0.5
-  check "unpaired again" 'as_chat $CA send_message "{\"tile_id\":\"$CB\",\"text\":\"hi\"}" | grep -q "isn.t paired"'
+  check "unpaired again" '[[ $(relation $CA $CB) == workspace ]]'
+  check "an unknown chat is refused" 'as_chat $CA send_message "{\"tile_id\":\"h-nope0000\",\"text\":\"hi\"}" | grep -q "isError\":true"'
 
   # 2c. Starring a chat lists it under Favorites; its wall agent nests under it.
   local STAR=$($H ui favorite $ID); sleep 2

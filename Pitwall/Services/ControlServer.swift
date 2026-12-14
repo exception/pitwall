@@ -1057,7 +1057,7 @@ final class ControlServer {
         case "link.list":
             if let chat {
                 // A chat's links: the tiles it started, and every other chat of its
-                // workspace ("paired" ones, which the user paired with it, can be messaged).
+                // workspace, which it can message ("paired": the user marked them as working together).
                 let started = store.delegated(by: chat.chat.id).map { t -> JSONValue in
                     guard case .object(var o) = describe(t) else { return describe(t) }
                     o["relation"] = .string("started")

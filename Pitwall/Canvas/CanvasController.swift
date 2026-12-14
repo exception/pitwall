@@ -1058,8 +1058,8 @@ final class CanvasController: NSObject {
     /// Delivers a message from one tile's agent to a linked (or portaled) tile's agent.
     @discardableResult
     func sendMessage(from: String, to: String, text: String) -> Result<Delivery, PortalError> {
-        // To a harness chat: from tiles it started, or from a chat the user
-        // linked to it; it reads it as a new message.
+        // To a harness chat: from another chat of its workspace, or a tile it
+        // started; it reads it as a new message.
         if let c = store.findChat(to) {
             if let err = Self.chatMessageRefusal(from: from, to: to, boards: store.boards) { return .failure(PortalError(err)) }
             guard let s = HarnessSessions.shared.session(to, boardID: c.board.id) else { return .failure(PortalError("That chat is gone.")) }
@@ -1133,17 +1133,13 @@ final class CanvasController: NSObject {
         return .success(.delivered)
     }
 
-    /// Why a message to harness chat `to` isn't allowed (nil = allowed): only
-    /// tiles that chat started, and chats the user linked to it, can message it.
+    /// Why a message to harness chat `to` isn't allowed (nil = allowed): the
+    /// other chats of its workspace, and tiles it started, can message it.
     static func chatMessageRefusal(from: String, to: String, boards: [Board]) -> String? {
         let chat = { (id: String) in boards.first { $0.harness?.session(id) != nil } }
         guard let tb = chat(to) else { return "No such chat." }
         if from == to { return "That's this chat." }
-        if let fb = chat(from) {
-            if fb.id == tb.id, tb.harness?.chatsLinked(from, to) == true { return nil }
-            if fb.id != tb.id { return "That chat is in another workspace." }
-            return "That chat isn't paired with yours. Ask the user to pair them (right-click a chat in the sidebar › Pair with Chat, or `pitwall link \(from) \(to)`)."
-        }
+        if let fb = chat(from) { return fb.id == tb.id ? nil : "That chat is in another workspace." }
         if boards.lazy.compactMap({ $0.tile(from) }).first?.delegatedBy == to { return nil }
         return "Only tiles that harness agent started can message it."
     }

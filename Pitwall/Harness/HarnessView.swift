@@ -689,7 +689,7 @@ struct HarnessSidebar: View {
                     Text(paired.count == 1 ? "Paired" : "Paired ×\(paired.count)").font(.system(size: 11))
                 }
                 .foregroundStyle(Color(ns: Theme.blue))
-                .help("Paired with " + names.joined(separator: ", ") + ". Paired chats' agents can message each other.")
+                .help("Paired with " + names.joined(separator: ", ") + ": these chats work together.")
                 .accessibilityLabel("Paired with " + names.joined(separator: ", "))
             }
             if children > 0 {
@@ -730,7 +730,7 @@ struct HarnessSidebar: View {
                             get: { on }, set: { _ in model.toggleChatLink(r.id, o.id) }))
                     }
                 }
-                .help("Paired chats' agents can message each other")
+                .help("Mark chats that work together; their agents see it in list_links")
             }
             Divider()
             Button("Delete Chat…", role: .destructive) { deleting = r }
