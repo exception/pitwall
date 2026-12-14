@@ -733,4 +733,13 @@ final class HarnessSessions: ObservableObject {
     }
 
     func forget(_ id: String) { live[id] = nil }
+
+    /// An engine kept only for its lists (models, efforts, permissions).
+    private static var catalogs: [EngineKind: ChatEngine] = [:]
+    static func engineCatalog(_ kind: EngineKind) -> ChatEngine {
+        if let e = catalogs[kind] { return e }
+        let e = engine(kind)
+        catalogs[kind] = e
+        return e
+    }
 }

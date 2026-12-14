@@ -62,6 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         launched = true
         control.start()
         AwayRelay.shared.start()
+        MiniApp.shared.sync()
         Scheduler.shared.start()
         // Codex's current models (new ones, and each model's efforts and speeds).
         CodexModels.shared.refresh()   // quietly nothing if Codex isn't installed
@@ -88,6 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         if Self.isTestHost || !launched { return }
         Windows.shared.save()
         Store.shared.saveNow()
+        MiniApp.shared.shutdown()
         control.stop()
     }
 

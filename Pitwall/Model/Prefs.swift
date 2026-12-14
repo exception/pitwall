@@ -59,6 +59,8 @@ final class Prefs: ObservableObject {
     @Published var awayUnansweredMinutes: Double { didSet { d.set(awayUnansweredMinutes, forKey: "awayUnansweredMinutes") } }
     /// "Finished" messages for chats and wall agents while away.
     @Published var awayDoneNotices: Bool { didSet { d.set(awayDoneNotices, forKey: "awayDoneNotices") } }
+    /// The Telegram Mini App (served through a Cloudflare quick tunnel).
+    @Published var miniApp: Bool { didSet { d.set(miniApp, forKey: "miniApp"); DispatchQueue.main.async { MiniApp.shared.sync() } } }
 
     // MARK: Terminal
     @Published var fontFamily: String { didSet { d.set(fontFamily, forKey: "fontFamily"); NotificationCenter.default.post(name: .pitwallTerminalConfig, object: nil) } }
@@ -97,6 +99,7 @@ final class Prefs: ObservableObject {
         awayIdleMinutes = d.object(forKey: "awayIdleMinutes") as? Double ?? 5
         awayUnansweredMinutes = d.object(forKey: "awayUnansweredMinutes") as? Double ?? 3
         awayDoneNotices = b("awayDoneNotices", true)
+        miniApp = b("miniApp", false)
     }
 
     /// Animations are on only if enabled here and macOS Reduce Motion is off.

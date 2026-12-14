@@ -582,7 +582,105 @@ scenario_tabs() {
   stop_app
 }
 
-if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal harness away tabs); fi
+# Signed Telegram launch data for user $1 with bot token $2 (what the Mini App sends).
+initdata() { python3 - "$1" "$2" <<'PY'
+import hmac, hashlib, json, sys, time, urllib.parse
+user, token = sys.argv[1], sys.argv[2]
+f = {"auth_date": str(int(time.time())), "query_id": "AAtest", "user": json.dumps({"id": int(user), "first_name": "Test"}, separators=(",", ":"))}
+check = "\n".join(f"{k}={f[k]}" for k in sorted(f))
+secret = hmac.new(b"WebAppData", token.encode(), hashlib.sha256).digest()
+f["hash"] = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+print(urllib.parse.urlencode(f, quote_via=urllib.parse.quote))
+PY
+}
+
+scenario_miniapp() {
+  echo "miniapp: the Telegram Mini App's API, signed by Telegram for the paired owner only"
+  reset
+  local FAKE=$PWD/$OUT/fake-bin FIX=$PWD/Tests/Fixtures/harness ID TG=18766
+  mkdir -p $FAKE $PITWALL_HOME
+  print -r -- "#!/bin/zsh
+exec python3 $PWD/scripts/fake-engine.py \"\$(cat $FAKE/claude.fixture)\" \"\$@\"" > $FAKE/claude
+  chmod +x $FAKE/claude
+  python3 scripts/fake-telegram.py $TG >/dev/null 2>&1 & local TGPID=$!
+  print -r -- '{"telegram-bot":"123:test"}' > $PITWALL_HOME/secrets.json; chmod 600 $PITWALL_HOME/secrets.json
+  print -r -- '{"telegram":{"ownerID":"777","chatID":"777","botName":"fake_bot"},"slack":{}}' > $PITWALL_HOME/channels.json
+  defaults write dev.pitwall.app.isolated miniApp -bool true
+  export PITWALL_CLAUDE_BIN=$FAKE/claude PITWALL_TELEGRAM_API=http://127.0.0.1:$TG PITWALL_MINIAPP_DIR=$PWD/miniapp
+  echo $FIX/claude/04_permissions_allow_deny_always.jsonl > $FAKE/claude.fixture
+  # MINIAPP_TUNNEL=1 also checks the real Cloudflare quick tunnel (needs cloudflared and the network).
+  [[ -n ${MINIAPP_TUNNEL:-} ]] && export PITWALL_MINIAPP_TUNNEL=1
+  start_app
+  $H ui mode harness >/dev/null
+  local n=0; until [[ -s $PITWALL_HOME/run/miniapp.json ]] || (( ++n > 20 )); do sleep 0.25; done
+  local PORT=$(python3 -c "import json; print(json.load(open('$PITWALL_HOME/run/miniapp.json'))['port'])" 2>/dev/null)
+  local U=http://127.0.0.1:$PORT AUTH=$(initdata 777 123:test) STRANGER=$(initdata 999 123:test) FORGED=$(initdata 777 456:other)
+  check "serves the app" 'curl -sf $U/ | grep -q "<title>Pitwall</title>"'
+  check "no files outside the app" '[[ $(curl -s -o /dev/null -w "%{http_code}" "$U/../../secrets.json") == 404 ]]'
+  check "no auth: refused" '[[ $(curl -s -o /dev/null -w "%{http_code}" $U/api/state) == 401 ]]'
+  check "a stranger: refused" '[[ $(curl -s -o /dev/null -w "%{http_code}" -H "X-Init-Data: $STRANGER" $U/api/state) == 401 ]]'
+  check "signed with another bot: refused" '[[ $(curl -s -o /dev/null -w "%{http_code}" -H "X-Init-Data: $FORGED" $U/api/state) == 401 ]]'
+  api() { curl -s -H "X-Init-Data: $AUTH" "$@"; }
+  ID=$($H ui chat "--agent claude Use the Bash tool to run exactly: touch p_allow.txt")
+  wait_chat waiting 20
+  local S=$(api $U/api/state)
+  check "owner sees workspaces and chats" 'print -r -- "$S" | python3 -c "import json,sys; s=json.load(sys.stdin); assert s[\"workspaces\"] and any(c[\"id\"]==\"$ID\" for c in s[\"chats\"])"'
+  local ASK=$(print -r -- "$S" | python3 -c "import json,sys; print(next(a['id'] for a in json.load(sys.stdin)['asks'] if a.get('chat')=='$ID'))" 2>/dev/null)
+  check "the approval is in Needs you" '[[ -n "$ASK" ]]'
+  check "the chat shows the ask in line" 'api "$U/api/chat?id=$ID" | grep -q "\"k\":\"ask\""'
+  longpoll() {  # $1 = base URL: a long poll must hold, then answer when something changes
+    zmodload zsh/datetime
+    local V=$(api "$1/api/wait?v=" | python3 -c "import json,sys; print(json.load(sys.stdin)['v'])")
+    ( sleep 1.5; api -X POST -H "Content-Type: application/json" -d "{\"chat\":\"$ID\"}" $U/api/favorite >/dev/null ) &
+    local T0=$EPOCHREALTIME V2=$(api --max-time 20 "$1/api/wait?v=$V" | python3 -c "import json,sys; print(json.load(sys.stdin)['v'])")
+    local DT=$(( EPOCHREALTIME - T0 ))
+    wait $!
+    [[ -n $V && -n $V2 && $V2 != $V ]] && (( DT > 1.2 && DT < 6 ))
+  }
+  check "long poll waits, then wakes on a change" 'longpoll $U'
+  api -X POST -H "Content-Type: application/json" -d "{\"ask\":\"$ASK\",\"decision\":\"allow\"}" $U/api/answer >/dev/null
+  wait_chat done 20
+  check "Allow from the app reached Claude" 'grep -q "\"behavior\":\"allow\"" $PITWALL_HOME/chats/$ID.log'
+  check "the chat notes it was answered from Telegram" 'api "$U/api/chat?id=$ID" | grep -q "from Telegram"'
+  api -X POST -H "Content-Type: application/json" -d "{\"chat\":\"$ID\",\"key\":\"model\",\"value\":\"haiku\"}" $U/api/option >/dev/null
+  check "model changed from the app" 'api $U/api/state | python3 -c "import json,sys; assert next(c for c in json.load(sys.stdin)[\"chats\"] if c[\"id\"]==\"$ID\")[\"model\"]==\"haiku\""'
+  api -X POST -H "Content-Type: application/json" -d "{\"chat\":\"$ID\",\"text\":\"hello from the mini app\"}" $U/api/send >/dev/null
+  sleep 2
+  check "message went to the chat" 'grep -q "hello from the mini app" $PITWALL_HOME/chats/$ID.log'
+  local WS=$(api $U/api/state | python3 -c "import json,sys; s=json.load(sys.stdin); c=next(c for c in s['chats'] if c['id']=='$ID'); print(c['ws'], c['agent'])")
+  local NEW=$(api -X POST -H "Content-Type: application/json" -d "{\"ws\":\"${WS% *}\",\"agent\":\"${WS#* }\",\"text\":\"Use the Bash tool to run exactly: touch p_new.txt\"}" $U/api/new | python3 -c "import json,sys; print(json.load(sys.stdin).get('id',''))")
+  sleep 3
+  check "new chat started from the app" '[[ -n "$NEW" ]] && grep -q "p_new.txt" $PITWALL_HOME/chats/$NEW.log'
+  check "stranger can't act" '[[ $(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Init-Data: $STRANGER" -d "{\"chat\":\"$ID\",\"text\":\"x\"}" $U/api/send) == 401 ]]'
+  # The real UI against the real API, as Telegram opens it (launch data in the URL hash).
+  local CH="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+  if [[ -x $CH ]]; then
+    local HASH="tgWebAppData=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$AUTH")&tgWebAppVersion=8.0&tgWebAppPlatform=ios"
+    print -r -- "<body style='margin:0;background:#2a2c31;display:flex;gap:20px;padding:20px'>
+<iframe src='$U/?theme=dark#$HASH' style='width:390px;height:844px;border:0;border-radius:24px'></iframe>
+<iframe src='$U/?theme=dark&chat=$ID#$HASH' style='width:390px;height:844px;border:0;border-radius:24px'></iframe>
+<iframe src='$U/?theme=dark&tab=agents#$HASH' style='width:390px;height:844px;border:0;border-radius:24px'></iframe></body>" > $OUT/miniapp-frame.html
+    "$CH" --headless=new --disable-gpu --hide-scrollbars --window-size=1270,884 --virtual-time-budget=5000 --screenshot=$PWD/$OUT/miniapp-live.png "file://$PWD/$OUT/miniapp-frame.html" >/dev/null 2>&1
+    check "live UI rendered" '[[ -s $OUT/miniapp-live.png ]]'
+  fi
+  if [[ -n ${MINIAPP_TUNNEL:-} ]]; then
+    local PUB=""; n=0
+    until [[ -n "$PUB" ]] || (( ++n > 60 )); do PUB=$(python3 -c "import json; print(json.load(open('$PITWALL_HOME/run/miniapp.json'))['url'] or '')" 2>/dev/null); sleep 0.5; done
+    echo "  tunnel: ${PUB:-none}"
+    # A new trycloudflare.com name can take a few seconds to resolve.
+    n=0; until curl -sf -o /dev/null -H "X-Init-Data: $AUTH" $PUB/api/state || (( ++n > 30 )); do sleep 1; done
+    check "reachable over HTTPS through the tunnel" 'curl -sf -H "X-Init-Data: $AUTH" $PUB/api/state | grep -q workspaces'
+    check "stranger refused through the tunnel too" '[[ $(curl -s -o /dev/null -w "%{http_code}" -H "X-Init-Data: $STRANGER" $PUB/api/state) == 401 ]]'
+    check "long poll wakes on a change through the tunnel" 'longpoll $PUB'
+    check "bot menu button points at the tunnel" 'curl -s http://127.0.0.1:$TG/_log | grep -q "setChatMenuButton" && curl -s http://127.0.0.1:$TG/_log | grep -q "${PUB#https://}"'
+  fi
+  defaults delete dev.pitwall.app.isolated miniApp 2>/dev/null
+  unset PITWALL_CLAUDE_BIN PITWALL_TELEGRAM_API PITWALL_MINIAPP_DIR PITWALL_MINIAPP_TUNNEL
+  stop_app
+  kill $TGPID 2>/dev/null
+}
+
+if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal harness away miniapp tabs); fi
 for s in $scenarios; do scenario_$s; done
 reset
 echo; [[ $FAILED == 0 ]] && echo "All UI scenarios passed. Screenshots: $OUT/" || { echo "Some UI scenarios FAILED. See $OUT/"; exit 1; }

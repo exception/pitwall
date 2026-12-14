@@ -1,0 +1,252 @@
+import Foundation
+
+/// What the Mini App sees and does, as plain JSON. Main thread only.
+enum MiniAppAPI {
+    struct Failure: Error { var message: String }
+
+    private static func ms(_ d: Date) -> Double { (d.timeIntervalSince1970 * 1000).rounded() }
+
+    // MARK: Snapshot
+
+    static func snapshot() -> [String: Any] {
+        let store = Store.shared
+        var workspaces: [[String: Any]] = [], agents: [[String: Any]] = [], chats: [[String: Any]] = []
+        var asks: [[String: Any]] = [], tiles: [[String: Any]] = []
+        var engines: [String: Any] = [:]
+        for kind in EngineKind.allCases { engines[kind.rawValue] = engineInfo(HarnessSessions.engineCatalog(kind)) }
+
+        for b in store.boards {
+            let folder: String = b.root.map { ($0 as NSString).abbreviatingWithTildeInPath } ?? ""
+            let w: [String: Any] = ["id": b.id, "name": b.name, "color": b.colorIndex, "mode": b.currentMode.rawValue, "folder": folder]
+            workspaces.append(w)
+            let h = b.harness
+            for a in h?.agents ?? [] {
+                let fallback: String = HarnessSessions.engineCatalog(a.engine).models.first { $0.isDefault }?.id ?? ""
+                let o: [String: Any] = ["id": a.id, "ws": b.id, "name": a.name, "engine": a.engine.rawValue, "color": a.colorIndex,
+                                        "model": a.model ?? fallback]
+                agents.append(o)
+            }
+            let recent = (h?.sessions ?? []).sorted { $0.lastActiveAt > $1.lastActiveAt }.prefix(80)
+            for r in recent {
+                guard let a = h?.agent(r.agentID) else { continue }
+                let live = HarnessSessions.shared.existing(r.id)
+                let e = live?.engine ?? HarnessSessions.engineCatalog(a.engine)
+                let defaultModel: String? = e.models.first { $0.isDefault }?.id
+                let model: String? = live?.chosenModel ?? r.model ?? a.model ?? defaultModel
+                var c: [String: Any] = ["id": r.id, "ws": b.id, "agent": a.id, "title": r.displayTitle, "state": r.state.rawValue]
+                c["at"] = ms(r.lastActiveAt)
+                c["preview"] = r.preview ?? ""
+                c["fav"] = r.favorite == true
+                c["model"] = model ?? ""
+                let defaultEffort: String? = e.models.first { $0.id == model }?.defaultEffort
+                let effort: String? = live?.chosenEffort ?? r.effort ?? a.effort ?? defaultEffort
+                c["effort"] = effort ?? ""
+                let perm: String? = live?.chosenPermissionMode ?? r.permissionMode ?? a.permissionMode ?? e.permissionModes.first?.id
+                c["perm"] = perm ?? ""
+                let cost: Double = live?.costUSD ?? r.costUSD ?? 0
+                c["cost"] = cost
+                chats.append(c)
+                for q in live?.openAsks ?? [] { asks.append(ask(q, chat: r.id, ws: b.id)) }
+            }
+            for t in b.tiles where [.terminal, .agent, .logs, .run, .pr, .remote].contains(t.kind) {
+                let kind: String = switch t.kind {
+                case .agent, .remote: "agent"
+                case .pr: "pr"
+                case .run: "server"
+                default: t.command?.contains("claude") == true || t.command?.contains("codex") == true ? "agent" : "terminal"
+                }
+                let dir: String? = t.cwd.map { ($0 as NSString).abbreviatingWithTildeInPath }
+                let sub: String = t.statusMessage ?? t.task ?? t.branch ?? dir ?? ""
+                let o: [String: Any] = ["id": t.id, "ws": b.id, "kind": kind, "title": t.displayName, "state": t.state.rawValue,
+                                        "sub": sub, "readable": t.isTerminalBacked && t.sessionID != nil]
+                tiles.append(o)
+            }
+        }
+        for p in ApprovalCenter.shared.pending {
+            guard let (b, t) = store.findTile(p.tileID) else { continue }
+            var o: [String: Any] = ["id": "w:" + p.id, "ws": b.id, "tile": t.id, "who": t.displayName, "kind": "tool"]
+            o["tool"] = p.tool
+            o["summary"] = p.summary
+            o["detail"] = p.detail ?? ""
+            o["canAlways"] = p.canAlwaysAllow
+            o["at"] = ms(p.createdAt)
+            asks.append(o)
+        }
+        return ["workspaces": workspaces, "agents": agents, "chats": chats, "asks": asks, "tiles": tiles,
+                "engines": engines, "current": store.currentBoardID ?? ""]
+    }
+
+    private static func engineInfo(_ e: ChatEngine) -> [String: Any] {
+        let models = e.models.filter { !$0.isOlder }.map { m -> [String: Any] in
+            let efforts: [[String: String]] = e.efforts(for: m.id).map { ["id": $0.id, "label": $0.label] }
+            return ["id": m.id, "label": m.label, "default": m.isDefault, "defaultEffort": m.defaultEffort ?? "", "efforts": efforts]
+        }
+        return ["models": models, "efforts": e.efforts.map { ["id": $0.id, "label": $0.label] },
+                "perms": e.permissionModes.map { ["id": $0.id, "label": $0.label, "detail": $0.detail] }]
+    }
+
+    private static func ask(_ q: PermissionAsk, chat: String, ws: String) -> [String: Any] {
+        var o: [String: Any] = ["id": "c:\(chat):\(q.requestID)", "ws": ws, "chat": chat, "tool": q.tool,
+                                "summary": q.summary, "detail": q.detail ?? "", "canAlways": q.canAlways]
+        if let qs = q.questions {
+            o["kind"] = "question"
+            o["questions"] = qs.map { q -> [String: Any] in
+                let options: [[String: String]] = q.options.map { ["label": $0.label, "detail": $0.detail] }
+                return ["id": q.id, "header": q.header, "text": q.text, "multi": q.multiSelect, "other": q.allowsOther, "options": options]
+            }
+        } else {
+            o["kind"] = "tool"
+        }
+        return o
+    }
+
+    // MARK: A chat
+
+    static func chat(_ id: String) -> [String: Any] {
+        guard let c = Store.shared.findChat(id), let s = HarnessSessions.shared.session(id, boardID: c.board.id) else {
+            return ["id": id, "gone": true, "items": []]
+        }
+        var out: [[String: Any]] = []
+        for i in s.items where i.parent == nil {
+            switch i.kind {
+            case .user(let t): out.append(["k": "user", "id": i.id, "text": t])
+            case .assistant(let t): out.append(["k": "agent", "id": i.id, "text": t])
+            case .thinking: continue
+            case .tool(let t):
+                var res = ""
+                switch t.status {
+                case .running: res = "…"
+                case .denied: res = "Denied"
+                case .failed: res = "Failed"
+                case .done:
+                    if let d = t.diffs, !d.isEmpty {
+                        let add = d.reduce(0) { $0 + $1.added }, del = d.reduce(0) { $0 + $1.removed }
+                        res = "+\(add) −\(del)"
+                    } else if let r = t.result {
+                        res = String(r.split(separator: "\n", omittingEmptySubsequences: true).first ?? "").prefix(60).description
+                    }
+                }
+                out.append(["k": "tool", "id": i.id, "name": t.name, "arg": t.sub?.description ?? t.summary, "res": res, "status": "\(t.status)"])
+            case .ask(let a):
+                // Answered asks are already told by their tool row and the "Allowed from …" line.
+                if a.answer == nil { out.append(["k": "ask", "id": i.id, "ask": "c:\(id):\(a.requestID)"]) }
+            case .notice(let t, let err): out.append(["k": "notice", "id": i.id, "text": t, "err": err])
+            case .divider(let t): out.append(["k": "divider", "id": i.id, "text": t])
+            case .turnEnd(let t):
+                if t.interrupted { out.append(["k": "divider", "id": i.id, "text": "Stopped"]) }
+            }
+        }
+        let busy = s.state == .working || s.state == .waiting
+        var o: [String: Any] = ["id": id, "items": Array(out.suffix(160)), "state": s.state.rawValue, "queued": s.queued]
+        if busy, let a = s.activity {
+            o["activity"] = [a.verb, a.detail].compactMap { $0 }.joined(separator: " · ")
+            if !s.liveText.isEmpty { o["live"] = String(s.liveText.suffix(4000)) }
+        }
+        return o
+    }
+
+    static func peek(_ tileID: String) -> String {
+        guard let t = Store.shared.findTile(tileID)?.tile, let sid = t.sessionID, t.isTerminalBacked,
+              let text = Sessions.scrollback(sid, bytes: 12000) else { return "(no output)" }
+        let lines = Sessions.plain(text).split(separator: "\n", omittingEmptySubsequences: false)
+        return lines.suffix(60).joined(separator: "\n")
+    }
+
+    // MARK: Actions
+
+    static func act(_ op: String, _ b: [String: Any]) throws -> Any {
+        func str(_ k: String) throws -> String {
+            guard let v = b[k] as? String, !v.isEmpty else { throw Failure(message: "Missing \(k)") }
+            return v
+        }
+        func live(_ id: String) throws -> HarnessSession {
+            guard let c = Store.shared.findChat(id), let s = HarnessSessions.shared.session(id, boardID: c.board.id) else {
+                throw Failure(message: "That chat is gone")
+            }
+            return s
+        }
+        switch op {
+        case "send":
+            let s = try live(try str("chat")), text = try str("text")
+            let busy = s.state == .working || s.state == .waiting
+            s.send(text, via: "telegram")
+            return ["queued": busy]
+        case "new":
+            let wsID = try str("ws"), agentID = try str("agent"), text = try str("text")
+            guard let board = Store.shared.board(wsID), let agent = board.harness?.agent(agentID) else { throw Failure(message: "No such agent") }
+            let r = HarnessSessionRecord(agentID: agent.id, cwd: board.root ?? AppModel.scratchFolder(agent))
+            Store.shared.update(wsID) { $0.harness?.sessions.append(r) }
+            guard let s = HarnessSessions.shared.session(r.id, boardID: wsID) else { throw Failure(message: "Couldn't open the chat") }
+            if let m = b["model"] as? String, !m.isEmpty, m != s.chosenModel { s.setModel(m) }
+            if let e = b["effort"] as? String, !e.isEmpty, e != s.chosenEffort { s.setEffort(e) }
+            if let p = b["perm"] as? String, !p.isEmpty, p != s.chosenPermissionMode { s.setPermissionMode(p) }
+            s.send(text, via: "telegram")
+            return ["id": r.id]
+        case "answer":
+            return ["ok": try answer(try str("ask"), try str("decision"), b)]
+        case "stop":
+            try live(try str("chat")).interrupt()
+            return ["ok": true]
+        case "option":
+            let s = try live(try str("chat")), v = try str("value")
+            switch try str("key") {
+            case "model": s.setModel(v)
+            case "effort": s.setEffort(v)
+            case "perm": s.setPermissionMode(v)
+            default: throw Failure(message: "Unknown option")
+            }
+            return ["ok": true]
+        case "favorite":
+            let id = try str("chat")
+            guard let c = Store.shared.findChat(id) else { throw Failure(message: "That chat is gone") }
+            Store.shared.update(c.board.id) { bd in
+                guard let i = bd.harness?.sessions.firstIndex(where: { $0.id == id }) else { return }
+                bd.harness!.sessions[i].favorite = bd.harness!.sessions[i].favorite == true ? nil : true
+            }
+            return ["ok": true]
+        case "mode":
+            let ws = try str("ws")
+            guard let m = WorkspaceMode(rawValue: try str("mode")) else { throw Failure(message: "Unknown mode") }
+            Store.shared.update(ws) { $0.mode = m }
+            return ["ok": true]
+        default:
+            throw Failure(message: "Unknown action")
+        }
+    }
+
+    /// Answers like the Telegram buttons do, and leaves the same note in the chat.
+    private static func answer(_ key: String, _ decision: String, _ b: [String: Any]) throws -> Bool {
+        let time = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .short)
+        if key.hasPrefix("w:") {
+            let id = String(key.dropFirst(2))
+            guard let p = ApprovalCenter.shared.pending.first(where: { $0.id == id }) else { throw Failure(message: "Already answered") }
+            let d: ApprovalCenter.Decision = decision == "always" ? .allowAlways : decision == "allow" ? .allow : .deny
+            ApprovalCenter.shared.decide(id, d)
+            Timelines.shared.add(p.tileID, .message, (d == .deny ? "Denied" : d == .allowAlways ? "Always allowed" : "Allowed") + " from Telegram")
+            return true
+        }
+        let parts = key.split(separator: ":", maxSplits: 2).map(String.init)
+        guard parts.count == 3, parts[0] == "c" else { throw Failure(message: "Bad request") }
+        let sid = parts[1], req = parts[2]
+        guard let c = Store.shared.findChat(sid), let s = HarnessSessions.shared.session(sid, boardID: c.board.id),
+              let q = s.openAsks.first(where: { $0.requestID == req }) else { throw Failure(message: "Already answered") }
+        let outcome: String
+        if let qs = q.questions {
+            // answers: { questionID: [labels] }
+            guard let given = b["answers"] as? [String: Any] else { throw Failure(message: "Missing answers") }
+            var answers: [String: [String]] = [:]
+            for qq in qs {
+                if let v = given[qq.id] as? [String] { answers[qq.id] = v } else if let v = given[qq.id] as? String { answers[qq.id] = [v] }
+            }
+            guard !answers.isEmpty else { throw Failure(message: "Missing answers") }
+            s.answerQuestions(req, answers)
+            outcome = "Answered"
+        } else {
+            let a: PermissionAsk.Answer = decision == "always" && q.canAlways ? .allowAlways : decision == "allow" || decision == "always" ? .allow : .deny
+            s.answer(req, a)
+            outcome = a == .allowAlways ? "Always allowed" : a == .allow ? "Allowed" : "Denied"
+        }
+        s.append(ChatItem(id: "away-\(req)", kind: .divider("\(outcome) from Telegram at \(time)")))
+        return true
+    }
+}
