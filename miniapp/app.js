@@ -91,11 +91,28 @@
     return `<div class="ufiles">${imgs ? `<div class="uimgs">${imgs}</div>` : ""}${others}</div>`;
   }
 
-  function avatar(a, state, size) {
-    const st = state ? `<span class="st s-${state}${state === "working" ? " pulse" : ""}"></span>` : "";
-    const style = `background:${COLORS[a.color % COLORS.length]}` + (size ? `;width:${size}px;height:${size}px;font-size:${Math.round(size / 2.6)}px;border-radius:${Math.round(size / 3.2)}px` : "");
-    return `<span class="avatar" style="${style}">${esc(a.name.slice(0, 2))}${st}</span>`;
+  function initials(name) {
+    const w = name.trim().split(/\s+/);
+    return (w.length > 1 ? w[0][0] + w[1][0] : name.slice(0, 2)).toUpperCase();
   }
+  function avatar(a, state, size) {
+    const n = size || 36;
+    const st = state ? `<span class="st s-${state}${state === "working" ? " pulse" : ""}"></span>` : "";
+    const style = `background:${COLORS[a.color % COLORS.length]};width:${n}px;height:${n}px;font-size:${Math.round(n * 0.36)}px;border-radius:${Math.round(n * 0.3)}px`;
+    return `<span class="avatar" style="${style}">${esc(initials(a.name))}${st}</span>`;
+  }
+  // The Mac's status glyphs: a ring while running, a dot while waiting, a mark when done.
+  function glyph(kind) {
+    switch (kind) {
+      case "running": return `<span class="g g-run"></span>`;
+      case "waiting": return `<span class="g g-wait"></span>`;
+      case "failed": return `<span class="g g-x">✕</span>`;
+      case "denied": return `<span class="g g-deny">✋</span>`;
+      default: return `<span class="g g-ok">✓</span>`;
+    }
+  }
+  const SHIELD = '<svg viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6z"/></svg>';
+  const CHEV = '<svg viewBox="0 0 24 24" class="chev-ic"><path d="M7 10l5 5 5-5"/></svg>';
 
   // ---------- Header / tabs ----------
   function renderTop() {
@@ -132,38 +149,49 @@
   function chatRow(c) {
     const a = agent(c.agent), asks = asksFor(c.id).length;
     return `<button class="row" data-open="${c.id}">
-      ${avatar(a, c.state)}
+      ${avatar(a, c.state, 34)}
       <div class="body"><div class="title"><span class="t">${esc(c.title)}</span>${c.fav ? '<span class="star">★</span>' : ""}</div>
-      <div class="sub">${esc(a.name)} · ${esc(c.preview || STATE[c.state])}</div></div>
-      <div class="meta">${ago(c.at)}${asks ? '<span class="badge amber">Needs you</span>' : c.state === "error" ? '<span class="badge" style="color:var(--red)">Error</span>' : ""}</div>
+      <div class="sub">${esc(a.name)}${c.preview ? " · " + esc(c.preview) : ""}</div></div>
+      <div class="meta">${asks ? '<span class="pill amber">Needs you</span>' : c.state === "error" ? '<span class="pill red">Error</span>' : ago(c.at)}</div>
     </button>`;
   }
   const verb = (tool) => ({ Bash: "Run a command", Edit: "Edit a file", Write: "Write a file", MultiEdit: "Edit a file", WebFetch: "Fetch a page", Read: "Read a file" })[tool] || "Use " + tool;
   function askButtons(q, withOpen) {
-    if (q.kind === "question") {
-      const qs = q.questions || [];
-      if (qs.length !== 1 || qs[0].multi) return q.chat && withOpen ? `<div class="btns"><button class="btn" data-open="${q.chat}">Answer in the chat</button></div>` : `<div class="hint">Several questions: answer them on the Mac.</div>`;
-      return `<div class="opts">${qs[0].options.map((o) => `<button class="btn" data-pickq="${esc(q.id)}" data-qid="${esc(qs[0].id)}" data-label="${esc(o.label)}">${esc(o.label)}${o.detail ? `<span class="od">${esc(o.detail)}</span>` : ""}</button>`).join("")}</div>`;
-    }
-    const middle = withOpen && q.chat ? `<button class="btn" data-open="${q.chat}">Open</button>` : q.canAlways ? `<button class="btn" data-answer="${esc(q.id)}" data-d="always">Always allow</button>` : "";
-    return `<div class="btns"><button class="btn danger" data-answer="${esc(q.id)}" data-d="deny">Deny</button>${middle}<button class="btn primary" data-answer="${esc(q.id)}" data-d="allow">Allow</button></div>`;
+    if (q.kind === "question") return questionHTML(q, withOpen);
+    const middle = withOpen && q.chat ? `<button class="btn ghost" data-open="${q.chat}">Open</button>` : q.canAlways ? `<button class="btn outline" data-answer="${esc(q.id)}" data-d="always">Always allow</button>` : "";
+    return `<div class="btns end"><button class="btn plain" data-answer="${esc(q.id)}" data-d="deny">Deny</button>${middle}<button class="btn primary" data-answer="${esc(q.id)}" data-d="allow">Allow</button></div>`;
+  }
+  // The Mac's question card: a header, the question, choices with their detail, "Something else…".
+  function questionHTML(q, withOpen) {
+    const qs = q.questions || [];
+    if (qs.length !== 1 || qs[0].multi) return q.chat && withOpen ? `<div class="btns end"><button class="btn ghost" data-open="${q.chat}">Answer in the chat</button></div>` : `<div class="hint">Several questions: answer them on the Mac.</div>`;
+    const x = qs[0];
+    return `<div class="choices">${x.options.map((o) => `<button class="choice" data-pickq="${esc(q.id)}" data-qid="${esc(x.id)}" data-label="${esc(o.label)}"><span class="radio"></span><span><b>${esc(o.label)}</b>${o.detail ? `<span class="od">${esc(o.detail)}</span>` : ""}</span></button>`).join("")}
+      ${x.other ? `<div class="other"><span class="pen">✎</span><input data-otherq="${esc(q.id)}" data-qid="${esc(x.id)}" placeholder="Something else…" enterkeyhint="send"><button class="btn primary small" data-othersend="${esc(q.id)}">Send</button></div>` : ""}</div>`;
   }
   function askBody(q) {
-    if (q.kind === "question") return (q.questions || []).map((x) => `<div class="qtext">${esc(x.text)}</div>`).join("");
-    const extra = q.detail && q.detail !== q.summary ? "\n" + esc(q.detail) : "";
-    return `<div class="what">${esc(verb(q.tool))}<pre>${esc(q.summary)}${extra}</pre></div>`;
+    if (q.kind === "question") return (q.questions || []).map((x) => `${x.header ? `<div class="qh">${esc(x.header)}</div>` : ""}<div class="qtext">${esc(x.text)}</div>`).join("");
+    const extra = q.detail && q.detail !== q.summary ? `<div class="cmd-sub">${esc(q.detail)}</div>` : "";
+    return `<pre class="cmd">${esc(q.summary)}</pre>${extra}`;
+  }
+  function askTitle(q, who) {
+    return q.kind === "question"
+      ? `<span class="qicon">?</span><b>${esc(who)} has a question</b>`
+      : `${glyph("waiting")}<b>${esc(q.tool)}</b><span class="need">Needs your OK</span>`;
   }
   function askCard(q) {
     const w = S.workspaces.find((x) => x.id === q.ws);
-    let who;
+    let who, name;
     if (q.chat) {
       const c = S.chats.find((x) => x.id === q.chat), a = agent(c ? c.agent : "");
-      who = `${avatar(a, null, 22)}<b>${esc(a.name)}</b><span class="t">· ${esc(c ? c.title : "")}</span>`;
+      name = a.name;
+      who = `${avatar(a, null, 20)}<b>${esc(a.name)}</b><span class="t">${esc(c ? c.title : "")}</span>`;
     } else {
-      who = `<span class="kind sm">${KIND.agent}</span><b>${esc(q.who || "Wall agent")}</b><span class="t">· on the wall</span>`;
+      name = q.who || "Wall agent";
+      who = `<span class="kind sm">${KIND.agent}</span><b>${esc(name)}</b><span class="t">on the wall</span>`;
     }
-    const where = w && w.id !== ws().id ? `<span class="badge">${esc(w.name)}</span>` : "";
-    return `<div class="ask"><div class="who">${who}${where}</div>${askBody(q)}${askButtons(q, true)}</div>`;
+    const where = w && w.id !== ws().id ? `<span class="pill">${esc(w.name)}</span>` : "";
+    return `<div class="ask"><div class="who">${who}${where}</div><div class="ask-h">${askTitle(q, name)}</div>${askBody(q)}${askButtons(q, true)}</div>`;
   }
   function chatsView() {
     const list = chatsIn(ws().id).sort((a, b) => b.at - a.at);
@@ -171,8 +199,8 @@
     const favs = list.filter((c) => c.fav), rest = list.filter((c) => !c.fav);
     let h = "";
     if (asks.length) h += `<div class="section">Needs you <span class="count">${asks.length}</span></div>` + asks.map(askCard).join("");
-    if (favs.length) h += `<div class="section">Favorites</div><div class="group">${favs.map(chatRow).join("")}</div>`;
-    h += `<div class="section">Recent</div>` + (rest.length ? `<div class="group">${rest.map(chatRow).join("")}</div>` : `<div class="empty">No ${favs.length ? "other " : ""}chats in ${esc(ws().name)}.<br>Tap + to start one.</div>`);
+    if (favs.length) h += `<div class="section">Favorites <span class="n">${favs.length}</span></div><div class="list">${favs.map(chatRow).join("")}</div>`;
+    h += `<div class="section">Recent</div>` + (rest.length ? `<div class="list">${rest.map(chatRow).join("")}</div>` : `<div class="empty">No ${favs.length ? "other " : ""}chats in ${esc(ws().name)}.<br>Tap + to start one.</div>`);
     return h;
   }
 
@@ -180,13 +208,13 @@
   function agentsView() {
     const as = S.agents.filter((a) => a.ws === ws().id);
     if (!as.length) return `<div class="empty">No agents in ${esc(ws().name)}.<br>Add one on the Mac in Harness mode.</div>`;
-    return `<div class="section">Agents</div><div class="group">` + as.map((a) => {
+    return `<div class="section">Agents</div><div class="list">` + as.map((a) => {
       const cs = chatsIn(ws().id).filter((c) => c.agent === a.id);
       const live = cs.find((c) => c.state === "waiting") || cs.find((c) => c.state === "working");
-      return `<button class="row" data-newwith="${a.id}">${avatar(a, live && live.state)}
-        <div class="body"><div class="title"><span class="t">${esc(a.name)}</span></div>
-        <div class="sub">${a.engine === "codex" ? "Codex" : "Claude Code"} · ${esc(label(engine(a.engine).models, a.model))} · ${cs.length} chat${cs.length === 1 ? "" : "s"}</div></div>
-        <div class="meta"><span class="badge">New chat</span></div></button>`;
+      return `<button class="row" data-newwith="${a.id}">${avatar(a, live && live.state, 34)}
+        <div class="body"><div class="title"><span class="t">${esc(a.name)}</span><span class="eng">${a.engine === "codex" ? "Codex" : "Claude Code"}</span></div>
+        <div class="sub">${esc(label(engine(a.engine).models, a.model))} · ${cs.length} chat${cs.length === 1 ? "" : "s"}</div></div>
+        <div class="meta"><span class="plus">+</span></div></button>`;
     }).join("") + `</div>`;
   }
 
@@ -201,7 +229,7 @@
     const w = ws(), ts = S.tiles.filter((t) => t.ws === w.id);
     const modeSeg = `<div class="field" style="margin-top:12px"><label>Mode on the Mac</label><div class="seg">
       <button data-mode="harness" class="${w.mode === "harness" ? "on" : ""}">Harness</button><button data-mode="code" class="${w.mode === "code" ? "on" : ""}">Code (wall)</button></div></div>`;
-    return modeSeg + `<div class="section">Tiles</div>` + (ts.length ? `<div class="group">` + ts.map((t) => `<button class="row tile-card" ${t.readable ? `data-peek="${t.id}"` : ""}>
+    return modeSeg + `<div class="section">Tiles</div>` + (ts.length ? `<div class="list">` + ts.map((t) => `<button class="row tile-card" ${t.readable ? `data-peek="${t.id}"` : ""}>
       <span class="kind">${KIND[t.kind] || KIND.terminal}</span>
       <div class="body"><div class="title"><span class="t">${esc(t.title)}</span></div><div class="sub">${esc(t.sub)}</div></div>
       <div class="meta"><span class="dot s-${t.state}${t.state === "working" ? " pulse" : ""}"></span></div></button>`).join("") + `</div>` : `<div class="empty">No terminals on this wall.</div>`);
@@ -212,7 +240,11 @@
     switch (it.k) {
       case "user": return filesHTML(it.files) + (it.text ? `<div class="msg user">${esc(it.text)}</div>` : "");
       case "agent": return `<div class="msg agent">${md(it.text)}</div>`;
-      case "tool": return `<div class="tool${it.status === "failed" || it.res === "Denied" ? " bad" : ""}"><div class="l"><b>${esc(it.name)}</b><span class="a">${esc(it.arg)}</span><span class="x">${esc(it.res || "")}</span></div></div>`;
+      case "tool": {
+        const st = it.res === "Denied" ? "denied" : it.status === "running" || it.res === "…" ? "running" : it.status === "failed" ? "failed" : "done";
+        const res = it.res && it.res !== "…" && it.res !== "Denied" ? `<span class="x">${esc(it.res)}</span>` : "";
+        return `<div class="tool t-${st}">${glyph(st)}<b>${esc(it.name)}</b><span class="a">${esc(it.arg)}</span>${res}</div>`;
+      }
       case "phone": {
         const imgs = it.files.filter((f) => f.kind === "image")
           .map((f) => `<img src="${esc(API.fileURL(it.sent, f.i))}" alt="${esc(f.name)}" data-sentfile="${esc(it.sent)}" data-i="${f.i}" data-kind="image" data-name="${esc(f.name)}">`).join("");
@@ -221,15 +253,13 @@
         const st = it.status === "failed" ? `<span class="x bad">Couldn't send</span>` : it.status === "sending" ? `<span class="x">Sending…</span>` : "";
         return `<div class="phone"><div class="ph"><b>Sent to your phone</b>${st}</div>${it.title ? `<div class="pt">${esc(it.title)}</div>` : ""}${it.text ? `<div class="pb">${md(it.text)}</div>` : ""}${imgs ? `<div class="pimgs">${imgs}</div>` : ""}${others}</div>`;
       }
-      case "notice": return `<div class="divider${it.err ? " err" : ""}">${esc(it.text)}</div>`;
-      case "divider": return `<div class="divider">${esc(it.text)}</div>`;
+      case "notice": return it.err ? `<div class="notice err">${esc(it.text)}</div>` : `<div class="rule"><span>${esc(it.text)}</span></div>`;
+      case "divider": return `<div class="rule"><span>${esc(it.text)}</span></div>`;
+      case "turn": return `<div class="rule"><span>${esc(it.text)}</span></div>`;
       case "ask": {
         const q = S.asks.find((x) => x.id === it.ask); if (!q) return "";
-        const need = `<span class="x" style="color:var(--amber-text)">Needs you</span>`;
-        const head = q.kind === "question" ? `<b>Question</b>${need}` : `<b>${esc(q.tool)}</b><span class="a">${esc(verb(q.tool))}</span>${need}`;
-        const extra = q.detail && q.detail !== q.summary ? "\n" + esc(q.detail) : "";
-        const body = q.kind === "question" ? askBody(q) : `<pre>${esc(q.summary)}${extra}</pre>`;
-        return `<div class="tool ask-tool"><div class="l">${head}</div>${body}${askButtons(q, false)}</div>`;
+        const c = S.chats.find((x) => x.id === ui.chat);
+        return `<div class="ask inline"><div class="ask-h">${askTitle(q, agent(c ? c.agent : "").name)}</div>${askBody(q)}${askButtons(q, false)}</div>`;
       }
     }
     return "";
@@ -238,35 +268,53 @@
     const d = ui.data || { items: [] };
     let h = d.items.map(itemHTML).join("");
     if (d.live) h += `<div class="msg agent live">${md(d.live)}</div>`;
-    if (d.activity && d.state === "working") h += `<div class="activity"><span class="bar"></span>${esc(d.activity)}</div>`;
     if (!d.items.length && !d.live) h += `<div class="empty">${d.gone ? "This chat is gone." : ui.data ? "No messages yet." : "Loading…"}</div>`;
     return h;
+  }
+  // The Mac's activity bar, above the composer: glyph, verb, detail, time and tokens.
+  function barHTML(d) {
+    const b = d && d.bar; if (!b) return "";
+    const g = b.phase === "waiting" ? glyph("waiting") : `<span class="g g-run${b.phase === "thinking" || b.phase === "starting" ? " slow" : ""}"></span>`;
+    const t = b.since ? `<span class="el" data-since="${b.since}">${elapsed(b.since)}</span>` : "";
+    return `<div class="bar-row${b.phase === "waiting" ? " wait" : ""}">${g}<b>${esc(b.verb)}</b>${b.detail ? `<span class="bd">${esc(b.detail)}</span>` : ""}<span class="br">${t}${b.tokens ? `<span>↓ ${esc(b.tokens)}</span>` : ""}</span></div>`;
+  }
+  function elapsed(since) { const s = Math.max(0, Math.round((Date.now() - since) / 1000)); return s < 60 ? s + "s" : Math.floor(s / 60) + "m " + (s % 60) + "s"; }
+  setInterval(() => document.querySelectorAll("[data-since]").forEach((e) => (e.textContent = elapsed(Number(e.dataset.since)))), 1000);
+
+  function composerHTML(c) {
+    const a = agent(c.agent), e = engineOf(c);
+    const busy = c.state === "working" || c.state === "waiting";
+    const queued = (ui.data && ui.data.queued) || [];
+    const eff = label(effortsFor(e, c.model), c.effort);
+    return `<div class="bar-slot">${barHTML(ui.data)}</div>
+      ${queued.length ? `<div class="queue"><div class="qh2">◷ Queued · sends when this turn ends</div>${queued.map((t) => `<div class="qi">${esc(t)}</div>`).join("")}</div>` : ""}
+      <div class="composer"><div class="box">
+        <div class="tray${filesOf(c.id).length ? " on" : ""}" data-tray="${esc(c.id)}">${trayHTML(c.id)}</div>
+        <textarea id="msg" rows="1" placeholder="Message ${esc(a.name)}…"></textarea>
+        <div class="tools${busy ? " busy" : ""}">
+          <button class="ib" data-attach="${esc(c.id)}" title="Attach files">${CLIP}</button>
+          <button class="pillb" data-pick="model"><span class="pt">${esc(label(e.models, c.model))}${eff && eff !== "Default" ? `<span class="dim"> · ${esc(eff)}</span>` : ""}</span>${CHEV}</button>
+          <button class="pillb" data-pick="perm">${SHIELD}<span class="pt">${esc(label(e.perms, c.perm))}</span>${CHEV}</button>
+          <span class="sp"></span>
+          ${busy ? `<button class="round stop" data-stop title="Stop"><svg viewBox="0 0 24 24"><rect x="7.5" y="7.5" width="9" height="9" rx="1.5" fill="currentColor" stroke="none"/></svg></button>` : ""}
+          <button class="round send" id="send" disabled title="${busy ? "Queue" : "Send"}"><svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
+        </div>
+      </div></div>`;
   }
   function chatView() {
     const c = S.chats.find((x) => x.id === ui.chat);
     if (!c) return `<div class="empty">This chat is gone.</div>`;
-    const a = agent(c.agent), e = engineOf(c);
-    const busy = c.state === "working" || c.state === "waiting";
-    const queued = (ui.data && ui.data.queued) || [];
+    const a = agent(c.agent);
+    const stateDot = { working: "s-working", waiting: "s-waiting", done: "s-done", error: "s-error", idle: "s-idle" }[c.state];
     return `<div class="chat-head" style="padding-top:calc(10px + var(--tg-top))">
-        ${avatar(a, c.state)}
-        <div class="body"><div class="title">${esc(c.title)}</div><div class="sub"><span>${esc(a.name)}</span>·<span>${STATE[c.state]}</span>${c.cost >= 0.01 ? `·<span>$${c.cost.toFixed(2)}</span>` : ""}</div></div>
-        <button class="icon-btn" data-fav title="Favorite" style="color:${c.fav ? "var(--amber)" : "var(--text3)"}"><svg viewBox="0 0 24 24"><path d="M12 4l2.4 5 5.6.6-4.2 3.8 1.2 5.6L12 16.2 7 19l1.2-5.6L4 9.6 9.6 9z"/></svg></button>
+        ${avatar(a, null, 38)}
+        <div class="body"><div class="title">${esc(c.title)}</div><div class="sub">${esc(a.name)}${c.folder ? " · " + esc(c.folder) : ""}</div></div>
+        <span class="pill state"><span class="dot ${stateDot}${c.state === "working" ? " pulse" : ""}"></span>${STATE[c.state]}</span>
+        ${c.cost >= 0.01 ? `<span class="pill">$${c.cost.toFixed(2)}</span>` : ""}
+        <button class="icon-btn" data-fav title="Favorite" style="color:${c.fav ? "var(--amber)" : "var(--text3)"}"><svg viewBox="0 0 24 24"${c.fav ? ' fill="currentColor"' : ""}><path d="M12 4l2.4 5 5.6.6-4.2 3.8 1.2 5.6L12 16.2 7 19l1.2-5.6L4 9.6 9.6 9z"/></svg></button>
       </div>
       <div class="stream" id="stream">${streamHTML()}</div>
-      <div class="composer">
-        <div class="chips">
-          <button class="chip" data-pick="model">Model <b>${esc(label(e.models, c.model))}</b></button>
-          <button class="chip" data-pick="effort">Effort <b>${esc(label(effortsFor(e, c.model), c.effort))}</b></button>
-          <button class="chip" data-pick="perm">Permissions <b>${esc(label(e.perms, c.perm))}</b></button>
-        </div>
-        ${queued.length ? `<div class="queued">Queued: ${queued.map(esc).join(" · ")}</div>` : busy ? `<div class="queued">${esc(a.name)} is mid-turn. What you send goes when this turn ends.</div>` : ""}
-        <div class="tray${filesOf(c.id).length ? " on" : ""}" data-tray="${esc(c.id)}">${trayHTML(c.id)}</div>
-        <div class="input-row"><button class="attach" data-attach="${esc(c.id)}" title="Attach files">${CLIP}</button><textarea id="msg" rows="1" placeholder="Message ${esc(a.name)}"></textarea>
-          ${busy ? `<button class="send stop" data-stop title="Stop"><svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none"/></svg></button>` : ""}
-          <button class="send" id="send" disabled title="Send"><svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
-        </div>
-      </div>`;
+      <div id="composer-wrap">${composerHTML(c)}</div>`;
   }
   function scrollStream(smooth) { const s = $("#stream"); if (s) s.scrollTo({ top: s.scrollHeight, behavior: smooth ? "smooth" : "auto" }); }
   // Redraws only the transcript, following the bottom if you were there.
@@ -274,6 +322,7 @@
     const s = $("#stream"); if (!s) return;
     const atBottom = s.scrollHeight - s.scrollTop - s.clientHeight < 80;
     s.innerHTML = streamHTML(); bind(s);
+    const slot = $(".bar-slot"); if (slot) slot.innerHTML = barHTML(ui.data);
     if (atBottom) scrollStream(false);
   }
   async function openChat(cid) {
@@ -313,10 +362,14 @@
 
   function openPicker(which) {
     const c = S.chats.find((x) => x.id === ui.chat), e = engineOf(c);
-    const list = { model: e.models, effort: effortsFor(e, c.model), perm: e.perms }[which];
-    const title = { model: "Model", effort: "Effort", perm: "Permissions" }[which];
-    openSheet(`<h3>${title}</h3>${which !== "perm" ? '<div class="field hint">Applies from the next turn.</div>' : ""}<div class="group">` +
-      list.map((o) => `<button class="opt" data-set="${which}" data-v="${esc(o.id)}"><div class="body"><div>${esc(o.label)}</div>${o.detail ? `<div class="sub">${esc(o.detail)}</div>` : ""}</div>${c[which] === o.id ? '<span class="check">✓</span>' : ""}</button>`).join("") + `</div>`);
+    if (which === "perm") {
+      openSheet(`<h3>Permissions</h3><div class="group">` + e.perms.map((o) => `<button class="opt" data-set="perm" data-v="${esc(o.id)}"><div class="body"><div>${esc(o.label)}</div>${o.detail ? `<div class="sub">${esc(o.detail)}</div>` : ""}</div>${c.perm === o.id ? '<span class="check">✓</span>' : ""}</button>`).join("") + `</div>`);
+      return;
+    }
+    const efforts = effortsFor(e, c.model);
+    openSheet(`<h3>Model</h3><div class="field hint">Applies from the next turn.</div><div class="group">` +
+      e.models.map((o) => `<button class="opt" data-set="model" data-v="${esc(o.id)}"><div class="body"><div>${esc(o.label)}</div>${o.detail ? `<div class="sub">${esc(o.detail)}</div>` : ""}</div>${c.model === o.id ? '<span class="check">✓</span>' : ""}</button>`).join("") + `</div>` +
+      (efforts.length ? `<div class="field" style="margin-top:14px"><label>Effort</label><div class="seg">${efforts.map((o) => `<button data-set="effort" data-v="${esc(o.id)}" class="${c.effort === o.id ? "on" : ""}">${esc(o.label)}</button>`).join("")}</div></div>` : ""));
   }
 
   function openNewChat(agentID) {
@@ -404,6 +457,15 @@
       ev.stopPropagation();
       try { await guard(API.answer(b.dataset.pickq, "answer", { [b.dataset.qid]: [b.dataset.label] })); haptic("ok"); toast("Answered"); } catch (_) {}
     }));
+    const sendOther = async (id, input) => {
+      const t = input.value.trim(); if (!t) return;
+      input.disabled = true;
+      try { await guard(API.answer(id, "answer", { [input.dataset.qid]: [t] })); haptic("ok"); toast("Answered"); } catch (_) { input.disabled = false; }
+    };
+    root.querySelectorAll("[data-othersend]").forEach((b) => b.addEventListener("click", (ev) => {
+      ev.stopPropagation(); const i = b.parentElement.querySelector("[data-otherq]"); if (i) sendOther(b.dataset.othersend, i);
+    }));
+    root.querySelectorAll("[data-otherq]").forEach((i) => i.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); sendOther(i.dataset.otherq, i); } }));
     root.querySelectorAll("[data-newwith]").forEach((b) => b.addEventListener("click", () => openNewChat(b.dataset.newwith)));
     root.querySelectorAll("[data-sentfile]").forEach((b) => b.addEventListener("click", (ev) => {
       ev.stopPropagation(); haptic("light"); openSent(b.dataset.sentfile, Number(b.dataset.i), b.dataset.kind, b.dataset.name);

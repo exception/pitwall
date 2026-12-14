@@ -45,6 +45,8 @@ enum MiniAppAPI {
                 c["perm"] = perm ?? ""
                 let cost: Double = live?.costUSD ?? r.costUSD ?? 0
                 c["cost"] = cost
+                let cwd: String = r.cwd.map { ($0 as NSString).abbreviatingWithTildeInPath } ?? ""
+                c["folder"] = cwd.contains("/scratch/") ? "" : cwd
                 chats.append(c)
                 for q in live?.openAsks ?? [] { asks.append(ask(q, chat: r.id, ws: b.id)) }
             }
@@ -138,13 +140,19 @@ enum MiniAppAPI {
             case .notice(let t, let err): out.append(["k": "notice", "id": i.id, "text": t, "err": err])
             case .divider(let t): out.append(["k": "divider", "id": i.id, "text": t])
             case .turnEnd(let t):
-                if t.interrupted { out.append(["k": "divider", "id": i.id, "text": "Stopped"]) }
+                out.append(["k": "turn", "id": i.id, "text": ChatItemView.turnLabel(t)])
             }
         }
         let busy = s.state == .working || s.state == .waiting
         var o: [String: Any] = ["id": id, "items": Array(out.suffix(160)), "state": s.state.rawValue, "queued": s.queued]
         if busy, let a = s.activity {
             o["activity"] = [a.verb, a.detail].compactMap { $0 }.joined(separator: " · ")
+            // The Mac's activity bar: what it's doing, since when, how much it has written.
+            let phase: String = switch a.phase { case .starting: "starting"; case .thinking: "thinking"; case .writing: "writing"; case .tool: "tool"; case .waiting: "waiting" }
+            var bar: [String: Any] = ["phase": phase, "verb": a.verb, "detail": a.detail ?? ""]
+            if let since = a.since { bar["since"] = ms(since) }
+            if s.turnTokens > 0 { bar["tokens"] = ActivityBar.tokens(s.turnTokens) }
+            o["bar"] = bar
             if !s.liveText.isEmpty { o["live"] = String(s.liveText.suffix(4000)) }
         }
         return o

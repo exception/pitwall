@@ -26,7 +26,7 @@
       { id: "a5", ws: "b3", name: "Canopy", engine: "claude", color: 5, model: "sonnet" },
     ],
     chats: [
-      { id: "h1", ws: "b1", agent: "a1", title: "Telegram mini app", state: "working", at: now - 1 * min, preview: "Writing the initData check…", model: "opus", effort: "high", perm: "acceptEdits", cost: 1.84, fav: true },
+      { id: "h1", ws: "b1", agent: "a1", folder: "~/personal/pitwall", title: "Telegram mini app", state: "working", at: now - 1 * min, preview: "Writing the initData check…", model: "opus", effort: "high", perm: "acceptEdits", cost: 1.84, fav: true },
       { id: "h2", ws: "b1", agent: "a2", title: "Review multi-window tabs", state: "waiting", at: now - 4 * min, preview: "Wants to run swift test", model: "gpt-5.5-codex", effort: "medium", perm: "auto", cost: 0 },
       { id: "h3", ws: "b1", agent: "a3", title: "Ship 0.2.4", state: "done", at: now - 38 * min, preview: "Notarized and stapled. DMG is at build/release/Pitwall-0.2.4.dmg", model: "sonnet", effort: "medium", perm: "default", cost: 0.42 },
       { id: "h4", ws: "b1", agent: "a1", title: "Zoom perf on busy boards", state: "idle", at: now - 26 * 60 * min, preview: "Chrome now scales via bounds during live zoom.", model: "opus", effort: "high", perm: "acceptEdits", cost: 3.1 },
@@ -53,6 +53,9 @@
       { k: "tool", name: "Read", arg: "Pitwall/Away/AwayChannels.swift", res: "451 lines" },
       { k: "agent", text: "The bot already long-polls Telegram, so pairing is done. The mini app needs an HTTPS URL that reaches the Mac." },
       { k: "tool", name: "Write", arg: "miniapp/index.html", res: "+34 −0" },
+      { k: "tool", name: "Bash", arg: "curl -s localhost:8080/api/state", res: "exit 7", status: "failed" },
+      { k: "turn", text: "Done in 2m 14s · 18.2k tokens" },
+      { k: "user", text: "Looks good. Now wire it to the Mac." },
       { k: "phone", sent: "p-demo0001", from: "Claude", title: "Mini App prototype", text: "The first screens are ready. Open the prototype below and tell me what to change.", status: "sent", files: [{ i: 0, name: "prototype.html", kind: "html", size: 18432 }] },
     ],
     h2: [
@@ -65,6 +68,7 @@
       { k: "user", text: "Cut 0.2.4." },
       { k: "tool", name: "Bash", arg: "scripts/release.sh", res: "exit 0" },
       { k: "agent", text: "Notarized and stapled. DMG is at `build/release/Pitwall-0.2.4.dmg`. Want me to publish it?" },
+      { k: "turn", text: "Done in 4m 02s · 9.1k tokens" },
       { k: "divider", text: "Model set to Sonnet 5.5 · from next turn" },
     ],
   };
@@ -77,7 +81,8 @@
   let watching = null;
   const chat = (id) => db.chats.find((c) => c.id === id);
   const items = (id) => (tx[id] ||= []);
-  const chatData = (id) => { const c = chat(id); return { id, items: JSON.parse(JSON.stringify(items(id))), state: c.state, queued: [], activity: c.state === "working" ? c.preview : undefined }; };
+  const chatData = (id) => { const c = chat(id); return { id, items: JSON.parse(JSON.stringify(items(id))), state: c.state, queued: [], activity: c.state === "working" ? c.preview : undefined,
+    bar: c.state === "working" ? { phase: "tool", verb: "Editing", detail: "miniapp/app.js", since: now - 74000, tokens: "12.4k" } : c.state === "waiting" ? { phase: "waiting", verb: "Waiting for you", detail: "Bash", since: now - 4 * min } : undefined }; };
   const emit = () => { subs.forEach((f) => f({ type: "state" })); if (watching) { const d = chatData(watching); subs.forEach((f) => f({ type: "chat", data: d })); } };
   const push = (cid, it) => { it.id = iid(); items(cid).push(it); };
 
