@@ -215,6 +215,8 @@ final class MiniAppTunnel {
     private var wanted = false
     private var port: UInt16 = 0
     private var done: ((Result<URL, Failure>) -> Void)?
+    /// Tries in a row that ended without a working tunnel; the wait grows with it.
+    private var failures = 0
 
     static var binary: String? {
         let candidates = ["/opt/homebrew/bin/cloudflared", "/usr/local/bin/cloudflared"]
@@ -250,16 +252,21 @@ final class MiniAppTunnel {
                let url = URL(string: String(buffer[r])) {
                 found = true
                 buffer = ""
-                DispatchQueue.main.async { self?.done?(.success(url)) }
+                DispatchQueue.main.async { self?.failures = 0; self?.done?(.success(url)) }
             }
             if buffer.count > 20000 { buffer = String(buffer.suffix(4000)) }
         }
         p.terminationHandler = { [weak self] _ in
             err.fileHandleForReading.readabilityHandler = nil
+            let said = buffer
             DispatchQueue.main.async {
                 guard let self, self.wanted else { return }
-                self.done?(.failure(Failure(message: "Tunnel stopped; retrying")))
-                DispatchQueue.main.asyncAfter(deadline: .now() + 5) { self.launch() }
+                if !found { self.failures += 1 }
+                // Cloudflare limits how often quick tunnels can be made (HTTP 429).
+                let wait = found ? 5 : min(5 * (1 << min(self.failures - 1, 5)), 120)
+                let why = said.contains("429") ? "Cloudflare is limiting new tunnels" : found ? "The tunnel stopped" : "The tunnel didn't start"
+                self.done?(.failure(Failure(message: "\(why); trying again in \(wait) s")))
+                DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(wait)) { self.launch() }
             }
         }
         Self.killLeftover()
@@ -271,6 +278,7 @@ final class MiniAppTunnel {
 
     func stop() {
         wanted = false
+        failures = 0
         process?.terminate()
         process = nil
         try? FileManager.default.removeItem(at: Self.pidFile)
