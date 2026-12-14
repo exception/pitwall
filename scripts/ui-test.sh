@@ -448,6 +448,30 @@ PITWALL_FAKE_ARGV_LOG=$PWD/$OUT/argv.log exec python3 $PWD/scripts/fake-engine.p
   check "wall agent's result came back to the chat" 'grep -q "Pitwall message from .*Printed wall-done" $PITWALL_HOME/chats/$ID.log'
   $H ui snapshot $PWD/$OUT/harness-delegation.png >/dev/null
 
+  # 2b'. Two chats the user links see each other in list_links and message both
+  # ways; an unlinked chat still can't, and a chat can't link to a tile.
+  local CA CB CC
+  CA=$($H ui newchat | tr -d '"'); sleep 1; CB=$($H ui newchat | tr -d '"'); sleep 1; CC=$($H ui newchat | tr -d '"'); sleep 1
+  check "three chats to link ($CA $CB $CC)" '[[ $CA == h-* && $CB == h-* && $CC == h-* && $CA != $CB ]]'
+  as_chat() { local c=$1 t=$2 a=$3; printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$t\",\"arguments\":$a}}" \
+    | (HABS="$PWD/$H"; cd /tmp && env -u PITWALL_TILE_ID -u PITWALL_SOCKET PITWALL_CHAT_ID=$c PITWALL_BOARD_ID=$BID "$HABS" mcp) | tail -1; }
+  check "unlinked chats can't message" 'as_chat $CA send_message "{\"tile_id\":\"$CB\",\"text\":\"hi\"}" | grep -q "isn.t linked"'
+  check "a chat doesn't link to a tile" '! $H link $CA $TILE 2>/dev/null'
+  $H link $CA $CB >/dev/null; sleep 1
+  check "chat link saved" 'grep -q "\"chatLinks\"" $PITWALL_HOME/boards/$BID.json'
+  check "A sees B in list_links" 'as_chat $CA list_links "{}" | grep -q "$CB.*relation.*linked\|relation.*linked.*$CB"'
+  check "B sees A in list_links" 'as_chat $CB list_links "{}" | grep -q "$CA"'
+  check "A → B delivered" 'as_chat $CA send_message "{\"tile_id\":\"$CB\",\"text\":\"ping-from-a\"}" | grep -q delivered'
+  check "B → A delivered" 'as_chat $CB send_message "{\"tile_id\":\"$CA\",\"text\":\"pong-from-b\"}" | grep -q delivered'
+  sleep 2
+  check "B got A's message" 'grep -q "Pitwall message from .*$CA.*ping-from-a" $PITWALL_HOME/chats/$CB.log'
+  check "A got B's message" 'grep -q "Pitwall message from .*$CB.*pong-from-b" $PITWALL_HOME/chats/$CA.log'
+  check "unlinked C still can't" 'as_chat $CC send_message "{\"tile_id\":\"$CA\",\"text\":\"hi\"}" | grep -q "isn.t linked"'
+  check "wall agent can't message another chat" 'mcp_call $TILE send_message "{\"tile_id\":\"$CB\",\"text\":\"hi\"}" | grep -q "Only tiles"'
+  $H link $CA $CB --remove >/dev/null; sleep 0.5
+  check "unlinked again" 'as_chat $CA send_message "{\"tile_id\":\"$CB\",\"text\":\"hi\"}" | grep -q "isn.t linked"'
+
   # 2c. Starring a chat lists it under Favorites; its wall agent nests under it.
   local STAR=$($H ui favorite $ID); sleep 2
   check "starring a chat saves it ($STAR)" '[[ $STAR == true ]] && grep -q "\"favorite\" *: *true" $PITWALL_HOME/boards/$BID.json'

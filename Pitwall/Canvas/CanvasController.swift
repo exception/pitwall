@@ -1058,14 +1058,23 @@ final class CanvasController: NSObject {
     /// Delivers a message from one tile's agent to a linked (or portaled) tile's agent.
     @discardableResult
     func sendMessage(from: String, to: String, text: String) -> Result<Delivery, PortalError> {
-        // To a harness chat: only from tiles it started; it reads it as a new message.
+        // To a harness chat: from tiles it started, or from a chat the user
+        // linked to it; it reads it as a new message.
         if let c = store.findChat(to) {
-            guard let src = store.findTile(from)?.tile, src.delegatedBy == to else {
-                return .failure(PortalError("Only tiles that harness agent started can message it."))
-            }
+            if let err = Self.chatMessageRefusal(from: from, to: to, boards: store.boards) { return .failure(PortalError(err)) }
             guard let s = HarnessSessions.shared.session(to, boardID: c.board.id) else { return .failure(PortalError("That chat is gone.")) }
-            var msg = AgentMessage(from: from, fromName: src.displayName, text: text)
-            if [.logs, .pr, .run].contains(src.kind) { msg.noReply = true }
+            var msg: AgentMessage
+            if let peer = store.findChat(from) {
+                let key = "chatmsg:\(from)>\(to)"
+                let recent = (handoffLog[key] ?? []).filter { Date().timeIntervalSince($0) < 600 }
+                guard recent.count < 20 else { return .failure(PortalError("Paused: 20 messages to that chat in 10 minutes. Wait for the user.")) }
+                handoffLog[key] = recent + [Date()]
+                msg = AgentMessage(from: from, fromName: (peer.agent?.name ?? "Harness agent") + " (harness chat)", text: text)
+            } else {
+                let src = store.findTile(from)!.tile
+                msg = AgentMessage(from: from, fromName: src.displayName, text: text)
+                if [.logs, .pr, .run].contains(src.kind) { msg.noReply = true }
+            }
             s.send(Self.format(msg))
             return .success(.delivered)
         }
@@ -1122,6 +1131,20 @@ final class CanvasController: NSObject {
             self.setState(to, .idle, message: "Message waiting: \(fromName)")
         }
         return .success(.delivered)
+    }
+
+    /// Why a message to harness chat `to` isn't allowed (nil = allowed): only
+    /// tiles that chat started, and chats the user linked to it, can message it.
+    static func chatMessageRefusal(from: String, to: String, boards: [Board]) -> String? {
+        let chat = { (id: String) in boards.first { $0.harness?.session(id) != nil } }
+        guard let tb = chat(to) else { return "No such chat." }
+        if from == to { return "That's this chat." }
+        if let fb = chat(from) {
+            if fb.id == tb.id, tb.harness?.chatsLinked(from, to) == true { return nil }
+            return "That chat isn't linked to yours. Ask the user to link the two chats (right-click a chat in the sidebar › Link to Chat, or `pitwall link \(from) \(to)`)."
+        }
+        if boards.lazy.compactMap({ $0.tile(from) }).first?.delegatedBy == to { return nil }
+        return "Only tiles that harness agent started can message it."
     }
 
     /// `sendMessage` for callers that only care whether it failed.
