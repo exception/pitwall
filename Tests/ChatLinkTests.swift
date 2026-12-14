@@ -3,7 +3,8 @@ import XCTest
 
 /// Harness chats on one workspace couldn't see or message each other: a chat's
 /// list_links showed only tiles it started and send_message refused every other
-/// chat. Chats the user links can now talk both ways; nothing else opened up.
+/// chat. Chats of one workspace now talk both ways; pairing just marks the ones
+/// working together. Other workspaces and tiles keep their rules.
 final class ChatLinkTests: XCTestCase {
     private func chat(_ id: String, agent: String = "a-1") -> HarnessSessionRecord {
         var r = HarnessSessionRecord(agentID: agent)
@@ -33,10 +34,10 @@ final class ChatLinkTests: XCTestCase {
         return [one, two]
     }
 
-    func testUnlinkedChatsCantMessageEachOther() {
+    func testChatsOfAWorkspaceMessageWithoutPairing() {
         let b = boards(linked: false)
-        XCTAssertNotNil(CanvasController.chatMessageRefusal(from: "h-a", to: "h-b", boards: b))
-        XCTAssertNotNil(CanvasController.chatMessageRefusal(from: "h-b", to: "h-a", boards: b))
+        XCTAssertNil(CanvasController.chatMessageRefusal(from: "h-a", to: "h-b", boards: b))
+        XCTAssertNil(CanvasController.chatMessageRefusal(from: "h-c", to: "h-a", boards: b))
         XCTAssertEqual(b[0].harness?.linkedChats(of: "h-a").count, 0)
     }
 
@@ -50,10 +51,9 @@ final class ChatLinkTests: XCTestCase {
 
     func testExistingPermissionsStay() {
         let b = boards(linked: true)
-        // A third chat on the workspace, a chat elsewhere, and itself: still refused.
-        XCTAssertNotNil(CanvasController.chatMessageRefusal(from: "h-c", to: "h-a", boards: b))
-        XCTAssertNotNil(CanvasController.chatMessageRefusal(from: "h-a", to: "h-c", boards: b))
+        // A chat of another workspace, and itself: refused.
         XCTAssertNotNil(CanvasController.chatMessageRefusal(from: "h-d", to: "h-a", boards: b))
+        XCTAssertNotNil(CanvasController.chatMessageRefusal(from: "h-a", to: "h-d", boards: b))
         XCTAssertNotNil(CanvasController.chatMessageRefusal(from: "h-a", to: "h-a", boards: b))
         // Tiles: the one a chat started can report to it; others can't.
         XCTAssertNil(CanvasController.chatMessageRefusal(from: "t-started", to: "h-a", boards: b))

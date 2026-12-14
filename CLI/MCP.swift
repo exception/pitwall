@@ -23,7 +23,7 @@ final class MCPServer {
 
     private static let tileInstructions = "Pitwall is the infinite canvas this agent's terminal lives on. Use set_status to keep the user informed, open to show files or dev servers, open_terminal to start helpers, watch_command to run tests or builds you want the user to see, and follow_pr to track CI on your pull request. To work with another repo, use list_boards and open_portal. To wait on CI, a deploy or a rollout, call wait_for and end your turn: Pitwall wakes you with the result, so never block on gh run watch, sleep or polling loops."
 
-    private static let chatInstructions = "You are a Pitwall harness agent. Pitwall also has a canvas (the wall) of terminals and agents. To hand off a substantial, separable piece of work, call start_agent: it starts a Claude Code or Codex agent on the wall, in its own git worktree by default, and Pitwall sends you its result as a new message when it finishes a turn. Then end your turn instead of polling. Talk to agents you started with send_message, check them with list_links and read_tile. list_links also lists the other harness chats in this workspace (kind \"harness\"): you can message the ones with paired true; for the others, ask the user to pair the chats. Harness chats aren't tiles, so list_tiles never shows them. Use open to show the user files or dev servers on the wall, and wait_for for CI, deploys or rollouts (end your turn; the result comes back as a message)."
+    private static let chatInstructions = "You are a Pitwall harness agent. Pitwall also has a canvas (the wall) of terminals and agents. To hand off a substantial, separable piece of work, call start_agent: it starts a Claude Code or Codex agent on the wall, in its own git worktree by default, and Pitwall sends you its result as a new message when it finishes a turn. Then end your turn instead of polling. Talk to agents you started with send_message, check them with list_links and read_tile. list_links also lists the other harness chats in this workspace (kind \"harness\"); message any of them with send_message and its id. Paired true means the user paired that chat with yours to work together. Harness chats aren't tiles, so list_tiles never shows them. Use open to show the user files or dev servers on the wall, and wait_for for CI, deploys or rollouts (end your turn; the result comes back as a message)."
 
     private lazy var tools: [Tool] = [
         Tool(name: "start_agent",
@@ -157,14 +157,14 @@ final class MCPServer {
                                                  "message": a["message"] as? String ?? ""])
         },
         Tool(name: "list_links",
-             description: "List the tiles this agent is connected to on the canvas (its parent, the agents it spawned, and tiles the user linked by hand), and agents on other boards connected through a portal (relation \"portal\"). For a harness chat: the wall agents it started, and every other harness chat in its workspace (kind \"harness\"; relation \"paired\" with paired true if the user paired it with yours, else \"workspace\"). Linked and paired agents can message each other. To pair two harness chats, the user right-clicks a chat in the sidebar › Pair with Chat (or runs `pitwall link <chat id> <chat id>`).",
+             description: "List the tiles this agent is connected to on the canvas (its parent, the agents it spawned, and tiles the user linked by hand), and agents on other boards connected through a portal (relation \"portal\"). For a harness chat: the wall agents it started, and every other harness chat in its workspace (kind \"harness\"; relation \"paired\" with paired true if the user paired it with yours to work together, else \"workspace\"). Linked agents, and chats of one workspace, can message each other.",
              schema: ["type": "object", "properties": [:]]) { _ in
             try self.call("link.list")
         },
         Tool(name: "send_message",
              description: "Send a message to a connected tile's agent. If it is idle it receives the message as a new prompt; if it is busy it receives it as soon as it finishes its current turn. Use list_links to find tile ids.",
              schema: ["type": "object", "properties": [
-                "tile_id": ["type": "string", "description": "A linked or portal-connected tile id, or a paired harness chat id (h-…). Returns delivered, or queued if it isn't running."],
+                "tile_id": ["type": "string", "description": "A linked or portal-connected tile id, or the id (h-…) of a harness chat in your workspace. Returns delivered, or queued if it isn't running."],
                 "text": ["type": "string"],
              ], "required": ["tile_id", "text"]]) { a in
             try self.call("link.send", tile: a["tile_id"] as? String, args: ["text": a["text"] as? String ?? ""])
