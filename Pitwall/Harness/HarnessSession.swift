@@ -32,6 +32,11 @@ struct Subagent: Equatable {
     var tokens: Int?
     var startedAt = Date()
     var endedAt: Date?
+    /// The engine's id for it (Claude's stop_task takes it).
+    var taskID: String?
+    /// A background shell command (Claude's run_in_background Bash), not an
+    /// agent: it doesn't keep the chat working after the turn ends.
+    var shell = false
 }
 
 struct ToolCall: Equatable {
@@ -142,6 +147,8 @@ protocol ChatEngine: AnyObject {
     func ingest(tag: Character, json: [String: Any], session s: HarnessSession)
     func message(_ text: String, session s: HarnessSession) -> [Data]
     func interrupt(_ s: HarnessSession) -> [Data]
+    /// Whether the engine is in a turn right now (a message sent now waits for it).
+    var turnRunning: Bool { get }
     func answer(_ ask: PermissionAsk, _ answer: PermissionAsk.Answer, session s: HarnessSession) -> [Data]
     func setModel(_ model: String, session s: HarnessSession) -> [Data]
     func setEffort(_ effort: String, session s: HarnessSession) -> [Data]
@@ -327,6 +334,7 @@ final class HarnessSession: ObservableObject, Identifiable {
             if tag == "m" {
                 if obj["start"] != nil { running = true; lastError = nil }
                 if let code = obj["exit"] as? Int { engineExited(code: code, stderr: obj["stderr"] as? String) }
+                engine.ingest(tag: tag, json: obj, session: self)
                 return
             }
             engine.ingest(tag: tag, json: obj, session: self)
@@ -429,7 +437,9 @@ final class HarnessSession: ObservableObject, Identifiable {
     }
 
     func interruptAndSend(_ text: String) {
-        if state == .working || state == .waiting {
+        // Only a running turn is interrupted: between turns (a subagent or
+        // background command still going) the message just goes.
+        if engine.turnRunning, state == .working || state == .waiting {
             let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !t.isEmpty, let steer = engine.steer(t, session: self) { deliver(steer); return }
             deliver(engine.interrupt(self))
@@ -597,8 +607,14 @@ final class HarnessSession: ObservableObject, Identifiable {
     /// A subagent's own steps, in order.
     func children(of id: String) -> [ChatItem] { items.filter { $0.parent == id } }
 
+    /// Agents it started that are still going (background shell commands aren't agents).
     var runningSubagents: Bool {
-        items.contains { if case .tool(let t) = $0.kind { return t.sub?.status == .running }; return false }
+        items.contains { if case .tool(let t) = $0.kind { return t.sub?.status == .running && t.sub?.shell != true }; return false }
+    }
+
+    /// Engine task ids of everything it started that's still going.
+    var runningTaskIDs: [String] {
+        items.compactMap { if case .tool(let t) = $0.kind, t.sub?.status == .running { return t.sub?.taskID }; return nil }
     }
 
     /// The approval attached to a tool call, if there is one.

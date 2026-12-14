@@ -1141,7 +1141,8 @@ final class CanvasController: NSObject {
         if from == to { return "That's this chat." }
         if let fb = chat(from) {
             if fb.id == tb.id, tb.harness?.chatsLinked(from, to) == true { return nil }
-            return "That chat isn't linked to yours. Ask the user to link the two chats (right-click a chat in the sidebar › Link to Chat, or `pitwall link \(from) \(to)`)."
+            if fb.id != tb.id { return "That chat is in another workspace." }
+            return "That chat isn't paired with yours. Ask the user to pair them (right-click a chat in the sidebar › Pair with Chat, or `pitwall link \(from) \(to)`)."
         }
         if boards.lazy.compactMap({ $0.tile(from) }).first?.delegatedBy == to { return nil }
         return "Only tiles that harness agent started can message it."

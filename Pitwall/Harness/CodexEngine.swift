@@ -114,6 +114,7 @@ final class CodexEngine: ChatEngine {
 
     func ingest(tag: Character, json o: [String: Any], session s: HarnessSession) {
         if tag == "i" { return ingestSent(o, s) }
+        if tag == "m" { return }
         let method = o["method"] as? String
         let params = o["params"] as? [String: Any] ?? [:]
         // A reply to one of our requests.
@@ -570,6 +571,8 @@ final class CodexEngine: ChatEngine {
         guard let tid = threadID, let turn = turnID else { return nil }
         return [request("turn/steer", ["threadId": tid, "expectedTurnId": turn, "input": Self.input(text)])]
     }
+
+    var turnRunning: Bool { turnID != nil }
 
     func interrupt(_ s: HarnessSession) -> [Data] {
         guard let tid = threadID, let turn = turnID else { return [] }

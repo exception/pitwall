@@ -635,6 +635,7 @@ struct HarnessSidebar: View {
         let live = chats.existing(r.id)
         let uses = r.state == .working ? live?.connectors ?? [] : []
         let forwarded = r.state == .waiting ? relay.forwarded[r.id] ?? [] : []
+        let paired = model.harness.linkedChats(of: r.id)
         return HStack(spacing: 6) {
             Button { model.selectSession(r.id) } label: {
                 HStack(spacing: 8) {
@@ -653,7 +654,7 @@ struct HarnessSidebar: View {
                         }
                     }
                     Spacer(minLength: 4)
-                    if !hovered && !fav && children == 0 && uses.isEmpty && r.remoteChannel == nil && forwarded.isEmpty {
+                    if !hovered && !fav && children == 0 && uses.isEmpty && r.remoteChannel == nil && forwarded.isEmpty && paired.isEmpty {
                         Text(r.lastActiveAt.elapsedShort).font(.system(size: 11)).foregroundStyle(.tertiary)
                     }
                 }
@@ -681,6 +682,16 @@ struct HarnessSidebar: View {
                     live?.revealTool = item
                 }
             }
+            if !paired.isEmpty {
+                let names = paired.map { (model.harness.agent($0.agentID)?.name ?? "Agent") + ": " + $0.displayTitle }
+                HStack(spacing: 3) {
+                    Image(systemName: "link").font(.system(size: 9, weight: .semibold))
+                    Text(paired.count == 1 ? "Paired" : "Paired ×\(paired.count)").font(.system(size: 11))
+                }
+                .foregroundStyle(Color(ns: Theme.blue))
+                .help("Paired with " + names.joined(separator: ", ") + ". Paired chats' agents can message each other.")
+                .accessibilityLabel("Paired with " + names.joined(separator: ", "))
+            }
             if children > 0 {
                 Button { model.toggleCollapsed(r.id) } label: {
                     HStack(spacing: 3) {
@@ -707,19 +718,19 @@ struct HarnessSidebar: View {
         .onHover { hoverRow = $0 ? r.id : (hoverRow == r.id ? nil : hoverRow) }
         .matchedGeometryEffect(id: r.id, in: rows)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("\(r.displayTitle), \(r.state.label)\(fav ? ", favorite" : "")\(children > 0 ? ", \(children) wall agents" : "")")
+        .accessibilityLabel("\(r.displayTitle), \(r.state.label)\(fav ? ", favorite" : "")\(paired.isEmpty ? "" : ", paired")\(children > 0 ? ", \(children) wall agents" : "")")
         .contextMenu {
             Button(fav ? "Remove from Favorites" : "Add to Favorites") { model.toggleFavorite(r.id) }
             let others = model.harness.sessions.filter { $0.id != r.id }.sorted { $0.lastActiveAt > $1.lastActiveAt }
             if !others.isEmpty {
-                Menu("Link to Chat") {
+                Menu("Pair with Chat") {
                     ForEach(others, id: \.id) { o in
                         let on = model.harness.chatsLinked(r.id, o.id)
                         Toggle("\(model.harness.agent(o.agentID)?.name ?? "Agent"): \(o.displayTitle)", isOn: Binding(
                             get: { on }, set: { _ in model.toggleChatLink(r.id, o.id) }))
                     }
                 }
-                .help("Linked chats' agents can see and message each other")
+                .help("Paired chats' agents can message each other")
             }
             Divider()
             Button("Delete Chat…", role: .destructive) { deleting = r }
