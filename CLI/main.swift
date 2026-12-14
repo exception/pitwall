@@ -20,7 +20,7 @@ pitwall — control Pitwall from the terminal
   pitwall layout save <name> | <name> | list
                                             Save, restore or list layouts of the current board
   pitwall link <tile> <tile> [--handoff]    Connect two tiles (--handoff: pass results downstream)
-  pitwall link <chat> <chat> [--remove]     Link two harness chats of a workspace so their agents can message
+  pitwall link <chat> <chat> [--remove]     Pair two harness chats of a workspace so their agents can message
   pitwall open <path|url>                   Open a file, folder or URL as a tile
   pitwall tile close <id>                   Close a tile
   pitwall tile focus <id>                   Fly the canvas to a tile

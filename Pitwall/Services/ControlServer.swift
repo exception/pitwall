@@ -566,6 +566,15 @@ final class ControlServer {
             case "chatstate":
                 guard let s = model.selectedSession else { return fail("no harness session") }
                 return ok(.string("\(s.state.rawValue) running=\(s.running) items=\(s.items.count)"))
+            case "chatstop":
+                // Tests: the composer's Stop button in the open chat.
+                guard let s = model.selectedSession else { return fail("no harness session") }
+                s.interrupt()
+            case "sendnow":
+                // Tests: a queued message's Send now (the first, or index N); prints what's still queued.
+                guard let s = model.selectedSession else { return fail("no harness session") }
+                if text != "list" { s.sendQueuedNow(Int(text) ?? 0) }
+                return ok(.array(s.queued.map { .string($0) }))
             case "burst":
                 // Tests: "<dir> <count> <ms> [x y w h]" renders frames in-process on a timer
                 // (rect in window points, from the top left), for GIFs of animations.
@@ -1047,16 +1056,20 @@ final class ControlServer {
 
         case "link.list":
             if let chat {
-                // A chat's links: the tiles it started, and chats the user linked to it.
+                // A chat's links: the tiles it started, and every other chat of its
+                // workspace ("paired" ones, which the user paired with it, can be messaged).
                 let started = store.delegated(by: chat.chat.id).map { t -> JSONValue in
                     guard case .object(var o) = describe(t) else { return describe(t) }
                     o["relation"] = .string("started")
                     return .object(o)
                 }
                 let h = chat.board.harness
-                let peers = (h?.linkedChats(of: chat.chat.id) ?? []).map { r -> JSONValue in
+                let peers = (h?.sessions ?? []).filter { $0.id != chat.chat.id }
+                    .sorted { $0.lastActiveAt > $1.lastActiveAt }.map { r -> JSONValue in
                     let a = h?.agent(r.agentID)
-                    var o: [String: JSONValue] = ["id": .string(r.id), "kind": .string("harness"), "relation": .string("linked"),
+                    let paired = h?.chatsLinked(chat.chat.id, r.id) == true
+                    var o: [String: JSONValue] = ["id": .string(r.id), "kind": .string("harness"),
+                                                  "relation": .string(paired ? "paired" : "workspace"), "paired": .bool(paired),
                                                   "title": .string((a?.name ?? "Harness agent") + ": " + r.displayTitle),
                                                   "agent_state": .string(r.state.rawValue)]
                     if let e = a?.engine.rawValue { o["engine"] = .string(e) }

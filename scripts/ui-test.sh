@@ -456,21 +456,25 @@ PITWALL_FAKE_ARGV_LOG=$PWD/$OUT/argv.log exec python3 $PWD/scripts/fake-engine.p
   as_chat() { local c=$1 t=$2 a=$3; printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
     "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$t\",\"arguments\":$a}}" \
     | (HABS="$PWD/$H"; cd /tmp && env -u PITWALL_TILE_ID -u PITWALL_SOCKET PITWALL_CHAT_ID=$c PITWALL_BOARD_ID=$BID "$HABS" mcp) | tail -1; }
-  check "unlinked chats can't message" 'as_chat $CA send_message "{\"tile_id\":\"$CB\",\"text\":\"hi\"}" | grep -q "isn.t linked"'
+  # relation <chat> <peer>: what <chat>'s list_links says <peer> is (paired | workspace | absent).
+  relation() { as_chat $1 list_links "{}" | python3 -c "import json,sys; r=json.loads(json.loads(sys.stdin.read())['result']['content'][0]['text']); print(next((x['relation'] for x in r if x['id']=='$2'), 'absent'))"; }
+  check "chats in a workspace see each other before pairing ($(relation $CA $CB) $(relation $CB $CC))" '[[ $(relation $CA $CB) == workspace && $(relation $CC $CA) == workspace ]]'
+  check "unpaired chats can't message" 'as_chat $CA send_message "{\"tile_id\":\"$CB\",\"text\":\"hi\"}" | grep -q "isn.t paired"'
   check "a chat doesn't link to a tile" '! $H link $CA $TILE 2>/dev/null'
   $H link $CA $CB >/dev/null; sleep 1
   check "chat link saved" 'grep -q "\"chatLinks\"" $PITWALL_HOME/boards/$BID.json'
-  check "A sees B in list_links" 'as_chat $CA list_links "{}" | grep -q "$CB.*relation.*linked\|relation.*linked.*$CB"'
-  check "B sees A in list_links" 'as_chat $CB list_links "{}" | grep -q "$CA"'
+  check "A and B show each other as paired" '[[ $(relation $CA $CB) == paired && $(relation $CB $CA) == paired ]]'
+  check "C still sees both, unpaired" '[[ $(relation $CC $CA) == workspace && $(relation $CA $CC) == workspace ]]'
+  $H ui chat "--open $CA" >/dev/null; sleep 1; $H ui snapshot $PWD/$OUT/harness-paired.png >/dev/null
   check "A → B delivered" 'as_chat $CA send_message "{\"tile_id\":\"$CB\",\"text\":\"ping-from-a\"}" | grep -q delivered'
   check "B → A delivered" 'as_chat $CB send_message "{\"tile_id\":\"$CA\",\"text\":\"pong-from-b\"}" | grep -q delivered'
   sleep 2
   check "B got A's message" 'grep -q "Pitwall message from .*$CA.*ping-from-a" $PITWALL_HOME/chats/$CB.log'
   check "A got B's message" 'grep -q "Pitwall message from .*$CB.*pong-from-b" $PITWALL_HOME/chats/$CA.log'
-  check "unlinked C still can't" 'as_chat $CC send_message "{\"tile_id\":\"$CA\",\"text\":\"hi\"}" | grep -q "isn.t linked"'
+  check "unpaired C still can't" 'as_chat $CC send_message "{\"tile_id\":\"$CA\",\"text\":\"hi\"}" | grep -q "isn.t paired"'
   check "wall agent can't message another chat" 'mcp_call $TILE send_message "{\"tile_id\":\"$CB\",\"text\":\"hi\"}" | grep -q "Only tiles"'
   $H link $CA $CB --remove >/dev/null; sleep 0.5
-  check "unlinked again" 'as_chat $CA send_message "{\"tile_id\":\"$CB\",\"text\":\"hi\"}" | grep -q "isn.t linked"'
+  check "unpaired again" 'as_chat $CA send_message "{\"tile_id\":\"$CB\",\"text\":\"hi\"}" | grep -q "isn.t paired"'
 
   # 2c. Starring a chat lists it under Favorites; its wall agent nests under it.
   local STAR=$($H ui favorite $ID); sleep 2

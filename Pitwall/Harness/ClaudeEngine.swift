@@ -11,6 +11,8 @@ final class ClaudeEngine: ChatEngine {
     /// Output tokens of the turn before the model call now streaming.
     /// Subagent task ids to the tool calls that started them.
     private var taskTools: [String: String] = [:]
+    /// Between a message (or a task's report waking it) and its result.
+    private(set) var turnRunning = false
     private var tokenBase = 0
     /// Characters streamed in the current model call, for a live estimate.
     private var streamedChars = 0
@@ -109,6 +111,8 @@ final class ClaudeEngine: ChatEngine {
 
     func ingest(tag: Character, json o: [String: Any], session s: HarnessSession) {
         let type = o["type"] as? String
+        // The engine started or stopped: no turn runs in a fresh (or dead) process.
+        if tag == "m" { turnRunning = false; return }
         if tag == "i" { return ingestSent(o, type: type, s) }
         // A subagent's traffic carries the id of the call that started it; its
         // steps nest under that call. Its live typing isn't shown.
@@ -122,7 +126,9 @@ final class ClaudeEngine: ChatEngine {
             case "task_started":
                 guard let tid = o["tool_use_id"] as? String else { break }
                 if let task = o["task_id"] as? String { taskTools[task] = tid }
-                let sub = Subagent(kind: o["subagent_type"] as? String ?? "agent", description: o["description"] as? String ?? "")
+                var sub = Subagent(kind: o["subagent_type"] as? String ?? "agent", description: o["description"] as? String ?? "")
+                sub.taskID = o["task_id"] as? String
+                sub.shell = o["task_type"] as? String == "local_bash"
                 s.update(tid) { i in if case .tool(var t) = i.kind { t.sub = sub; t.status = .running; i.kind = .tool(t) } }
             case "task_progress":
                 guard let tid = o["tool_use_id"] as? String ?? (o["task_id"] as? String).flatMap({ taskTools[$0] }) else { break }
@@ -153,11 +159,15 @@ final class ClaudeEngine: ChatEngine {
                     t.status = status == .completed ? .done : .failed
                     i.kind = .tool(t)
                 }
-                // Its report wakes the main agent for another turn.
-                if o["subtype"] as? String == "task_notification" {
+                // Its report wakes the main agent for another turn; one the
+                // user stopped doesn't (no result follows).
+                if o["subtype"] as? String == "task_notification", status != .stopped {
+                    turnRunning = true
                     s.beginTurn()
                     if s.state != .waiting { s.setState(.working) }
                 }
+                // Stopped between turns: nothing is left to wait for.
+                if status == .stopped, !turnRunning, s.state == .working, !s.runningSubagents { s.setState(.idle) }
             default: break
             }
             if o["subtype"] as? String == "init" {
@@ -170,6 +180,12 @@ final class ClaudeEngine: ChatEngine {
             guard let ev = o["event"] as? [String: Any] else { return }
             switch ev["type"] as? String {
             case "message_start":
+                // Claude began a turn of its own accord (a report woke it).
+                if !turnRunning {
+                    turnRunning = true
+                    s.beginTurn()
+                    if s.state != .waiting { s.setState(.working) }
+                }
                 tokenBase = s.turnTokens
                 streamedChars = 0
             case "message_delta":
@@ -270,6 +286,7 @@ final class ClaudeEngine: ChatEngine {
             s.append(ChatItem(id: "ask-" + rid, kind: .ask(ask)))
             s.setState(.waiting)
         case "result":
+            turnRunning = false
             let interrupted = (o["subtype"] as? String) == "error_during_execution"
             // A local model costs nothing; Claude Code's estimate for it is a guess.
             if s.agent?.local == nil, let cost = o["total_cost_usd"] as? Double {
@@ -324,6 +341,7 @@ final class ClaudeEngine: ChatEngine {
             guard let msg = o["message"] as? [String: Any] else { return }
             let text = Self.text(of: msg["content"])
             s.append(ChatItem(id: "u-\(s.items.count)-\(text.hashValue)", kind: .user(text)))
+            turnRunning = true
             s.beginTurn()
             s.setState(.working)
         case "control_response":
@@ -372,7 +390,7 @@ final class ClaudeEngine: ChatEngine {
     func message(_ text: String, session s: HarnessSession) -> [Data] {
         // Claude reads a message sent mid-turn only after the turn; hold it in
         // the queue so it shows as waiting rather than as sent.
-        if s.running, s.state == .working || s.state == .waiting {
+        if s.running, turnRunning {
             s.queued.append(text)
             return []
         }
@@ -395,7 +413,13 @@ final class ClaudeEngine: ChatEngine {
         s.deliver([userLine(text)])
     }
 
-    func interrupt(_ s: HarnessSession) -> [Data] { [control(["subtype": "interrupt"])] }
+    /// Stop: the running turn; between turns (Claude's interrupt then does
+    /// nothing), the subagents and background commands still going.
+    func interrupt(_ s: HarnessSession) -> [Data] {
+        let tasks = s.runningTaskIDs
+        if turnRunning || tasks.isEmpty { return [control(["subtype": "interrupt"])] }
+        return tasks.map { control(["subtype": "stop_task", "task_id": $0]) }
+    }
 
     func answer(_ ask: PermissionAsk, _ answer: PermissionAsk.Answer, session s: HarnessSession) -> [Data] {
         let raw = (try? JSONEncoder().encode(ask.raw)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
