@@ -42,9 +42,13 @@ echo "==> Pitwall $VERSION (signing: ${SIGN_ID})"
 rm -rf $OUT && mkdir -p $OUT
 
 echo "==> Building (Release, arm64)"
+# The project is generated from project.yml; a stale one builds the old version.
+xcodegen generate -q
 xcodebuild -project Pitwall.xcodeproj -scheme Pitwall -configuration Release -derivedDataPath $DD \
   ARCHS=arm64 ONLY_ACTIVE_ARCH=NO build | grep -E "error:|\*\* BUILD" || true
 [[ -d $APP ]] || { echo "build failed"; exit 1; }
+GOT="$(defaults read "$PWD/$APP/Contents/Info.plist" CFBundleShortVersionString) ($(defaults read "$PWD/$APP/Contents/Info.plist" CFBundleVersion))"
+[[ $GOT == "$VERSION ($BUILD)" ]] || { echo "built $GOT but project.yml says $VERSION ($BUILD)"; exit 1; }
 
 echo "==> Signing"
 TS=(); [[ $SIGN_ID != "-" ]] && TS=(--timestamp)
