@@ -81,6 +81,10 @@ struct AwaySettings: View {
                     Button("Pair again") { relay.unpair(relay.telegram); relay.startPairing(relay.telegram) }.buttonStyle(.action(.secondary))
                 }
                 Divider()
+                Row("Messages from agents", "Agents can send you messages and files here (at most \(PhoneSends.perHour) an hour each), even while you're at the Mac.", symbol: "paperplane") {
+                    Toggle("", isOn: $prefs.agentPhone).labelsHidden().toggleStyle(.switch)
+                }
+                Divider()
                 Row("Mini App", miniAppStatus, symbol: "iphone") {
                     Toggle("", isOn: $prefs.miniApp).labelsHidden().toggleStyle(.switch)
                 }

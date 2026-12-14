@@ -21,6 +21,7 @@ pitwall — control Pitwall from the terminal
                                             Save, restore or list layouts of the current board
   pitwall link <tile> <tile> [--handoff]    Connect two tiles (--handoff: pass results downstream)
   pitwall link <chat> <chat> [--remove]     Pair two harness chats of a workspace (marks them as working together)
+  pitwall phone <text> [--title T] [--file F]…  Send a message (and files) to your phone on Telegram
   pitwall open <path|url>                   Open a file, folder or URL as a tile
   pitwall tile close <id>                   Close a tile
   pitwall tile focus <id>                   Fly the canvas to a tile
@@ -374,6 +375,23 @@ case "rc":
     }
     do { exit(Control.printResult(try Control.send("rc.start", args: a))) }
     catch { fputs("pitwall: is the app running? (\(error))\n", stderr); exit(1) }
+case "phone":
+    // `phone <text> [--title T] [--file F]…`: what an agent's send_to_phone does.
+    var a: [String: String] = ["cwd": FileManager.default.currentDirectoryPath]
+    var words: [String] = [], files: [String] = []
+    var i = 0
+    while i < rest.count {
+        switch rest[i] {
+        case "--title": i += 1; a["title"] = rest[safe: i]
+        case "--file": i += 1; if let f = rest[safe: i] { files.append(f) }
+        default: words.append(rest[i])
+        }
+        i += 1
+    }
+    a["text"] = words.joined(separator: " ")
+    if !files.isEmpty { a["files"] = files.joined(separator: "\n") }
+    do { exit(Control.printResult(try Control.send("phone.send", args: a))) }
+    catch { fputs("pitwall: \(error)\n", stderr); exit(1) }
 case "link":
     let ids = rest.filter { !$0.hasPrefix("--") }
     guard ids.count == 2 else { fputs("link <tile|chat> <tile|chat> [--handoff] [--remove]\n", stderr); exit(2) }

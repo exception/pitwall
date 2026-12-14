@@ -112,6 +112,8 @@ enum MiniAppAPI {
             case .user(let t): out.append(["k": "user", "id": i.id, "text": t])
             case .assistant(let t): out.append(["k": "agent", "id": i.id, "text": t])
             case .thinking: continue
+            case .tool(let t) where PhoneCard.sendID(t) != nil:
+                if let p = PhoneSends.shared.find(PhoneCard.sendID(t)!) { out.append(phone(p, item: i.id)) }
             case .tool(let t):
                 var res = ""
                 switch t.status {
@@ -142,6 +144,16 @@ enum MiniAppAPI {
             o["activity"] = [a.verb, a.detail].compactMap { $0 }.joined(separator: " · ")
             if !s.liveText.isEmpty { o["live"] = String(s.liveText.suffix(4000)) }
         }
+        return o
+    }
+
+    /// A send_to_phone card: the message, and its files by index.
+    static func phone(_ p: PhoneSend, item: String? = nil) -> [String: Any] {
+        var o: [String: Any] = ["k": "phone", "id": item ?? p.id, "sent": p.id, "text": p.text, "status": p.status.rawValue,
+                                "from": p.fromName, "at": ms(p.sentAt),
+                                "files": p.files.enumerated().map { ["i": $0.offset, "name": $0.element.name, "kind": $0.element.kind.rawValue, "size": $0.element.size] }]
+        if let t = p.title { o["title"] = t }
+        if let e = p.error { o["error"] = e }
         return o
     }
 

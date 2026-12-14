@@ -53,6 +53,7 @@
       { k: "tool", name: "Read", arg: "Pitwall/Away/AwayChannels.swift", res: "451 lines" },
       { k: "agent", text: "The bot already long-polls Telegram, so pairing is done. The mini app needs an HTTPS URL that reaches the Mac." },
       { k: "tool", name: "Write", arg: "miniapp/index.html", res: "+34 −0" },
+      { k: "phone", sent: "p-demo0001", from: "Claude", title: "Mini App prototype", text: "The first screens are ready. Open the prototype below and tell me what to change.", status: "sent", files: [{ i: 0, name: "prototype.html", kind: "html", size: 18432 }] },
     ],
     h2: [
       { k: "user", text: "Review the multi-window tabs branch. Focus on toasts and restore." },
@@ -96,6 +97,8 @@
     watchChat: (cid) => { watching = cid; },
     chat: async (cid) => chatData(cid),
     peek: async (tid) => peeks[tid] || "(no output yet)",
+    sent: async (id) => ({ k: "phone", sent: id, title: "Mini App prototype", files: [{ i: 0, name: "prototype.html", kind: "html", size: 18432 }] }),
+    fileURL: (id, i) => "data:text/html;charset=utf-8," + encodeURIComponent("<body style='font:16px system-ui;padding:24px'><h2>Prototype</h2><p>An HTML file an agent sent, rendered here.</p></body>"),
     send: async (cid, text) => {
       const c = chat(cid); push(cid, { k: "user", text });
       const busy = c.state === "working" || c.state === "waiting";

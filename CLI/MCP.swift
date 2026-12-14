@@ -14,7 +14,7 @@ final class MCPServer {
     /// its own, plus start_agent to hand work to wall agents.
     private static let chatTools: Set<String> = [
         "start_agent", "list_tiles", "list_boards", "list_links", "send_message", "read_tile", "open",
-        "open_terminal", "watch_command", "wait_for", "follow_pr", "search_terminals", "close_tile",
+        "open_terminal", "watch_command", "wait_for", "follow_pr", "search_terminals", "close_tile", "send_to_phone",
     ]
 
     private var visibleTools: [Tool] {
@@ -173,6 +173,19 @@ final class MCPServer {
              description: "Read (and clear) messages other linked agents have sent to this agent.",
              schema: ["type": "object", "properties": [:]]) { _ in
             try self.call("link.inbox")
+        },
+        Tool(name: "send_to_phone",
+             description: "Send the user a message on their phone (Telegram), optionally with files: screenshots and images arrive as photos, other files as documents, and HTML files (reports, prototypes) can also be opened rendered from the message. It's highlighted in Pitwall too. Use it when the user asks you to send them something, or for a result worth their attention while away (a finished deliverable, a screenshot to review), not for routine progress. At most 10 an hour.",
+             schema: ["type": "object", "properties": [
+                "text": ["type": "string", "description": "The message. Markdown **bold** and ``` code blocks render."],
+                "title": ["type": "string", "description": "A short headline, shown bold above the message."],
+                "files": ["type": "array", "items": ["type": "string"], "description": "Files to attach (absolute paths, or relative to your working directory). Up to 10, 50 MB each."],
+             ], "required": ["text"]]) { a in
+            var args: [String: String] = ["text": a["text"] as? String ?? "", "cwd": FileManager.default.currentDirectoryPath]
+            if let t = a["title"] as? String { args["title"] = t }
+            if let f = a["files"] as? [String] { args["files"] = f.joined(separator: "\n") }
+            else if let f = a["files"] as? String { args["files"] = f }
+            return try self.call("phone.send", args: args)
         },
         Tool(name: "close_tile",
              description: "Close a tile on the canvas.",

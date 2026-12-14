@@ -7,7 +7,7 @@ enum AwayFormat {
     /// Text from outside (commands, titles, previews): markers in it stay literal.
     static func literal(_ s: String) -> String {
         s.replacingOccurrences(of: "\u{1}", with: "").replacingOccurrences(of: "\u{2}", with: "")
-            .replacingOccurrences(of: "**", with: "\u{1}*\u{1}*")   // broken up, restored on render
+            .replacingOccurrences(of: "*", with: "\u{1}*\u{1}")   // so no ** forms, even next to our own; restored on render
             .replacingOccurrences(of: "```", with: "\u{1}`\u{1}`\u{1}`")
     }
 

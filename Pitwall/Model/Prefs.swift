@@ -60,6 +60,8 @@ final class Prefs: ObservableObject {
     /// "Finished" messages for chats and wall agents while away.
     @Published var awayDoneNotices: Bool { didSet { d.set(awayDoneNotices, forKey: "awayDoneNotices") } }
     /// The Telegram Mini App (served through a Cloudflare quick tunnel).
+    /// Agents can send messages and files to the paired Telegram chat (send_to_phone).
+    @Published var agentPhone: Bool { didSet { d.set(agentPhone, forKey: "agentPhone") } }
     @Published var miniApp: Bool { didSet { d.set(miniApp, forKey: "miniApp"); DispatchQueue.main.async { MiniApp.shared.sync() } } }
 
     // MARK: Terminal
@@ -100,6 +102,7 @@ final class Prefs: ObservableObject {
         awayUnansweredMinutes = d.object(forKey: "awayUnansweredMinutes") as? Double ?? 3
         awayDoneNotices = b("awayDoneNotices", true)
         miniApp = b("miniApp", false)
+        agentPhone = b("agentPhone", true)
     }
 
     /// Animations are on only if enabled here and macOS Reduce Motion is off.

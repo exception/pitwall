@@ -1661,6 +1661,8 @@ struct ChatItemView: View {
                 QuestionCard(ask: q, session: session)
             } else if call.sub != nil {
                 SubagentRow(id: item.id, call: call, session: session)
+            } else if let p = PhoneCard.sendID(call) {
+                PhoneCard(id: p)
             } else {
                 ToolRow(call: call, ask: session.ask(forTool: item.id), session: session)
             }

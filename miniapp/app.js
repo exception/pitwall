@@ -38,6 +38,7 @@
   const engine = (kind) => (S.engines && S.engines[kind]) || { models: [], efforts: [], perms: [] };
   const engineOf = (c) => engine(agent(c.agent).engine);
   const effortsFor = (e, model) => (e.models.find((m) => m.id === model) || {}).efforts || e.efforts;
+  const bytes = (n) => n < 1024 ? n + " B" : n < 1048576 ? Math.round(n / 1024) + " KB" : (n / 1048576).toFixed(1) + " MB";
   const label = (list, id) => (list.find((x) => x.id === id) || {}).label || id || "Default";
 
   function avatar(a, state, size) {
@@ -162,6 +163,14 @@
       case "user": return `<div class="msg user">${esc(it.text)}</div>`;
       case "agent": return `<div class="msg agent">${md(it.text)}</div>`;
       case "tool": return `<div class="tool${it.status === "failed" || it.res === "Denied" ? " bad" : ""}"><div class="l"><b>${esc(it.name)}</b><span class="a">${esc(it.arg)}</span><span class="x">${esc(it.res || "")}</span></div></div>`;
+      case "phone": {
+        const imgs = it.files.filter((f) => f.kind === "image")
+          .map((f) => `<img src="${esc(API.fileURL(it.sent, f.i))}" alt="${esc(f.name)}" data-sentfile="${esc(it.sent)}" data-i="${f.i}" data-kind="image" data-name="${esc(f.name)}">`).join("");
+        const others = it.files.filter((f) => f.kind !== "image")
+          .map((f) => `<button class="pfile" data-sentfile="${esc(it.sent)}" data-i="${f.i}" data-kind="${f.kind}" data-name="${esc(f.name)}">${f.kind === "html" ? "Open" : "File"}<b>${esc(f.name)}</b><span class="x">${bytes(f.size)}</span></button>`).join("");
+        const st = it.status === "failed" ? `<span class="x bad">Couldn't send</span>` : it.status === "sending" ? `<span class="x">Sending…</span>` : "";
+        return `<div class="phone"><div class="ph"><b>Sent to your phone</b>${st}</div>${it.title ? `<div class="pt">${esc(it.title)}</div>` : ""}${it.text ? `<div class="pb">${md(it.text)}</div>` : ""}${imgs ? `<div class="pimgs">${imgs}</div>` : ""}${others}</div>`;
+      }
       case "notice": return `<div class="divider${it.err ? " err" : ""}">${esc(it.text)}</div>`;
       case "divider": return `<div class="divider">${esc(it.text)}</div>`;
       case "ask": {
@@ -236,7 +245,7 @@
     backButton(true);
   }
   function closeSheet() {
-    $("#sheet-scrim").classList.remove("on"); $("#sheet").classList.remove("on");
+    $("#sheet-scrim").classList.remove("on"); $("#sheet").classList.remove("on", "tall");
     backButton(!!ui.chat);
   }
   $("#sheet-scrim").addEventListener("click", closeSheet);
@@ -311,6 +320,18 @@
       });
   }
 
+  // A file an agent sent: HTML renders in a sandboxed frame (it can't reach
+  // this app or the Mac), images show full size, anything else opens outside.
+  function openSent(id, i, kind, name) {
+    const src = API.fileURL(id, i);
+    if (kind !== "html" && kind !== "image") { try { tg.openLink(new URL(src, location.href).href); } catch (_) { location.href = src; } return; }
+    const body = kind === "html"
+      ? `<iframe class="artifact" sandbox="allow-scripts allow-popups allow-forms" src="${esc(src)}"></iframe>`
+      : `<img class="artifact-img" src="${esc(src)}" alt="${esc(name)}">`;
+    openSheet(`<h3>${esc(name)}</h3>${body}<div class="sheet-actions" style="margin-top:12px"><button class="btn" data-close>Close</button></div>`,
+      (sh) => { sh.classList.add("tall"); sh.querySelector("[data-close]").addEventListener("click", closeSheet); });
+  }
+
   let toastT;
   function toast(text) { const t = $("#toast"); t.textContent = text; t.classList.add("on"); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove("on"), 2000); }
   const guard = (p) => Promise.resolve(p).catch((e) => { haptic("err"); toast(e.message); throw e; });
@@ -329,6 +350,9 @@
       try { await guard(API.answer(b.dataset.pickq, "answer", { [b.dataset.qid]: [b.dataset.label] })); haptic("ok"); toast("Answered"); } catch (_) {}
     }));
     root.querySelectorAll("[data-newwith]").forEach((b) => b.addEventListener("click", () => openNewChat(b.dataset.newwith)));
+    root.querySelectorAll("[data-sentfile]").forEach((b) => b.addEventListener("click", (ev) => {
+      ev.stopPropagation(); haptic("light"); openSent(b.dataset.sentfile, Number(b.dataset.i), b.dataset.kind, b.dataset.name);
+    }));
     root.querySelectorAll("[data-peek]").forEach((b) => b.addEventListener("click", () => openPeek(b.dataset.peek)));
     root.querySelectorAll("[data-ws]").forEach((b) => b.addEventListener("click", () => { haptic("light"); ui.ws = b.dataset.ws; localStorage.setItem("pw.ws", ui.ws); closeSheet(); render(true); }));
     root.querySelectorAll("[data-mode]").forEach((b) => b.addEventListener("click", async () => { haptic("light"); try { await guard(API.setMode(ws().id, b.dataset.mode)); toast(b.dataset.mode === "harness" ? "The Mac shows Harness" : "The Mac shows the wall"); } catch (_) {} }));
@@ -379,6 +403,10 @@
     started = true;
     if (start) { const cid = start.replace(/^chat_/, ""); if (S.chats.some((c) => c.id === cid)) openChat(cid); }
     if (Q.get("sheet") === "new") openNewChat(Q.get("agent")); else if (Q.get("sheet") === "ws") openWorkspaces();
+    // An "Open <file>" button on a Telegram message: ?sent=p-…&file=N.
+    if (Q.get("sent")) API.sent(Q.get("sent")).then((p) => {
+      const f = p.files[Number(Q.get("file") || 0)]; if (f) openSent(p.sent, f.i, f.kind, f.name);
+    }).catch((e) => toast(e.message));
     if (Q.get("send")) setTimeout(() => API.send(ui.chat, Q.get("send")), 300);
   }
 

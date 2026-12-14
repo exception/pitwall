@@ -64,6 +64,8 @@ struct MessageRef: Hashable, Codable {
 struct ChannelButton {
     var label: String
     var data: String
+    /// A Telegram Web App button: opens this URL in the Mini App instead of calling back.
+    var webApp: String? = nil
 }
 
 protocol AwayChannel: AnyObject {
@@ -215,7 +217,10 @@ final class TelegramChannel: AwayChannel {
     }
 
     private static func keyboard(_ buttons: [[ChannelButton]]) -> [String: Any] {
-        ["inline_keyboard": buttons.map { row in row.map { ["text": $0.label, "callback_data": $0.data] } }]
+        ["inline_keyboard": buttons.map { row in row.map { b -> [String: Any] in
+            if let u = b.webApp { return ["text": b.label, "web_app": ["url": u]] }
+            return ["text": b.label, "callback_data": b.data]
+        } }]
     }
 
     /// Text in the relay's markup, as HTML; if Telegram refuses the markup, as plain text.
@@ -239,6 +244,40 @@ final class TelegramChannel: AwayChannel {
             let mid = ((o?["result"] as? [String: Any])?["message_id"]).map { "\($0)" }
             done(mid.map { MessageRef(channel: id, chat: chat, id: $0) })
         }
+    }
+
+    /// Sends a file (sendPhoto, sendDocument) as multipart form data.
+    func upload(_ method: String, field: String, file: URL, params: [String: String],
+                done: @escaping ([String: Any]?) -> Void) {
+        guard let u = url(method), let chat = config().chatID, let data = try? Data(contentsOf: file) else { done(nil); return }
+        var fields = params
+        fields["chat_id"] = chat
+        let (body, boundary) = Self.multipart(fields, field: field, filename: file.lastPathComponent, data: data)
+        var r = URLRequest(url: u)
+        r.httpMethod = "POST"
+        r.timeoutInterval = 300
+        r.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        session.uploadTask(with: r, from: body) { [weak self] data, _, err in
+            let o = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            DispatchQueue.main.async {
+                let ok = (o?["ok"] as? Bool) == true
+                self?.noteResult(method, ok: ok, o, err)
+                done(ok ? o : nil)
+            }
+        }.resume()
+    }
+
+    static func multipart(_ fields: [String: String], field: String, filename: String, data: Data,
+                          boundary: String = "pitwall-" + UUID().uuidString) -> (Data, String) {
+        var b = Data()
+        let quoted = { (s: String) in s.replacingOccurrences(of: "\"", with: "%22").replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: "") }
+        for (k, v) in fields.sorted(by: { $0.key < $1.key }) {
+            b.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(k)\"\r\n\r\n\(v)\r\n".utf8))
+        }
+        b.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(field)\"; filename=\"\(quoted(filename))\"\r\nContent-Type: application/octet-stream\r\n\r\n".utf8))
+        b.append(data)
+        b.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        return (b, boundary)
     }
 
     func edit(_ ref: MessageRef, text: String, buttons: [[ChannelButton]]) {

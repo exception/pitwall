@@ -3,7 +3,9 @@
 PITWALL_TELEGRAM_API (honoured only in PITWALL_HOME test instances).
 
   POST /bot<token>/<method>   getMe, getUpdates (long poll), sendMessage,
-                              editMessageText, answerCallbackQuery
+                              editMessageText, answerCallbackQuery, and
+                              sendPhoto/sendDocument as multipart uploads
+                              (logged with the file's name and size)
   POST /_push                 queue an update (update_id is filled in)
   GET  /_log                  every Bot API call so far, as JSON
 
@@ -15,6 +17,25 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 lock = threading.Condition()
 updates, log = [], []
 next_update, next_message = [1], [100]
+
+
+def multipart(raw, boundary):
+    """Fields as strings; a file part as {"file": name, "size": bytes}."""
+    out = {}
+    for part in raw.split(b"--" + boundary.encode()):
+        if b"\r\n\r\n" not in part:
+            continue
+        head, _, data = part.partition(b"\r\n\r\n")
+        data = data[:-2] if data.endswith(b"\r\n") else data
+        h = head.decode(errors="replace")
+        name = h.split('name="', 1)[1].split('"', 1)[0] if 'name="' in h else None
+        if not name:
+            continue
+        if 'filename="' in h:
+            out[name] = {"file": h.split('filename="', 1)[1].split('"', 1)[0], "size": len(data)}
+        else:
+            out[name] = data.decode(errors="replace")
+    return out
 
 
 class H(BaseHTTPRequestHandler):
@@ -32,6 +53,9 @@ class H(BaseHTTPRequestHandler):
     def body(self):
         n = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n) if n else b"{}"
+        ctype = self.headers.get("Content-Type") or ""
+        if ctype.startswith("multipart/form-data"):
+            return multipart(raw, ctype.split("boundary=", 1)[1])
         try:
             return json.loads(raw or b"{}")
         except Exception:
@@ -70,7 +94,7 @@ class H(BaseHTTPRequestHandler):
             log.append({"method": method, "params": p})
         if method == "getMe":
             return self.reply({"ok": True, "result": {"id": 42, "is_bot": True, "username": "pitwall_test_bot"}})
-        if method == "sendMessage":
+        if method in ("sendMessage", "sendPhoto", "sendDocument"):
             with lock:
                 mid = next_message[0]
                 next_message[0] += 1
