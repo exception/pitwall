@@ -102,6 +102,7 @@ final class AwayRelay: ObservableObject {
     func update(_ change: (inout ChannelsConfig) -> Void) {
         change(&config)
         config.save()
+        DispatchQueue.main.async { MiniApp.shared.sync() }
     }
 
     /// A channel's token changed: reconnect it.

@@ -6,6 +6,7 @@ import AppKit
 struct AwaySettings: View {
     @ObservedObject var prefs: Prefs
     @ObservedObject private var relay = AwayRelay.shared
+    @ObservedObject private var miniApp = MiniApp.shared
     @State private var telegramToken = ""
     @State private var slackBot = ""
     @State private var slackApp = ""
@@ -33,7 +34,9 @@ struct AwaySettings: View {
             }
             telegramCard
             slackCard
-            Text("Pitwall only makes outbound connections; nothing on your Mac listens to the internet. Only your paired account can answer, each request expires after 30 minutes, and Always allow stays on the Mac. Commands are sent as typed; file contents, diffs and environment values are not. Tokens are kept in the Keychain. Workspaces and agents can turn relaying off in their loadout.")
+            Text(prefs.miniApp
+                 ? "The Mini App reaches Pitwall on this Mac through a Cloudflare quick tunnel, and every request must be signed by Telegram for your paired account. It shows your chats' messages, tool calls and terminal output, and can start chats and answer approvals. Approval messages expire after 30 minutes. Tokens are kept in the Keychain."
+                 : "Pitwall only makes outbound connections; nothing on your Mac listens to the internet. Only your paired account can answer, each request expires after 30 minutes, and Always allow stays on the Mac. Commands are sent as typed; file contents, diffs and environment values are not. Tokens are kept in the Keychain. Workspaces and agents can turn relaying off in their loadout.")
                 .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -77,7 +80,23 @@ struct AwaySettings: View {
                         .buttonStyle(.action(.secondary))
                     Button("Pair again") { relay.unpair(relay.telegram); relay.startPairing(relay.telegram) }.buttonStyle(.action(.secondary))
                 }
+                Divider()
+                Row("Mini App", miniAppStatus, symbol: "iphone") {
+                    Toggle("", isOn: $prefs.miniApp).labelsHidden().toggleStyle(.switch)
+                }
             }
+        }
+    }
+
+    private var miniAppStatus: String {
+        switch miniApp.status {
+        case .off:
+            return MiniAppTunnel.binary == nil
+                ? "Chats, agents and workspaces in Telegram. Needs cloudflared (brew install cloudflared)."
+                : "Chats, agents and workspaces in Telegram, from the bot's menu button."
+        case .starting: return "Starting the tunnel…"
+        case .live(let u): return "Open it from the Pitwall button next to the message field · \(u.host ?? "")"
+        case .failed(let e): return e
         }
     }
 

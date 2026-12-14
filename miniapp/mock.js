@@ -1,0 +1,128 @@
+// Demo data with the same calls and events as api.js, for opening the app
+// outside Telegram (a browser, screenshots). api.js replaces it inside Telegram.
+(function () {
+  const now = Date.now(), min = 60e3;
+  const eff = [{ id: "low", label: "Low" }, { id: "medium", label: "Medium" }, { id: "high", label: "High" }, { id: "xhigh", label: "Extra high" }];
+  const engines = {
+    claude: { models: [{ id: "opus", label: "Opus 5.5", efforts: eff }, { id: "sonnet", label: "Sonnet 5.5", efforts: eff }, { id: "haiku", label: "Haiku 5.5", efforts: eff.slice(0, 3) }, { id: "fable", label: "Fable 5.2", efforts: eff }],
+      efforts: eff,
+      perms: [{ id: "default", label: "Ask", detail: "Ask before edits and commands" }, { id: "acceptEdits", label: "Accept edits", detail: "Edits go through, commands ask" }, { id: "auto", label: "Auto", detail: "A classifier approves safe actions" }, { id: "plan", label: "Plan", detail: "Read only, proposes a plan" }] },
+    codex: { models: [{ id: "gpt-5.5-codex", label: "GPT-5.5 Codex", efforts: eff.slice(0, 3) }, { id: "gpt-5.5", label: "GPT-5.5", efforts: eff.slice(0, 3) }],
+      efforts: eff.slice(0, 3),
+      perms: [{ id: "read-only", label: "Read only", detail: "Asks for everything" }, { id: "auto", label: "Workspace", detail: "Edits in the folder, asks to go outside" }, { id: "full", label: "Full access", detail: "No sandbox" }] },
+  };
+  const db = {
+    engines,
+    workspaces: [
+      { id: "b1", name: "Pitwall", color: 0, mode: "harness", folder: "~/personal/pitwall" },
+      { id: "b2", name: "Motordil", color: 1, mode: "code", folder: "~/work/motordil" },
+      { id: "b3", name: "Canopy", color: 2, mode: "harness", folder: "~/personal/canopy" },
+    ],
+    agents: [
+      { id: "a1", ws: "b1", name: "Builder", engine: "claude", color: 0, model: "opus" },
+      { id: "a2", ws: "b1", name: "Reviewer", engine: "codex", color: 3, model: "gpt-5.5-codex" },
+      { id: "a3", ws: "b1", name: "Release", engine: "claude", color: 2, model: "sonnet" },
+      { id: "a4", ws: "b2", name: "Backend", engine: "claude", color: 1, model: "opus" },
+      { id: "a5", ws: "b3", name: "Canopy", engine: "claude", color: 5, model: "sonnet" },
+    ],
+    chats: [
+      { id: "h1", ws: "b1", agent: "a1", title: "Telegram mini app", state: "working", at: now - 1 * min, preview: "Writing the initData check…", model: "opus", effort: "high", perm: "acceptEdits", cost: 1.84, fav: true },
+      { id: "h2", ws: "b1", agent: "a2", title: "Review multi-window tabs", state: "waiting", at: now - 4 * min, preview: "Wants to run swift test", model: "gpt-5.5-codex", effort: "medium", perm: "auto", cost: 0 },
+      { id: "h3", ws: "b1", agent: "a3", title: "Ship 0.2.4", state: "done", at: now - 38 * min, preview: "Notarized and stapled. DMG is at build/release/Pitwall-0.2.4.dmg", model: "sonnet", effort: "medium", perm: "default", cost: 0.42 },
+      { id: "h4", ws: "b1", agent: "a1", title: "Zoom perf on busy boards", state: "idle", at: now - 26 * 60 * min, preview: "Chrome now scales via bounds during live zoom.", model: "opus", effort: "high", perm: "acceptEdits", cost: 3.1 },
+      { id: "h5", ws: "b2", agent: "a4", title: "Auction close race", state: "error", at: now - 12 * min, preview: "cargo test failed: 2 tests", model: "opus", effort: "high", perm: "default", cost: 0.97 },
+      { id: "h6", ws: "b3", agent: "a5", title: "Sparkle appcast", state: "idle", at: now - 3 * 24 * 60 * min, preview: "Done.", model: "sonnet", effort: "low", perm: "default", cost: 0.12 },
+    ],
+    asks: [
+      { id: "c:h2:q1", ws: "b1", chat: "h2", kind: "tool", tool: "Bash", summary: "swift test --filter WindowsTests", detail: "", canAlways: true },
+      { id: "w:p1", ws: "b2", tile: "t4", who: "codex · bids-index", kind: "tool", tool: "Bash", summary: "cargo test -p auctions", detail: "", canAlways: false },
+    ],
+    tiles: [
+      { id: "t1", ws: "b1", kind: "agent", title: "claude · pw-fix-restore", state: "working", sub: "Editing Daemon.swift", readable: true },
+      { id: "t2", ws: "b1", kind: "server", title: "npm run dev · video", state: "idle", sub: "localhost:3000", readable: true },
+      { id: "t3", ws: "b1", kind: "pr", title: "PR #212 · Multi-window", state: "done", sub: "Checks passed" },
+      { id: "t4", ws: "b2", kind: "agent", title: "codex · bids-index", state: "waiting", sub: "Needs approval", readable: true },
+      { id: "t5", ws: "b2", kind: "terminal", title: "zsh · backend-rust", state: "idle", sub: "~/work/motordil/backend-rust", readable: true },
+    ],
+  };
+  const tx = {
+    h1: [
+      { k: "user", text: "Make a Telegram mini app so I can control chats, agents and workspaces from my phone." },
+      { k: "agent", text: "I'll start with the UI, then the transport. Reading the Away relay first." },
+      { k: "tool", name: "Read", arg: "Pitwall/Away/AwayRemote.swift", res: "158 lines" },
+      { k: "tool", name: "Read", arg: "Pitwall/Away/AwayChannels.swift", res: "451 lines" },
+      { k: "agent", text: "The bot already long-polls Telegram, so pairing is done. The mini app needs an HTTPS URL that reaches the Mac." },
+      { k: "tool", name: "Write", arg: "miniapp/index.html", res: "+34 −0" },
+    ],
+    h2: [
+      { k: "user", text: "Review the multi-window tabs branch. Focus on toasts and restore." },
+      { k: "agent", text: "Reading Windows.swift and the restore path." },
+      { k: "tool", name: "Read", arg: "Pitwall/App/Windows.swift", res: "612 lines" },
+      { k: "ask", ask: "c:h2:q1" },
+    ],
+    h3: [
+      { k: "user", text: "Cut 0.2.4." },
+      { k: "tool", name: "Bash", arg: "scripts/release.sh", res: "exit 0" },
+      { k: "agent", text: "Notarized and stapled. DMG is at `build/release/Pitwall-0.2.4.dmg`. Want me to publish it?" },
+      { k: "divider", text: "Model set to Sonnet 5.5 · from next turn" },
+    ],
+  };
+  const peeks = { t1: "$ claude\n⏺ Update(CLI/Daemon.swift)\n  ⎿  Updated with 4 additions\n⏺ Running tests…\n  ⎿  Test Suite 'All tests' passed\n✻ Thinking… (12s · esc to interrupt)", t5: "erik@mac backend-rust % cargo build\n   Compiling auctions v0.4.1\n    Finished dev [unoptimized] in 41.2s\nerik@mac backend-rust % " };
+  let n = 0; const iid = () => "i" + ++n;
+  Object.values(tx).forEach((l) => l.forEach((i) => (i.id = iid())));
+
+  const subs = new Set();
+  let watching = null;
+  const chat = (id) => db.chats.find((c) => c.id === id);
+  const items = (id) => (tx[id] ||= []);
+  const chatData = (id) => { const c = chat(id); return { id, items: JSON.parse(JSON.stringify(items(id))), state: c.state, queued: [], activity: c.state === "working" ? c.preview : undefined }; };
+  const emit = () => { subs.forEach((f) => f({ type: "state" })); if (watching) { const d = chatData(watching); subs.forEach((f) => f({ type: "chat", data: d })); } };
+  const push = (cid, it) => { it.id = iid(); items(cid).push(it); };
+
+  function fakeTurn(c, text) {
+    c.state = "working"; c.at = Date.now(); c.preview = "Thinking"; emit();
+    const steps = [[700, { k: "tool", name: "Grep", arg: text.split(" ").slice(0, 3).join(" "), res: "7 matches" }, "Searching"],
+      [1500, { k: "tool", name: "Read", arg: "Pitwall/Harness/HarnessSession.swift", res: "840 lines" }, "Reading"],
+      [2600, { k: "agent", text: "On it. I found where that lives and I'm making the change now." }, "Writing"]];
+    steps.forEach(([ms, it, p]) => setTimeout(() => { push(c.id, it); c.preview = p; emit(); }, ms));
+    setTimeout(() => { c.state = "done"; c.preview = "On it. I found where that lives…"; c.cost = (c.cost || 0) + 0.21; emit(); }, 2900);
+  }
+
+  window.PitwallAPI = {
+    demo: true,
+    connected: true,
+    get state() { return db; },
+    subscribe: (f) => (subs.add(f), () => subs.delete(f)),
+    watchChat: (cid) => { watching = cid; },
+    chat: async (cid) => chatData(cid),
+    peek: async (tid) => peeks[tid] || "(no output yet)",
+    send: async (cid, text) => {
+      const c = chat(cid); push(cid, { k: "user", text });
+      const busy = c.state === "working" || c.state === "waiting";
+      if (!busy) fakeTurn(c, text); else emit();
+      return { queued: busy };
+    },
+    newChat: async ({ ws, agent, model, text }) => {
+      const a = db.agents.find((x) => x.id === agent);
+      const c = { id: "h" + Math.random().toString(36).slice(2, 7), ws, agent, title: text.split(/\s+/).slice(0, 5).join(" "), state: "idle", at: Date.now(), preview: "", model: model || a.model, effort: "medium", perm: engines[a.engine].perms[0].id, cost: 0 };
+      db.chats.unshift(c);
+      await window.PitwallAPI.send(c.id, text);
+      return { id: c.id };
+    },
+    answer: async (askID, decision) => {
+      const q = db.asks.find((x) => x.id === askID); if (!q) return;
+      db.asks = db.asks.filter((x) => x.id !== askID);
+      if (q.chat) {
+        const t = items(q.chat), i = t.findIndex((x) => x.ask === askID);
+        if (i >= 0) t[i] = { id: t[i].id, k: "tool", name: q.tool, arg: q.summary, res: decision === "deny" ? "Denied" : "Allowed" };
+        push(q.chat, { k: "divider", text: (decision === "deny" ? "Denied" : "Allowed") + " from Telegram" });
+        const c = chat(q.chat);
+        if (decision !== "deny") fakeTurn(c, q.summary); else { c.state = "idle"; emit(); }
+      } else emit();
+    },
+    stop: async (cid) => { const c = chat(cid); c.state = "idle"; c.preview = "Stopped"; push(cid, { k: "divider", text: "Stopped" }); emit(); },
+    setOption: async (cid, key, value) => { chat(cid)[key] = value; emit(); },
+    favorite: async (cid) => { const c = chat(cid); c.fav = !c.fav; emit(); },
+    setMode: async (ws, mode) => { db.workspaces.find((x) => x.id === ws).mode = mode; emit(); },
+  };
+})();

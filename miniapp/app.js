@@ -1,0 +1,406 @@
+(function () {
+  const API = window.PitwallAPI;
+  const tg = window.Telegram && window.Telegram.WebApp;
+  const COLORS = ["#E08A00", "#2563EB", "#16874A", "#7C4DDB", "#D9467A", "#0E7C86"];
+  const STATE = { working: "Working", waiting: "Needs you", done: "Finished", error: "Error", idle: "Idle" };
+  const $ = (s, el = document) => el.querySelector(s);
+  const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+  const md = (s) => esc(s).replace(/```[a-z]*\n?([\s\S]*?)```/g, "<pre>$1</pre>").replace(/`([^`\n]+)`/g, "<code>$1</code>").replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
+  const ago = (t) => { const s = (Date.now() - t) / 1e3; return s < 60 ? "now" : s < 3600 ? Math.floor(s / 60) + "m" : s < 86400 ? Math.floor(s / 3600) + "h" : Math.floor(s / 86400) + "d"; };
+  const haptic = (k) => { try { k === "ok" || k === "warn" || k === "err" ? tg.HapticFeedback.notificationOccurred({ ok: "success", warn: "warning", err: "error" }[k]) : tg.HapticFeedback.impactOccurred(k || "light"); } catch (_) {} };
+  const Q = new URLSearchParams(location.search);
+  const inTelegram = !!(tg && tg.initData);
+
+  let S = API.state;
+  const ui = { tab: Q.get("tab") || "chats", ws: localStorage.getItem("pw.ws"), chat: null, data: null };
+
+  // ---------- Telegram chrome ----------
+  if (inTelegram) {
+    tg.ready(); tg.expand();
+    try { tg.disableVerticalSwipes(); } catch (_) {}
+    const applyTheme = () => {
+      document.documentElement.classList.toggle("light", tg.colorScheme === "light");
+      const bg = getComputedStyle(document.documentElement).getPropertyValue("--canvas").trim();
+      try { tg.setHeaderColor(bg); tg.setBackgroundColor(bg); tg.setBottomBarColor && tg.setBottomBarColor(bg); } catch (_) {}
+    };
+    applyTheme(); tg.onEvent("themeChanged", applyTheme);
+    tg.BackButton.onClick(() => back());
+  } else if (matchMedia("(prefers-color-scheme: light)").matches) {
+    document.documentElement.classList.add("light");
+  }
+  if (Q.get("theme")) document.documentElement.classList.toggle("light", Q.get("theme") === "light");
+  const backButton = (show) => { if (inTelegram) show ? tg.BackButton.show() : tg.BackButton.hide(); };
+
+  const ws = () => S.workspaces.find((w) => w.id === ui.ws) || S.workspaces.find((w) => w.id === S.current) || S.workspaces[0];
+  const agent = (id) => S.agents.find((a) => a.id === id) || { id, name: "Agent", color: 0, engine: "claude" };
+  const chatsIn = (wsID) => S.chats.filter((c) => c.ws === wsID);
+  const asksFor = (cid) => S.asks.filter((q) => q.chat === cid);
+  const engine = (kind) => (S.engines && S.engines[kind]) || { models: [], efforts: [], perms: [] };
+  const engineOf = (c) => engine(agent(c.agent).engine);
+  const effortsFor = (e, model) => (e.models.find((m) => m.id === model) || {}).efforts || e.efforts;
+  const label = (list, id) => (list.find((x) => x.id === id) || {}).label || id || "Default";
+
+  function avatar(a, state, size) {
+    const st = state ? `<span class="st s-${state}${state === "working" ? " pulse" : ""}"></span>` : "";
+    const style = `background:${COLORS[a.color % COLORS.length]}` + (size ? `;width:${size}px;height:${size}px;font-size:${Math.round(size / 2.6)}px;border-radius:${Math.round(size / 3.2)}px` : "");
+    return `<span class="avatar" style="${style}">${esc(a.name.slice(0, 2))}${st}</span>`;
+  }
+
+  // ---------- Header / tabs ----------
+  function renderTop() {
+    const w = ws();
+    $(".ws-swatch").style.background = w ? COLORS[w.color % COLORS.length] : "var(--idle)";
+    $(".ws-name").textContent = w ? w.name : "Pitwall";
+    $("#conn").classList.toggle("off", !API.connected);
+    document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === ui.tab));
+    const inChat = !!ui.chat;
+    $("#tabs").classList.toggle("hidden", inChat);
+    $("#fab").classList.toggle("hidden", inChat || ui.tab === "wall" || !w);
+    $("#top").style.display = inChat ? "none" : "";
+    backButton(inChat || $("#sheet").classList.contains("on"));
+  }
+  document.querySelectorAll("#tabs button").forEach((b) => b.addEventListener("click", () => { haptic("light"); ui.tab = b.dataset.tab; render(true); }));
+  $("#ws-btn").addEventListener("click", () => openWorkspaces());
+  $("#fab").addEventListener("click", () => openNewChat());
+
+  function render(animate) {
+    renderTop();
+    const v = $("#view");
+    v.className = ui.chat ? "chat-mode" : "";
+    if (!S.workspaces.length) {
+      v.innerHTML = `<div class="empty">${API.connected ? "No workspaces yet." : "Connecting to your Mac…"}</div>`;
+      return;
+    }
+    v.innerHTML = ui.chat ? chatView() : ui.tab === "chats" ? chatsView() : ui.tab === "agents" ? agentsView() : wallView();
+    if (animate) { v.classList.remove("view-enter"); void v.offsetWidth; v.classList.add("view-enter"); }
+    bind(v);
+    if (ui.chat) scrollStream(false);
+  }
+
+  // ---------- Chats tab ----------
+  function chatRow(c) {
+    const a = agent(c.agent), asks = asksFor(c.id).length;
+    return `<button class="row" data-open="${c.id}">
+      ${avatar(a, c.state)}
+      <div class="body"><div class="title"><span class="t">${esc(c.title)}</span>${c.fav ? '<span class="star">★</span>' : ""}</div>
+      <div class="sub">${esc(a.name)} · ${esc(c.preview || STATE[c.state])}</div></div>
+      <div class="meta">${ago(c.at)}${asks ? '<span class="badge amber">Needs you</span>' : c.state === "error" ? '<span class="badge" style="color:var(--red)">Error</span>' : ""}</div>
+    </button>`;
+  }
+  const verb = (tool) => ({ Bash: "Run a command", Edit: "Edit a file", Write: "Write a file", MultiEdit: "Edit a file", WebFetch: "Fetch a page", Read: "Read a file" })[tool] || "Use " + tool;
+  function askButtons(q, withOpen) {
+    if (q.kind === "question") {
+      const qs = q.questions || [];
+      if (qs.length !== 1 || qs[0].multi) return q.chat && withOpen ? `<div class="btns"><button class="btn" data-open="${q.chat}">Answer in the chat</button></div>` : `<div class="hint">Several questions: answer them on the Mac.</div>`;
+      return `<div class="opts">${qs[0].options.map((o) => `<button class="btn" data-pickq="${esc(q.id)}" data-qid="${esc(qs[0].id)}" data-label="${esc(o.label)}">${esc(o.label)}${o.detail ? `<span class="od">${esc(o.detail)}</span>` : ""}</button>`).join("")}</div>`;
+    }
+    const middle = withOpen && q.chat ? `<button class="btn" data-open="${q.chat}">Open</button>` : q.canAlways ? `<button class="btn" data-answer="${esc(q.id)}" data-d="always">Always allow</button>` : "";
+    return `<div class="btns"><button class="btn danger" data-answer="${esc(q.id)}" data-d="deny">Deny</button>${middle}<button class="btn primary" data-answer="${esc(q.id)}" data-d="allow">Allow</button></div>`;
+  }
+  function askBody(q) {
+    if (q.kind === "question") return (q.questions || []).map((x) => `<div class="qtext">${esc(x.text)}</div>`).join("");
+    const extra = q.detail && q.detail !== q.summary ? "\n" + esc(q.detail) : "";
+    return `<div class="what">${esc(verb(q.tool))}<pre>${esc(q.summary)}${extra}</pre></div>`;
+  }
+  function askCard(q) {
+    const w = S.workspaces.find((x) => x.id === q.ws);
+    let who;
+    if (q.chat) {
+      const c = S.chats.find((x) => x.id === q.chat), a = agent(c ? c.agent : "");
+      who = `${avatar(a, null, 22)}<b>${esc(a.name)}</b><span class="t">· ${esc(c ? c.title : "")}</span>`;
+    } else {
+      who = `<span class="kind sm">${KIND.agent}</span><b>${esc(q.who || "Wall agent")}</b><span class="t">· on the wall</span>`;
+    }
+    const where = w && w.id !== ws().id ? `<span class="badge">${esc(w.name)}</span>` : "";
+    return `<div class="ask"><div class="who">${who}${where}</div>${askBody(q)}${askButtons(q, true)}</div>`;
+  }
+  function chatsView() {
+    const list = chatsIn(ws().id).sort((a, b) => b.at - a.at);
+    const asks = S.asks; // from every workspace: that's what you open the app for
+    const favs = list.filter((c) => c.fav), rest = list.filter((c) => !c.fav);
+    let h = "";
+    if (asks.length) h += `<div class="section">Needs you <span class="count">${asks.length}</span></div>` + asks.map(askCard).join("");
+    if (favs.length) h += `<div class="section">Favorites</div><div class="group">${favs.map(chatRow).join("")}</div>`;
+    h += `<div class="section">Recent</div>` + (rest.length ? `<div class="group">${rest.map(chatRow).join("")}</div>` : `<div class="empty">No ${favs.length ? "other " : ""}chats in ${esc(ws().name)}.<br>Tap + to start one.</div>`);
+    return h;
+  }
+
+  // ---------- Agents tab ----------
+  function agentsView() {
+    const as = S.agents.filter((a) => a.ws === ws().id);
+    if (!as.length) return `<div class="empty">No agents in ${esc(ws().name)}.<br>Add one on the Mac in Harness mode.</div>`;
+    return `<div class="section">Agents</div><div class="group">` + as.map((a) => {
+      const cs = chatsIn(ws().id).filter((c) => c.agent === a.id);
+      const live = cs.find((c) => c.state === "waiting") || cs.find((c) => c.state === "working");
+      return `<button class="row" data-newwith="${a.id}">${avatar(a, live && live.state)}
+        <div class="body"><div class="title"><span class="t">${esc(a.name)}</span></div>
+        <div class="sub">${a.engine === "codex" ? "Codex" : "Claude Code"} · ${esc(label(engine(a.engine).models, a.model))} · ${cs.length} chat${cs.length === 1 ? "" : "s"}</div></div>
+        <div class="meta"><span class="badge">New chat</span></div></button>`;
+    }).join("") + `</div>`;
+  }
+
+  // ---------- Wall tab ----------
+  const KIND = {
+    agent: '<svg viewBox="0 0 24 24"><path d="M12 3l2.5 5.5L20 11l-5.5 2.5L12 19l-2.5-5.5L4 11l5.5-2.5z"/></svg>',
+    terminal: '<svg viewBox="0 0 24 24"><path d="M5 7l5 5-5 5M12 17h7"/></svg>',
+    server: '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="7" rx="2"/><rect x="4" y="13" width="16" height="7" rx="2"/></svg>',
+    pr: '<svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2"/><circle cx="6" cy="18" r="2"/><circle cx="18" cy="18" r="2"/><path d="M6 8v8M18 16V9a3 3 0 0 0-3-3h-4"/></svg>',
+  };
+  function wallView() {
+    const w = ws(), ts = S.tiles.filter((t) => t.ws === w.id);
+    const modeSeg = `<div class="field" style="margin-top:12px"><label>Mode on the Mac</label><div class="seg">
+      <button data-mode="harness" class="${w.mode === "harness" ? "on" : ""}">Harness</button><button data-mode="code" class="${w.mode === "code" ? "on" : ""}">Code (wall)</button></div></div>`;
+    return modeSeg + `<div class="section">Tiles</div>` + (ts.length ? `<div class="group">` + ts.map((t) => `<button class="row tile-card" ${t.readable ? `data-peek="${t.id}"` : ""}>
+      <span class="kind">${KIND[t.kind] || KIND.terminal}</span>
+      <div class="body"><div class="title"><span class="t">${esc(t.title)}</span></div><div class="sub">${esc(t.sub)}</div></div>
+      <div class="meta"><span class="dot s-${t.state}${t.state === "working" ? " pulse" : ""}"></span></div></button>`).join("") + `</div>` : `<div class="empty">No terminals on this wall.</div>`);
+  }
+
+  // ---------- Chat view ----------
+  function itemHTML(it) {
+    switch (it.k) {
+      case "user": return `<div class="msg user">${esc(it.text)}</div>`;
+      case "agent": return `<div class="msg agent">${md(it.text)}</div>`;
+      case "tool": return `<div class="tool${it.status === "failed" || it.res === "Denied" ? " bad" : ""}"><div class="l"><b>${esc(it.name)}</b><span class="a">${esc(it.arg)}</span><span class="x">${esc(it.res || "")}</span></div></div>`;
+      case "notice": return `<div class="divider${it.err ? " err" : ""}">${esc(it.text)}</div>`;
+      case "divider": return `<div class="divider">${esc(it.text)}</div>`;
+      case "ask": {
+        const q = S.asks.find((x) => x.id === it.ask); if (!q) return "";
+        const need = `<span class="x" style="color:var(--amber-text)">Needs you</span>`;
+        const head = q.kind === "question" ? `<b>Question</b>${need}` : `<b>${esc(q.tool)}</b><span class="a">${esc(verb(q.tool))}</span>${need}`;
+        const extra = q.detail && q.detail !== q.summary ? "\n" + esc(q.detail) : "";
+        const body = q.kind === "question" ? askBody(q) : `<pre>${esc(q.summary)}${extra}</pre>`;
+        return `<div class="tool ask-tool"><div class="l">${head}</div>${body}${askButtons(q, false)}</div>`;
+      }
+    }
+    return "";
+  }
+  function streamHTML() {
+    const d = ui.data || { items: [] };
+    let h = d.items.map(itemHTML).join("");
+    if (d.live) h += `<div class="msg agent live">${md(d.live)}</div>`;
+    if (d.activity && d.state === "working") h += `<div class="activity"><span class="bar"></span>${esc(d.activity)}</div>`;
+    if (!d.items.length && !d.live) h += `<div class="empty">${d.gone ? "This chat is gone." : ui.data ? "No messages yet." : "Loading…"}</div>`;
+    return h;
+  }
+  function chatView() {
+    const c = S.chats.find((x) => x.id === ui.chat);
+    if (!c) return `<div class="empty">This chat is gone.</div>`;
+    const a = agent(c.agent), e = engineOf(c);
+    const busy = c.state === "working" || c.state === "waiting";
+    const queued = (ui.data && ui.data.queued) || [];
+    return `<div class="chat-head" style="padding-top:calc(10px + var(--tg-top))">
+        ${avatar(a, c.state)}
+        <div class="body"><div class="title">${esc(c.title)}</div><div class="sub"><span>${esc(a.name)}</span>·<span>${STATE[c.state]}</span>${c.cost >= 0.01 ? `·<span>$${c.cost.toFixed(2)}</span>` : ""}</div></div>
+        <button class="icon-btn" data-fav title="Favorite" style="color:${c.fav ? "var(--amber)" : "var(--text3)"}"><svg viewBox="0 0 24 24"><path d="M12 4l2.4 5 5.6.6-4.2 3.8 1.2 5.6L12 16.2 7 19l1.2-5.6L4 9.6 9.6 9z"/></svg></button>
+      </div>
+      <div class="stream" id="stream">${streamHTML()}</div>
+      <div class="composer">
+        <div class="chips">
+          <button class="chip" data-pick="model">Model <b>${esc(label(e.models, c.model))}</b></button>
+          <button class="chip" data-pick="effort">Effort <b>${esc(label(effortsFor(e, c.model), c.effort))}</b></button>
+          <button class="chip" data-pick="perm">Permissions <b>${esc(label(e.perms, c.perm))}</b></button>
+        </div>
+        ${queued.length ? `<div class="queued">Queued: ${queued.map(esc).join(" · ")}</div>` : busy ? `<div class="queued">${esc(a.name)} is mid-turn. What you send goes when this turn ends.</div>` : ""}
+        <div class="input-row"><textarea id="msg" rows="1" placeholder="Message ${esc(a.name)}"></textarea>
+          ${busy ? `<button class="send stop" data-stop title="Stop"><svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none"/></svg></button>` : ""}
+          <button class="send" id="send" disabled title="Send"><svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
+        </div>
+      </div>`;
+  }
+  function scrollStream(smooth) { const s = $("#stream"); if (s) s.scrollTo({ top: s.scrollHeight, behavior: smooth ? "smooth" : "auto" }); }
+  // Redraws only the transcript, following the bottom if you were there.
+  function refreshStream() {
+    const s = $("#stream"); if (!s) return;
+    const atBottom = s.scrollHeight - s.scrollTop - s.clientHeight < 80;
+    s.innerHTML = streamHTML(); bind(s);
+    if (atBottom) scrollStream(false);
+  }
+  async function openChat(cid) {
+    haptic("light");
+    ui.chat = cid; ui.data = null;
+    API.watchChat(cid);
+    render(true);
+    try { const d = await API.chat(cid); if (ui.chat === cid) { ui.data = d; keepDraft(() => render(false)); } } catch (e) { toast(e.message); }
+  }
+  function back() {
+    if ($("#sheet").classList.contains("on")) return closeSheet();
+    if (ui.chat) { ui.chat = null; ui.data = null; API.watchChat(null); render(true); }
+  }
+
+  // ---------- Sheets ----------
+  function openSheet(html, after) {
+    $("#sheet").innerHTML = `<div class="grab"></div>` + html;
+    $("#sheet-scrim").classList.add("on"); $("#sheet").classList.add("on");
+    bind($("#sheet")); after && after($("#sheet"));
+    backButton(true);
+  }
+  function closeSheet() {
+    $("#sheet-scrim").classList.remove("on"); $("#sheet").classList.remove("on");
+    backButton(!!ui.chat);
+  }
+  $("#sheet-scrim").addEventListener("click", closeSheet);
+
+  function openWorkspaces() {
+    haptic("light");
+    openSheet(`<h3>Workspaces</h3><div class="group">` + S.workspaces.map((w) => {
+      const cs = chatsIn(w.id), live = cs.filter((c) => c.state === "working").length, need = S.asks.filter((q) => q.ws === w.id).length;
+      return `<button class="opt" data-ws="${w.id}"><span class="ws-swatch" style="background:${COLORS[w.color % COLORS.length]};width:12px;height:12px"></span>
+        <div class="body"><div>${esc(w.name)}</div><div class="sub">${w.folder ? esc(w.folder) + " · " : ""}${live ? live + " working" : cs.length + (cs.length === 1 ? " chat" : " chats")}</div></div>
+        ${need ? `<span class="badge amber">${need} need you</span>` : ""}${w.id === ws().id ? '<span class="check">✓</span>' : ""}</button>`;
+    }).join("") + `</div>`);
+  }
+
+  function openPicker(which) {
+    const c = S.chats.find((x) => x.id === ui.chat), e = engineOf(c);
+    const list = { model: e.models, effort: effortsFor(e, c.model), perm: e.perms }[which];
+    const title = { model: "Model", effort: "Effort", perm: "Permissions" }[which];
+    openSheet(`<h3>${title}</h3>${which !== "perm" ? '<div class="field hint">Applies from the next turn.</div>' : ""}<div class="group">` +
+      list.map((o) => `<button class="opt" data-set="${which}" data-v="${esc(o.id)}"><div class="body"><div>${esc(o.label)}</div>${o.detail ? `<div class="sub">${esc(o.detail)}</div>` : ""}</div>${c[which] === o.id ? '<span class="check">✓</span>' : ""}</button>`).join("") + `</div>`);
+  }
+
+  function openNewChat(agentID) {
+    haptic("medium");
+    const w = ws(), as = S.agents.filter((a) => a.ws === w.id);
+    if (!as.length) return toast("Add an agent on the Mac first");
+    const draft = { ws: w.id, agent: agentID || as[0].id, model: null };
+    const draw = () => {
+      const a = agent(draft.agent), m = engine(a.engine);
+      if (!draft.model || !m.models.some((x) => x.id === draft.model)) draft.model = a.model || (m.models.find((x) => x.default) || m.models[0] || {}).id;
+      return `<h3>New chat in ${esc(w.name)}</h3>
+        <div class="field"><label>Agent</label><div class="seg" data-seg="agent">${as.map((x) => `<button data-v="${x.id}" class="${x.id === draft.agent ? "on" : ""}">${avatar(x, null, 22)}${esc(x.name)}</button>`).join("")}</div></div>
+        <div class="field"><label>Model</label><div class="seg" data-seg="model">${m.models.map((x) => `<button data-v="${esc(x.id)}" class="${x.id === draft.model ? "on" : ""}">${esc(x.label)}</button>`).join("")}</div></div>
+        <div class="field"><label>Message</label><textarea id="nc-text" placeholder="What should ${esc(a.name)} do?"></textarea></div>
+        <div class="sheet-actions"><button class="btn" data-close>Cancel</button><button class="btn primary" id="nc-go" disabled>Start chat</button></div>`;
+    };
+    const wire = (sh) => {
+      sh.querySelectorAll("[data-seg] button").forEach((b) => b.addEventListener("click", () => {
+        const k = b.closest("[data-seg]").dataset.seg; draft[k] = b.dataset.v; if (k === "agent") draft.model = null;
+        const t = $("#nc-text").value; haptic("light");
+        sh.innerHTML = `<div class="grab"></div>` + draw(); wire(sh);
+        $("#nc-text").value = t; $("#nc-go").disabled = !t.trim();
+      }));
+      const ta = $("#nc-text"), go = $("#nc-go");
+      ta.addEventListener("input", () => (go.disabled = !ta.value.trim()));
+      go.addEventListener("click", async () => {
+        go.disabled = true;
+        try {
+          const a = agent(draft.agent);
+          const r = await API.newChat({ ws: draft.ws, agent: draft.agent, model: draft.model !== a.model ? draft.model : "", text: ta.value.trim() });
+          haptic("ok"); closeSheet();
+          await waitFor(() => API.state.chats.some((c) => c.id === r.id), 3000);
+          S = API.state;
+          openChat(r.id);
+        } catch (e) { go.disabled = false; haptic("err"); toast(e.message); }
+      });
+      sh.querySelector("[data-close]").addEventListener("click", closeSheet);
+    };
+    openSheet(draw(), wire);
+  }
+  function waitFor(f, ms) { return new Promise((res) => { const t0 = Date.now(); (function loop() { if (f() || Date.now() - t0 > ms) return res(); setTimeout(loop, 80); })(); }); }
+
+  function openPeek(tid) {
+    const t = S.tiles.find((x) => x.id === tid);
+    openSheet(`<h3>${esc(t.title)}</h3><div class="peek" id="peek">Loading…</div>
+      <div class="sheet-actions" style="margin-top:12px"><button class="btn" data-close>Close</button><button class="btn" data-refresh>Refresh</button></div>`,
+      (sh) => {
+        const load = async () => { try { const p = $("#peek"); p.textContent = await API.peek(tid); p.scrollTop = p.scrollHeight; } catch (e) { toast(e.message); } };
+        sh.querySelector("[data-close]").addEventListener("click", closeSheet);
+        sh.querySelector("[data-refresh]").addEventListener("click", () => { haptic("light"); load(); });
+        load();
+      });
+  }
+
+  let toastT;
+  function toast(text) { const t = $("#toast"); t.textContent = text; t.classList.add("on"); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove("on"), 2000); }
+  const guard = (p) => Promise.resolve(p).catch((e) => { haptic("err"); toast(e.message); throw e; });
+
+  // ---------- Events ----------
+  function bind(root) {
+    root.querySelectorAll("[data-open]").forEach((b) => b.addEventListener("click", () => { closeSheet(); openChat(b.dataset.open); }));
+    root.querySelectorAll("[data-answer]").forEach((b) => b.addEventListener("click", async (ev) => {
+      ev.stopPropagation(); const d = b.dataset.d;
+      b.parentElement.querySelectorAll("button").forEach((x) => (x.disabled = true));
+      try { await guard(API.answer(b.dataset.answer, d)); haptic(d === "deny" ? "warn" : "ok"); toast(d === "deny" ? "Denied" : d === "always" ? "Always allowed" : "Allowed"); }
+      catch (_) { b.parentElement.querySelectorAll("button").forEach((x) => (x.disabled = false)); }
+    }));
+    root.querySelectorAll("[data-pickq]").forEach((b) => b.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      try { await guard(API.answer(b.dataset.pickq, "answer", { [b.dataset.qid]: [b.dataset.label] })); haptic("ok"); toast("Answered"); } catch (_) {}
+    }));
+    root.querySelectorAll("[data-newwith]").forEach((b) => b.addEventListener("click", () => openNewChat(b.dataset.newwith)));
+    root.querySelectorAll("[data-peek]").forEach((b) => b.addEventListener("click", () => openPeek(b.dataset.peek)));
+    root.querySelectorAll("[data-ws]").forEach((b) => b.addEventListener("click", () => { haptic("light"); ui.ws = b.dataset.ws; localStorage.setItem("pw.ws", ui.ws); closeSheet(); render(true); }));
+    root.querySelectorAll("[data-mode]").forEach((b) => b.addEventListener("click", async () => { haptic("light"); try { await guard(API.setMode(ws().id, b.dataset.mode)); toast(b.dataset.mode === "harness" ? "The Mac shows Harness" : "The Mac shows the wall"); } catch (_) {} }));
+    root.querySelectorAll("[data-pick]").forEach((b) => b.addEventListener("click", () => openPicker(b.dataset.pick)));
+    root.querySelectorAll("[data-set]").forEach((b) => b.addEventListener("click", async () => {
+      haptic("light"); closeSheet();
+      try { await guard(API.setOption(ui.chat, b.dataset.set, b.dataset.v)); toast(b.dataset.set === "perm" ? "Permissions set" : "Set · from the next turn"); } catch (_) {}
+    }));
+    const fav = root.querySelector("[data-fav]"); if (fav) fav.addEventListener("click", () => { haptic("light"); guard(API.favorite(ui.chat)).catch(() => {}); });
+    const stop = root.querySelector("[data-stop]"); if (stop) stop.addEventListener("click", () => { haptic("warn"); guard(API.stop(ui.chat)).then(() => toast("Stopping"), () => {}); });
+    const ta = root.querySelector("#msg"), send = root.querySelector("#send");
+    if (ta) {
+      const key = "pw.draft." + ui.chat, saved = sessionStorage.getItem(key);
+      if (saved && !ta.value) { ta.value = saved; send.disabled = !saved.trim(); }
+      ta.addEventListener("input", () => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 140) + "px"; send.disabled = !ta.value.trim(); sessionStorage.setItem(key, ta.value); });
+      ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) send.click(); });
+      send.addEventListener("click", async () => {
+        const text = ta.value.trim(); if (!text) return;
+        const cid = ui.chat;
+        ta.value = ""; ta.style.height = "auto"; send.disabled = true; sessionStorage.removeItem(key); haptic("light");
+        // Show it right away; the Mac's copy replaces it.
+        if (ui.data) { ui.data.items.push({ k: "user", text, id: "pending" }); refreshStream(); scrollStream(true); }
+        try { const r = await API.send(cid, text); if (r.queued) toast("Queued for when this turn ends"); }
+        catch (e) { haptic("err"); toast(e.message); ta.value = text; send.disabled = false; }
+      });
+    }
+  }
+
+  // Re-rendering the chat must not eat what you're typing.
+  function keepDraft(f) {
+    const ta = $("#msg"), v = ta ? ta.value : "", focus = document.activeElement === ta;
+    const s = $("#stream"), keep = s && s.scrollHeight - s.scrollTop - s.clientHeight > 80 ? s.scrollTop : null;
+    f();
+    const n = $("#msg");
+    if (n && v) { n.value = v; $("#send").disabled = !v.trim(); }
+    if (n && focus) n.focus();
+    if (keep !== null && $("#stream")) $("#stream").scrollTop = keep;
+  }
+
+  const pickWorkspace = () => { if (!ui.ws || !S.workspaces.some((w) => w.id === ui.ws)) ui.ws = S.current || (S.workspaces[0] && S.workspaces[0].id); };
+  const lastStates = {};
+  let started = false;
+  const start = (inTelegram && tg.initDataUnsafe && tg.initDataUnsafe.start_param) || Q.get("chat");
+
+  // Deep link: t.me/<bot>/<app>?startapp=chat_h-1234 opens that chat.
+  function boot() {
+    if (started || !S.workspaces.length) return;
+    started = true;
+    if (start) { const cid = start.replace(/^chat_/, ""); if (S.chats.some((c) => c.id === cid)) openChat(cid); }
+    if (Q.get("sheet") === "new") openNewChat(Q.get("agent")); else if (Q.get("sheet") === "ws") openWorkspaces();
+    if (Q.get("send")) setTimeout(() => API.send(ui.chat, Q.get("send")), 300);
+  }
+
+  API.subscribe((e) => {
+    S = API.state; pickWorkspace();
+    if (e.type === "chat") {
+      if (ui.chat && e.data.id === ui.chat) { ui.data = e.data; refreshStream(); }
+      return;
+    }
+    if (e.type === "conn") { renderTop(); if (!S.workspaces.length) render(false); return; }
+    // A chat you're in finished or needs you: a tap on the wrist.
+    for (const c of S.chats) {
+      const was = lastStates[c.id];
+      if (was && was !== c.state && c.id === ui.chat) haptic(c.state === "done" ? "ok" : c.state === "waiting" ? "warn" : "light");
+      lastStates[c.id] = c.state;
+    }
+    if (!started) { render(false); boot(); return; }
+    if ($("#sheet").classList.contains("on")) return; // don't yank a sheet you're using
+    keepDraft(() => render(false));
+  });
+
+  pickWorkspace();
+  render(false);
+  boot();
+})();

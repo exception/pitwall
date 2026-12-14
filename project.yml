@@ -35,6 +35,9 @@ targets:
       - path: Resources/Themes
         type: folder
         buildPhase: resources
+      - path: miniapp
+        type: folder
+        buildPhase: resources
     dependencies:
       - target: pitwall-cli
         embed: false
