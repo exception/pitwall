@@ -773,6 +773,30 @@ exec python3 $PWD/scripts/fake-engine.py \"\$(cat $FAKE/claude.fixture)\" \"\$@\
   local NEW=$(api -X POST -H "Content-Type: application/json" -d "{\"ws\":\"${WS% *}\",\"agent\":\"${WS#* }\",\"text\":\"Use the Bash tool to run exactly: touch p_new.txt\"}" $U/api/new | python3 -c "import json,sys; print(json.load(sys.stdin).get('id',''))")
   sleep 3
   check "new chat started from the app" '[[ -n "$NEW" ]] && grep -q "p_new.txt" $PITWALL_HOME/chats/$NEW.log'
+  # Files from the phone: uploaded into the chat's folder, sent as the Mac's "Attached:" list.
+  python3 -c "import os; open('$OUT/up.bin','wb').write(os.urandom(5*1024*1024))"
+  sips -s format png -z 64 64 /System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericDocumentIcon.icns --out $OUT/up.png >/dev/null 2>&1
+  local UP=$(api -X POST --data-binary @$OUT/up.png -H "Content-Type: application/octet-stream" "$U/api/upload?name=shot.png&chat=$ID")
+  local UPATH=$(print -r -- "$UP" | python3 -c "import json,sys; print(json.load(sys.stdin).get('path',''))")
+  local ATT=${UPATH:h:h}   # the attachments folder (support is the home itself in test instances)
+  check "photo uploads into the chat's folder" '[[ ${ATT:t} == attachments && $UPATH == $ATT/$ID/*shot.png ]] && cmp -s $UPATH $OUT/up.png'
+  check "a 5 MB file uploads (over the 4 MB API limit)" 'api -X POST --data-binary @$OUT/up.bin -H "Content-Type: application/octet-stream" "$U/api/upload?name=big.bin&chat=$ID" | grep -q big.bin'
+  check "stranger can't upload" '[[ $(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Init-Data: $STRANGER" --data-binary @$OUT/up.png "$U/api/upload?name=x.png") == 401 ]]'
+  check "the upload can be shown back" 'api -o $OUT/up-back.png "$U/api/attachment?path=$UPATH" && cmp -s $OUT/up-back.png $OUT/up.png'
+  check "nothing outside attachments can be read" '[[ $(api -s -o /dev/null -w "%{http_code}" "$U/api/attachment?path=$PITWALL_HOME/secrets.json") == 404 && $(api -s -o /dev/null -w "%{http_code}" "$U/api/attachment?path=$ATT/../secrets.json") == 404 ]]'
+  # The fixture's next turn asks again: answer it, so the file message goes out instead of queueing.
+  local ASK2=$(api $U/api/state | python3 -c "import json,sys; print(next((a['id'] for a in json.load(sys.stdin)['asks'] if a.get('chat')=='$ID'), ''))")
+  [[ -n $ASK2 ]] && api -X POST -H "Content-Type: application/json" -d "{\"ask\":\"$ASK2\",\"decision\":\"deny\"}" $U/api/answer >/dev/null
+  wait_chat done 20
+  api -X POST -H "Content-Type: application/json" -d "{\"chat\":\"$ID\",\"text\":\"look at this\",\"files\":[\"$UPATH\"]}" $U/api/send >/dev/null
+  sleep 2
+  check "message with a file reached the chat" 'grep -q "Attached:" $PITWALL_HOME/chats/$ID.log && grep -q "shot.png" $PITWALL_HOME/chats/$ID.log'
+  check "the chat shows the file on the phone" 'api "$U/api/chat?id=$ID" | grep -q "\"image\":true"'
+  check "a path outside attachments is refused" '[[ $(api -s -o /dev/null -w "%{http_code}" -X POST -H "Content-Type: application/json" -d "{\"chat\":\"$ID\",\"files\":[\"$PITWALL_HOME/secrets.json\"]}" $U/api/send) == 400 ]]'
+  local NUP=$(api -X POST --data-binary @$OUT/up.png -H "Content-Type: application/octet-stream" "$U/api/upload?name=first.png" | python3 -c "import json,sys; print(json.load(sys.stdin).get('path',''))")
+  local NEW2=$(api -X POST -H "Content-Type: application/json" -d "{\"ws\":\"${WS% *}\",\"agent\":\"${WS#* }\",\"files\":[\"$NUP\"]}" $U/api/new | python3 -c "import json,sys; print(json.load(sys.stdin).get('id',''))")
+  sleep 3
+  check "new chat from just a file; the file moves into its folder" '[[ -n $NEW2 && ! -e $NUP ]] && ls $ATT/$NEW2/*first.png >/dev/null 2>&1 && grep -q "first.png" $PITWALL_HOME/chats/$NEW2.log'
   check "stranger can't act" '[[ $(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Init-Data: $STRANGER" -d "{\"chat\":\"$ID\",\"text\":\"x\"}" $U/api/send) == 401 ]]'
   # The real UI against the real API, as Telegram opens it (launch data in the URL hash).
   local CH="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"

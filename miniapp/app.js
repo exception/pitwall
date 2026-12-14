@@ -41,6 +41,56 @@
   const bytes = (n) => n < 1024 ? n + " B" : n < 1048576 ? Math.round(n / 1024) + " KB" : (n / 1048576).toFixed(1) + " MB";
   const label = (list, id) => (list.find((x) => x.id === id) || {}).label || id || "Default";
 
+  // ---------- Attachments ----------
+  // Files picked on the phone upload right away; the message carries their paths.
+  const CLIP = '<svg viewBox="0 0 24 24"><path d="M20.5 11.5l-8.2 8.2a5 5 0 0 1-7-7l8.6-8.6a3.4 3.4 0 0 1 4.8 4.8l-8.5 8.5a1.8 1.8 0 0 1-2.6-2.6L15.4 7"/></svg>';
+  const pending = {}; // "new" or a chat id → [{ id, name, image, preview, progress, path, error }]
+  const filesOf = (key) => (pending[key] ||= []);
+  const uploading = (key) => filesOf(key).some((f) => !f.path && !f.error);
+  const readyPaths = (key) => filesOf(key).filter((f) => f.path).map((f) => f.path);
+  const bytes2 = (n) => (n < 1e6 ? Math.max(1, Math.round(n / 1e3)) + " KB" : (n / 1e6).toFixed(1) + " MB");
+  function trayHTML(key) {
+    return filesOf(key).map((f) => `<div class="att${f.error ? " bad" : ""}${f.path ? "" : " up"}">
+      ${f.image && f.preview ? `<img src="${esc(f.preview)}" alt="">` : `<span class="fi">${CLIP}</span>`}
+      <span class="an">${esc(f.error || f.name)}<span class="as">${f.error ? "" : f.path ? bytes2(f.size) : Math.round(f.progress * 100) + "%"}</span></span>
+      ${f.path || f.error ? "" : `<span class="ap" style="width:${Math.round(f.progress * 100)}%"></span>`}
+      <button class="ax" data-unattach="${esc(key)}" data-fid="${f.id}" aria-label="Remove">×</button></div>`).join("");
+  }
+  // Redraws a tray in place (and whatever depends on it: the send button).
+  const trayHooks = {};
+  function drawTray(key) {
+    const el = document.querySelector(`[data-tray="${CSS.escape(key)}"]`);
+    if (el) { el.innerHTML = trayHTML(key); el.classList.toggle("on", filesOf(key).length > 0); bind(el); }
+    trayHooks[key] && trayHooks[key]();
+  }
+  function pickFiles(key, chat) {
+    const input = document.createElement("input");
+    input.type = "file"; input.multiple = true;
+    input.addEventListener("change", () => {
+      for (const file of input.files) {
+        const f = { id: Math.random().toString(36).slice(2, 8), name: file.name || "Photo", size: file.size, image: /^image\//.test(file.type),
+          preview: /^image\//.test(file.type) ? URL.createObjectURL(file) : null, progress: 0, path: null, error: null };
+        if (file.size > 100e6) f.error = file.name + " is over 100 MB";
+        filesOf(key).push(f);
+        if (!f.error) API.upload(file, chat, (p) => { f.progress = p; drawTray(key); })
+          .then((r) => { f.path = r.path; drawTray(key); }, (e) => { f.error = e.message; haptic("err"); drawTray(key); });
+      }
+      haptic("light"); drawTray(key);
+    });
+    input.click();
+  }
+  function clearFiles(key) {
+    const fs = filesOf(key); pending[key] = [];
+    setTimeout(() => fs.forEach((f) => f.preview && URL.revokeObjectURL(f.preview)), 60000);
+  }
+  function filesHTML(files) {
+    if (!files || !files.length) return "";
+    const src = (f) => f.url || API.attachmentURL(f.path);
+    const imgs = files.filter((f) => f.image).map((f) => `<img src="${esc(src(f))}" alt="${esc(f.name)}" data-img="${esc(src(f))}" data-name="${esc(f.name)}">`).join("");
+    const others = files.filter((f) => !f.image).map((f) => `<span class="ufile"><span class="fi">${CLIP}</span>${esc(f.name)}</span>`).join("");
+    return `<div class="ufiles">${imgs ? `<div class="uimgs">${imgs}</div>` : ""}${others}</div>`;
+  }
+
   function avatar(a, state, size) {
     const st = state ? `<span class="st s-${state}${state === "working" ? " pulse" : ""}"></span>` : "";
     const style = `background:${COLORS[a.color % COLORS.length]}` + (size ? `;width:${size}px;height:${size}px;font-size:${Math.round(size / 2.6)}px;border-radius:${Math.round(size / 3.2)}px` : "");
@@ -160,7 +210,7 @@
   // ---------- Chat view ----------
   function itemHTML(it) {
     switch (it.k) {
-      case "user": return `<div class="msg user">${esc(it.text)}</div>`;
+      case "user": return filesHTML(it.files) + (it.text ? `<div class="msg user">${esc(it.text)}</div>` : "");
       case "agent": return `<div class="msg agent">${md(it.text)}</div>`;
       case "tool": return `<div class="tool${it.status === "failed" || it.res === "Denied" ? " bad" : ""}"><div class="l"><b>${esc(it.name)}</b><span class="a">${esc(it.arg)}</span><span class="x">${esc(it.res || "")}</span></div></div>`;
       case "phone": {
@@ -211,7 +261,8 @@
           <button class="chip" data-pick="perm">Permissions <b>${esc(label(e.perms, c.perm))}</b></button>
         </div>
         ${queued.length ? `<div class="queued">Queued: ${queued.map(esc).join(" · ")}</div>` : busy ? `<div class="queued">${esc(a.name)} is mid-turn. What you send goes when this turn ends.</div>` : ""}
-        <div class="input-row"><textarea id="msg" rows="1" placeholder="Message ${esc(a.name)}"></textarea>
+        <div class="tray${filesOf(c.id).length ? " on" : ""}" data-tray="${esc(c.id)}">${trayHTML(c.id)}</div>
+        <div class="input-row"><button class="attach" data-attach="${esc(c.id)}" title="Attach files">${CLIP}</button><textarea id="msg" rows="1" placeholder="Message ${esc(a.name)}"></textarea>
           ${busy ? `<button class="send stop" data-stop title="Stop"><svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none"/></svg></button>` : ""}
           <button class="send" id="send" disabled title="Send"><svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
         </div>
@@ -279,7 +330,9 @@
       return `<h3>New chat in ${esc(w.name)}</h3>
         <div class="field"><label>Agent</label><div class="seg" data-seg="agent">${as.map((x) => `<button data-v="${x.id}" class="${x.id === draft.agent ? "on" : ""}">${avatar(x, null, 22)}${esc(x.name)}</button>`).join("")}</div></div>
         <div class="field"><label>Model</label><div class="seg" data-seg="model">${m.models.map((x) => `<button data-v="${esc(x.id)}" class="${x.id === draft.model ? "on" : ""}">${esc(x.label)}</button>`).join("")}</div></div>
-        <div class="field"><label>Message</label><textarea id="nc-text" placeholder="What should ${esc(a.name)} do?"></textarea></div>
+        <div class="field"><label>Message</label><textarea id="nc-text" placeholder="What should ${esc(a.name)} do?"></textarea>
+          <div class="tray${filesOf("new").length ? " on" : ""}" data-tray="new">${trayHTML("new")}</div>
+          <button class="btn small attach-btn" data-attach="new">${CLIP}Attach files</button></div>
         <div class="sheet-actions"><button class="btn" data-close>Cancel</button><button class="btn primary" id="nc-go" disabled>Start chat</button></div>`;
     };
     const wire = (sh) => {
@@ -287,15 +340,17 @@
         const k = b.closest("[data-seg]").dataset.seg; draft[k] = b.dataset.v; if (k === "agent") draft.model = null;
         const t = $("#nc-text").value; haptic("light");
         sh.innerHTML = `<div class="grab"></div>` + draw(); wire(sh);
-        $("#nc-text").value = t; $("#nc-go").disabled = !t.trim();
+        $("#nc-text").value = t; trayHooks.new();
       }));
       const ta = $("#nc-text"), go = $("#nc-go");
-      ta.addEventListener("input", () => (go.disabled = !ta.value.trim()));
+      trayHooks.new = () => { const g = $("#nc-go"), t = $("#nc-text"); if (g && t) g.disabled = uploading("new") || (!t.value.trim() && !readyPaths("new").length); };
+      ta.addEventListener("input", trayHooks.new);
       go.addEventListener("click", async () => {
         go.disabled = true;
         try {
           const a = agent(draft.agent);
-          const r = await API.newChat({ ws: draft.ws, agent: draft.agent, model: draft.model !== a.model ? draft.model : "", text: ta.value.trim() });
+          const r = await API.newChat({ ws: draft.ws, agent: draft.agent, model: draft.model !== a.model ? draft.model : "", text: ta.value.trim(), files: readyPaths("new") });
+          clearFiles("new");
           haptic("ok"); closeSheet();
           await waitFor(() => API.state.chats.some((c) => c.id === r.id), 3000);
           S = API.state;
@@ -361,22 +416,40 @@
       haptic("light"); closeSheet();
       try { await guard(API.setOption(ui.chat, b.dataset.set, b.dataset.v)); toast(b.dataset.set === "perm" ? "Permissions set" : "Set · from the next turn"); } catch (_) {}
     }));
+    root.querySelectorAll("[data-attach]").forEach((b) => b.addEventListener("click", (ev) => {
+      ev.preventDefault(); const key = b.dataset.attach; pickFiles(key, key === "new" ? null : key);
+    }));
+    root.querySelectorAll("[data-unattach]").forEach((b) => b.addEventListener("click", (ev) => {
+      ev.stopPropagation(); const key = b.dataset.unattach;
+      pending[key] = filesOf(key).filter((f) => f.id !== b.dataset.fid); haptic("light"); drawTray(key);
+    }));
+    root.querySelectorAll("[data-img]").forEach((b) => b.addEventListener("click", (ev) => {
+      ev.stopPropagation(); haptic("light");
+      openSheet(`<h3>${esc(b.dataset.name)}</h3><img class="artifact-img" src="${esc(b.dataset.img)}" alt=""><div class="sheet-actions" style="margin-top:12px"><button class="btn" data-close>Close</button></div>`,
+        (sh) => { sh.classList.add("tall"); sh.querySelector("[data-close]").addEventListener("click", closeSheet); });
+    }));
     const fav = root.querySelector("[data-fav]"); if (fav) fav.addEventListener("click", () => { haptic("light"); guard(API.favorite(ui.chat)).catch(() => {}); });
     const stop = root.querySelector("[data-stop]"); if (stop) stop.addEventListener("click", () => { haptic("warn"); guard(API.stop(ui.chat)).then(() => toast("Stopping"), () => {}); });
     const ta = root.querySelector("#msg"), send = root.querySelector("#send");
     if (ta) {
       const key = "pw.draft." + ui.chat, saved = sessionStorage.getItem(key);
-      if (saved && !ta.value) { ta.value = saved; send.disabled = !saved.trim(); }
-      ta.addEventListener("input", () => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 140) + "px"; send.disabled = !ta.value.trim(); sessionStorage.setItem(key, ta.value); });
+      const fkey = ui.chat;
+      const update = () => { const t = $("#msg"), sb = $("#send"); if (t && sb) sb.disabled = uploading(fkey) || (!t.value.trim() && !readyPaths(fkey).length); };
+      trayHooks[fkey] = update;
+      if (saved && !ta.value) ta.value = saved;
+      update();
+      ta.addEventListener("input", () => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 140) + "px"; update(); sessionStorage.setItem(key, ta.value); });
       ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) send.click(); });
       send.addEventListener("click", async () => {
-        const text = ta.value.trim(); if (!text) return;
-        const cid = ui.chat;
+        const text = ta.value.trim(), cid = ui.chat, picked = filesOf(cid).filter((f) => f.path);
+        if ((!text && !picked.length) || uploading(cid)) return;
         ta.value = ""; ta.style.height = "auto"; send.disabled = true; sessionStorage.removeItem(key); haptic("light");
+        clearFiles(cid); drawTray(cid);
         // Show it right away; the Mac's copy replaces it.
-        if (ui.data) { ui.data.items.push({ k: "user", text, id: "pending" }); refreshStream(); scrollStream(true); }
-        try { const r = await API.send(cid, text); if (r.queued) toast("Queued for when this turn ends"); }
-        catch (e) { haptic("err"); toast(e.message); ta.value = text; send.disabled = false; }
+        const shown = picked.map((f) => ({ name: f.name, image: f.image, url: f.preview, path: f.path }));
+        if (ui.data) { ui.data.items.push({ k: "user", text, files: shown, id: "pending" }); refreshStream(); scrollStream(true); }
+        try { const r = await API.send(cid, text, picked.map((f) => f.path)); if (r.queued) toast("Queued for when this turn ends"); }
+        catch (e) { haptic("err"); toast(e.message); ta.value = text; pending[cid] = picked.concat(filesOf(cid)); drawTray(cid); }
       });
     }
   }
@@ -387,7 +460,8 @@
     const s = $("#stream"), keep = s && s.scrollHeight - s.scrollTop - s.clientHeight > 80 ? s.scrollTop : null;
     f();
     const n = $("#msg");
-    if (n && v) { n.value = v; $("#send").disabled = !v.trim(); }
+    if (n && v) n.value = v;
+    if (n && ui.chat && trayHooks[ui.chat]) trayHooks[ui.chat]();
     if (n && focus) n.focus();
     if (keep !== null && $("#stream")) $("#stream").scrollTop = keep;
   }
@@ -408,6 +482,14 @@
       const f = p.files[Number(Q.get("file") || 0)]; if (f) openSent(p.sent, f.i, f.kind, f.name);
     }).catch((e) => toast(e.message));
     if (Q.get("send")) setTimeout(() => API.send(ui.chat, Q.get("send")), 300);
+    // Screenshots of the tray (demo only): ?attach=<chat id or new>
+    if (API.demo && Q.get("attach")) {
+      const k = Q.get("attach"), dot = "data:image/svg+xml," + encodeURIComponent("<svg xmlns='http://www.w3.org/2000/svg' width='80' height='80'><rect width='80' height='80' fill='%235B9CFF'/><circle cx='28' cy='30' r='10' fill='white'/><path d='M0 70 L30 45 L50 60 L80 35 L80 80 L0 80Z' fill='%23ECEDEF'/></svg>").replace(/%25/g, "%");
+      pending[k] = [{ id: "a", name: "IMG_2041.jpg", size: 2.4e6, image: true, preview: dot, progress: 1, path: "/mock/IMG_2041.jpg" },
+        { id: "b", name: "crash-log.txt", size: 18e3, image: false, progress: 0.45, path: null },
+        { id: "c", name: "screen-recording.mov", size: 2e8, image: false, error: "screen-recording.mov is over 100 MB" }];
+      setTimeout(() => drawTray(k), 50);
+    }
   }
 
   API.subscribe((e) => {

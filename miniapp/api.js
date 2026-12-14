@@ -63,7 +63,22 @@
     sent: (id) => call("GET", "/api/sent?id=" + encodeURIComponent(id)),
     // Images and the HTML viewer load straight from the Mac, so the signature rides in the URL.
     fileURL: (id, i) => "/api/sentfile?" + new URLSearchParams({ id, i: String(i), auth }),
-    send: (chat, text) => post("send", { chat, text }),
+    // A file from the phone into the chat's attachments folder (chat may be null for a new one).
+    upload: (file, chat, progress) => new Promise((resolve, reject) => {
+      const x = new XMLHttpRequest();
+      x.open("POST", "/api/upload?" + new URLSearchParams({ name: file.name || "Photo.jpg", chat: chat || "" }));
+      x.setRequestHeader("X-Init-Data", auth);
+      x.setRequestHeader("Content-Type", "application/octet-stream");
+      x.upload.onprogress = (e) => e.lengthComputable && progress && progress(e.loaded / e.total);
+      x.onload = () => {
+        let o = {}; try { o = JSON.parse(x.responseText); } catch (_) {}
+        x.status === 200 && o.path ? resolve(o) : reject(new Error(o.error || (x.status === 413 ? "That file is over 100 MB" : "Upload failed")));
+      };
+      x.onerror = () => reject(new Error("Upload failed"));
+      x.send(file);
+    }),
+    attachmentURL: (path) => "/api/attachment?" + new URLSearchParams({ path, auth }),
+    send: (chat, text, files) => post("send", { chat, text, files }),
     newChat: (o) => post("new", o),
     answer: (ask, decision, answers) => post("answer", { ask, decision, answers }),
     stop: (chat) => post("stop", { chat }),

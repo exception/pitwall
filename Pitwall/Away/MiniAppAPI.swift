@@ -109,7 +109,10 @@ enum MiniAppAPI {
         var out: [[String: Any]] = []
         for i in s.items where i.parent == nil {
             switch i.kind {
-            case .user(let t): out.append(["k": "user", "id": i.id, "text": t])
+            case .user(let t):
+                let (text, paths) = Attachments.split(t)
+                let files: [[String: Any]] = paths.map { ["path": $0, "name": AttachmentStrip.displayName($0), "image": Attachments.isImage($0)] }
+                out.append(["k": "user", "id": i.id, "text": text, "files": files])
             case .assistant(let t): out.append(["k": "agent", "id": i.id, "text": t])
             case .thinking: continue
             case .tool(let t) where PhoneCard.sendID(t) != nil:
@@ -179,12 +182,13 @@ enum MiniAppAPI {
         }
         switch op {
         case "send":
-            let s = try live(try str("chat")), text = try str("text")
+            let id = try str("chat"), s = try live(id)
+            let text = try message(b, chat: id)
             let busy = s.state == .working || s.state == .waiting
             s.send(text, via: "telegram")
             return ["queued": busy]
         case "new":
-            let wsID = try str("ws"), agentID = try str("agent"), text = try str("text")
+            let wsID = try str("ws"), agentID = try str("agent")
             guard let board = Store.shared.board(wsID), let agent = board.harness?.agent(agentID) else { throw Failure(message: "No such agent") }
             let r = HarnessSessionRecord(agentID: agent.id, cwd: board.root ?? AppModel.scratchFolder(agent))
             Store.shared.update(wsID) { $0.harness?.sessions.append(r) }
@@ -192,7 +196,7 @@ enum MiniAppAPI {
             if let m = b["model"] as? String, !m.isEmpty, m != s.chosenModel { s.setModel(m) }
             if let e = b["effort"] as? String, !e.isEmpty, e != s.chosenEffort { s.setEffort(e) }
             if let p = b["perm"] as? String, !p.isEmpty, p != s.chosenPermissionMode { s.setPermissionMode(p) }
-            s.send(text, via: "telegram")
+            s.send(try message(b, chat: r.id), via: "telegram")
             return ["id": r.id]
         case "answer":
             return ["ok": try answer(try str("ask"), try str("decision"), b)]
@@ -224,6 +228,23 @@ enum MiniAppAPI {
         default:
             throw Failure(message: "Unknown action")
         }
+    }
+
+    /// The text plus the uploaded files, as the Mac's composer writes it ("Attached:" list).
+    /// Files uploaded before the chat existed move into its folder.
+    private static func message(_ b: [String: Any], chat: String) throws -> String {
+        let text = ((b["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var files: [URL] = []
+        for p in (b["files"] as? [String]) ?? [] {
+            guard var u = Attachments.isOurs(p) else { throw Failure(message: "A file is missing; attach it again") }
+            if u.deletingLastPathComponent().lastPathComponent == "phone" {
+                let dest = Attachments.folder(chat: chat).appendingPathComponent(u.lastPathComponent)
+                if (try? FileManager.default.moveItem(at: u, to: dest)) != nil { u = dest }
+            }
+            files.append(u)
+        }
+        guard !text.isEmpty || !files.isEmpty else { throw Failure(message: "Missing text") }
+        return Attachments.compose(text, files)
     }
 
     /// Answers like the Telegram buttons do, and leaves the same note in the chat.

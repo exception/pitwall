@@ -32,6 +32,24 @@ enum Attachments {
         return dest
     }
 
+    /// Bytes from elsewhere (the phone), saved under their own name.
+    static func importData(_ data: Data, name: String, chat: String) -> URL? {
+        var clean = (name as NSString).lastPathComponent.replacingOccurrences(of: ":", with: "-")
+        if clean.isEmpty || clean.hasPrefix(".") { clean = "File" + clean }
+        let dest = unique(String(clean.suffix(120)), chat: chat)
+        return (try? data.write(to: dest)) != nil ? dest : nil
+    }
+
+    /// The folder every chat's attachments live under.
+    static var root: URL { PitwallPaths.support.appendingPathComponent("attachments", isDirectory: true) }
+
+    /// A path inside the attachments folder (and not elsewhere through `..` or a link).
+    static func isOurs(_ path: String) -> URL? {
+        let u = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
+        let base = root.standardizedFileURL.resolvingSymlinksInPath().path + "/"
+        return u.path.hasPrefix(base) && FileManager.default.fileExists(atPath: u.path) ? u : nil
+    }
+
     /// Pasted image data, saved as a PNG.
     static func importImage(_ image: NSImage, chat: String, name: String = "Pasted image") -> URL? {
         guard let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),

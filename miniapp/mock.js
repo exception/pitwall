@@ -73,6 +73,7 @@
   Object.values(tx).forEach((l) => l.forEach((i) => (i.id = iid())));
 
   const subs = new Set();
+  const blobs = {};
   let watching = null;
   const chat = (id) => db.chats.find((c) => c.id === id);
   const items = (id) => (tx[id] ||= []);
@@ -99,17 +100,23 @@
     peek: async (tid) => peeks[tid] || "(no output yet)",
     sent: async (id) => ({ k: "phone", sent: id, title: "Mini App prototype", files: [{ i: 0, name: "prototype.html", kind: "html", size: 18432 }] }),
     fileURL: (id, i) => "data:text/html;charset=utf-8," + encodeURIComponent("<body style='font:16px system-ui;padding:24px'><h2>Prototype</h2><p>An HTML file an agent sent, rendered here.</p></body>"),
-    send: async (cid, text) => {
-      const c = chat(cid); push(cid, { k: "user", text });
+    upload: (file, chat, progress) => new Promise((resolve) => {
+      let p = 0; const t = setInterval(() => { p = Math.min(1, p + 0.25); progress && progress(p); if (p >= 1) { clearInterval(t); const path = "/mock/" + file.name; blobs[path] = URL.createObjectURL(file); resolve({ path, name: file.name, image: /^image\//.test(file.type) }); } }, 150);
+    }),
+    attachmentURL: (path) => blobs[path] || "",
+    send: async (cid, text, files) => {
+      const c = chat(cid);
+      const fs = (files || []).map((p) => ({ path: p, name: p.split("/").pop(), image: /\.(png|jpe?g|gif|webp|heic)$/i.test(p) }));
+      push(cid, { k: "user", text, files: fs });
       const busy = c.state === "working" || c.state === "waiting";
       if (!busy) fakeTurn(c, text); else emit();
       return { queued: busy };
     },
-    newChat: async ({ ws, agent, model, text }) => {
+    newChat: async ({ ws, agent, model, text, files }) => {
       const a = db.agents.find((x) => x.id === agent);
-      const c = { id: "h" + Math.random().toString(36).slice(2, 7), ws, agent, title: text.split(/\s+/).slice(0, 5).join(" "), state: "idle", at: Date.now(), preview: "", model: model || a.model, effort: "medium", perm: engines[a.engine].perms[0].id, cost: 0 };
+      const c = { id: "h" + Math.random().toString(36).slice(2, 7), ws, agent, title: (text || "Attachment").split(/\s+/).slice(0, 5).join(" "), state: "idle", at: Date.now(), preview: "", model: model || a.model, effort: "medium", perm: engines[a.engine].perms[0].id, cost: 0 };
       db.chats.unshift(c);
-      await window.PitwallAPI.send(c.id, text);
+      await window.PitwallAPI.send(c.id, text, files);
       return { id: c.id };
     },
     answer: async (askID, decision) => {

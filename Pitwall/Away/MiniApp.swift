@@ -118,7 +118,7 @@ final class MiniApp: ObservableObject {
         if !req.path.hasPrefix("/api/") { return file(req.path) }
         let auth = req.headers["x-init-data"] ?? req.query["auth"] ?? ""
         guard authorized(auth) else { return .status(401, "Open Pitwall from your paired Telegram account.") }
-        let body = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] ?? [:]
+        let body = req.path == "/api/upload" ? [:] : (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] ?? [:]
         let api = MiniAppAPI.self
         switch (req.method, req.path) {
         case ("GET", "/api/state"): return .json(api.snapshot())
@@ -131,6 +131,16 @@ final class MiniApp: ObservableObject {
         case ("GET", "/api/sentfile"):
             guard let id = req.query["id"], let i = req.query["i"].flatMap(Int.init),
                   let u = PhoneSends.shared.fileURL(id, i), let d = try? Data(contentsOf: u) else { return .status(404, "Not found") }
+            return .file(d, type: Self.mime(u.pathExtension))
+        case ("POST", "/api/upload"):
+            // The raw file; a new chat's files wait in "phone" until the chat exists.
+            let chat = req.query["chat"].flatMap { $0.isEmpty ? nil : $0 }.flatMap { Store.shared.findChat($0) != nil ? $0 : nil } ?? "phone"
+            guard !req.body.isEmpty, let u = Attachments.importData(req.body, name: req.query["name"] ?? "File", chat: chat) else {
+                return .json(["error": "Couldn't save that file"], status: 400)
+            }
+            return .json(["path": u.path, "name": AttachmentStrip.displayName(u.path), "image": Attachments.isImage(u.path)])
+        case ("GET", "/api/attachment"):
+            guard let u = req.query["path"].flatMap(Attachments.isOurs), let d = try? Data(contentsOf: u) else { return .status(404, "Not found") }
             return .file(d, type: Self.mime(u.pathExtension))
         case ("GET", "/api/peek"):
             return .json(["text": api.peek(req.query["tile"] ?? "")])

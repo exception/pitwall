@@ -58,13 +58,21 @@ final class MiniAppServer {
             var buf = buffer
             if let data { buf.append(data) }
             if err != nil || (done && data == nil) { c.cancel(); return }
-            if buf.count > 4 << 20 { self.reply(c, .status(413, "Too large")); return }
+            if buf.count > Self.limit(buf) { self.reply(c, .status(413, "Too large")); return }
             guard let req = Self.parse(buf) else { self.read(c, buffer: buf); return }
             DispatchQueue.main.async {
                 let r = self.handle(req, c)
                 self.reply(c, r)
             }
         }
+    }
+
+    /// Uploads may be big (a video from the phone); everything else is small.
+    static let uploadLimit = 100 << 20
+    static func limit(_ buf: Data) -> Int {
+        let probe = buf.prefix(64)
+        guard let line = String(data: probe, encoding: .utf8) else { return 4 << 20 }
+        return line.hasPrefix("POST /api/upload") ? uploadLimit + (64 << 10) : 4 << 20
     }
 
     /// A whole request, or nil while more bytes are due.
