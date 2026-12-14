@@ -272,7 +272,23 @@ final class ControlServer {
             }
             return ok(.string(id ?? ""))
 
-        case "link.add":
+        case "link.add", "link.remove":
+            // Two harness chats of one workspace: their agents can then see and message each other.
+            if let a = req.tileID, let b = args["to"], store.findChat(a) != nil || store.findChat(b) != nil {
+                guard let ca = store.findChat(a), let cb = store.findChat(b) else {
+                    return fail("a chat links only to another chat; wall agents it started are already connected to it")
+                }
+                guard ca.board.id == cb.board.id else { return fail("those chats are in different workspaces") }
+                var err: String?
+                store.update(ca.board.id) { bd in err = bd.harness?.setChatLink(a, b, on: req.cmd == "link.add") }
+                return err.map(fail) ?? ok()
+            }
+            if req.cmd == "link.remove" {
+                guard let a = req.tileID, let b = args["to"],
+                      let l = store.findTile(a)?.board.links.first(where: { Set([$0.from, $0.to]) == Set([a, b]) }) else { return fail("no link between those tiles") }
+                ctl.removeLink(l.id)
+                return ok()
+            }
             guard let a = req.tileID, let b = args["to"], let ta = store.findTile(a), let tb = store.findTile(b) else {
                 return fail("both tiles must exist")
             }
@@ -501,6 +517,13 @@ final class ControlServer {
                 else { return fail("no such chat") }
                 model.deleteChat(id)
                 return ok(.string(model.harness.selectedSessionID ?? ""))
+            case "chatlink":
+                // Tests: "<chat> <chat>" toggles their link, like the sidebar's Link to Chat; prints whether linked.
+                let p = text.split(separator: " ").map(String.init)
+                guard p.count == 2, model.harness.session(p[0]) != nil, model.harness.session(p[1]) != nil, p[0] != p[1]
+                else { return fail("ui chatlink <chat> <chat> (two chats of the open workspace)") }
+                model.toggleChatLink(p[0], p[1])
+                return ok(.bool(model.harness.chatsLinked(p[0], p[1])))
             case "favorite":
                 // Tests: star or unstar a chat (the open one, or an id), like its sidebar star.
                 guard let id = text.isEmpty ? model.harness.selectedSessionID : text, model.harness.session(id) != nil
@@ -1024,12 +1047,23 @@ final class ControlServer {
 
         case "link.list":
             if let chat {
-                // A chat's links: the tiles it started.
-                return ok(.array(store.delegated(by: chat.chat.id).map { t in
+                // A chat's links: the tiles it started, and chats the user linked to it.
+                let started = store.delegated(by: chat.chat.id).map { t -> JSONValue in
                     guard case .object(var o) = describe(t) else { return describe(t) }
                     o["relation"] = .string("started")
                     return .object(o)
-                }))
+                }
+                let h = chat.board.harness
+                let peers = (h?.linkedChats(of: chat.chat.id) ?? []).map { r -> JSONValue in
+                    let a = h?.agent(r.agentID)
+                    var o: [String: JSONValue] = ["id": .string(r.id), "kind": .string("harness"), "relation": .string("linked"),
+                                                  "title": .string((a?.name ?? "Harness agent") + ": " + r.displayTitle),
+                                                  "agent_state": .string(r.state.rawValue)]
+                    if let e = a?.engine.rawValue { o["engine"] = .string(e) }
+                    if let c = r.cwd { o["cwd"] = .string(c) }
+                    return .object(o)
+                }
+                return ok(.array(started + peers))
             }
             guard let id = req.tileID ?? from else { return fail("run this inside a Pitwall tile") }
             // A tile a harness chat started can talk back to it.

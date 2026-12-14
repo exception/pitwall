@@ -162,6 +162,14 @@ extension AppModel {
         }
     }
 
+    /// Links two chats so their agents can message each other (or unlinks them).
+    func toggleChatLink(_ x: String, _ y: String) {
+        store.update(boardID) { b in
+            guard let h = b.harness else { return }
+            b.harness!.setChatLink(x, y, on: !h.chatsLinked(x, y))
+        }
+    }
+
     func toggleFavorite(_ id: String) {
         store.update(boardID) { b in
             guard let i = b.harness?.sessions.firstIndex(where: { $0.id == id }) else { return }
@@ -200,6 +208,7 @@ extension AppModel {
         store.update(boardID) { b in
             guard var h = b.harness else { return }
             h.sessions.removeAll { $0.id == id }
+            h.dropChatLinks(id)
             if h.selectedSessionID == id {
                 // The agent's next most recent chat, or nothing.
                 h.selectedSessionID = h.sessions(of: rec.agentID).first?.id
@@ -701,6 +710,17 @@ struct HarnessSidebar: View {
         .accessibilityLabel("\(r.displayTitle), \(r.state.label)\(fav ? ", favorite" : "")\(children > 0 ? ", \(children) wall agents" : "")")
         .contextMenu {
             Button(fav ? "Remove from Favorites" : "Add to Favorites") { model.toggleFavorite(r.id) }
+            let others = model.harness.sessions.filter { $0.id != r.id }.sorted { $0.lastActiveAt > $1.lastActiveAt }
+            if !others.isEmpty {
+                Menu("Link to Chat") {
+                    ForEach(others, id: \.id) { o in
+                        let on = model.harness.chatsLinked(r.id, o.id)
+                        Toggle("\(model.harness.agent(o.agentID)?.name ?? "Agent"): \(o.displayTitle)", isOn: Binding(
+                            get: { on }, set: { _ in model.toggleChatLink(r.id, o.id) }))
+                    }
+                }
+                .help("Linked chats' agents can see and message each other")
+            }
             Divider()
             Button("Delete Chat…", role: .destructive) { deleting = r }
         }

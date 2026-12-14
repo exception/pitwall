@@ -101,10 +101,13 @@ extension HarnessSession {
     }
 
     /// Pitwall's own MCP server (the canvas tools): every harness chat gets it,
-    /// told which chat it serves so wall agents it starts report back here.
+    /// told which chat it serves so wall agents it starts report back here,
+    /// and which app to talk to: Codex starts MCP servers with almost no
+    /// environment, so without the socket a test instance's chats reached the
+    /// real app.
     var pitwallIntegration: [String: Any] {
         ["type": "stdio", "command": Sessions.helperPath, "args": ["mcp"],
-         "env": [PitwallEnv.chatID: id, PitwallEnv.boardID: boardID]]
+         "env": [PitwallEnv.chatID: id, PitwallEnv.boardID: boardID, PitwallEnv.appSocket: PitwallPaths.appSocket.path]]
     }
 
     var onlyChosenSkills: Bool { resolved(\.onlyChosenSkills)?.value ?? false }

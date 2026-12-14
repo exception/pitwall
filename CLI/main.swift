@@ -20,6 +20,7 @@ pitwall — control Pitwall from the terminal
   pitwall layout save <name> | <name> | list
                                             Save, restore or list layouts of the current board
   pitwall link <tile> <tile> [--handoff]    Connect two tiles (--handoff: pass results downstream)
+  pitwall link <chat> <chat> [--remove]     Link two harness chats of a workspace so their agents can message
   pitwall open <path|url>                   Open a file, folder or URL as a tile
   pitwall tile close <id>                   Close a tile
   pitwall tile focus <id>                   Fly the canvas to a tile
@@ -375,8 +376,9 @@ case "rc":
     catch { fputs("pitwall: is the app running? (\(error))\n", stderr); exit(1) }
 case "link":
     let ids = rest.filter { !$0.hasPrefix("--") }
-    guard ids.count == 2 else { fputs("link <tile> <tile> [--handoff]\n", stderr); exit(2) }
-    do { exit(Control.printResult(try Control.send("link.add", tile: ids[0], args: ["to": ids[1], "handoff": rest.contains("--handoff") ? "1" : "0"]))) }
+    guard ids.count == 2 else { fputs("link <tile|chat> <tile|chat> [--handoff] [--remove]\n", stderr); exit(2) }
+    let op = rest.contains("--remove") ? "link.remove" : "link.add"
+    do { exit(Control.printResult(try Control.send(op, tile: ids[0], args: ["to": ids[1], "handoff": rest.contains("--handoff") ? "1" : "0"]))) }
     catch { fputs("pitwall: \(error)\n", stderr); exit(1) }
 case "portal":
     // `portal <board> [task…]`: the first argument is always a board, so a

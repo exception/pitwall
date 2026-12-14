@@ -21,6 +21,16 @@ struct HarnessData: Codable, Equatable {
     /// Sidebar sections ("favorites", "recent", "agents") and chats whose
     /// wall agents are folded away.
     var collapsed: [String]?
+    /// Chats the user linked so their agents can see and message each other.
+    var chatLinks: [ChatPair]?
+}
+
+/// Two harness chats on one workspace, linked by the user (either order).
+struct ChatPair: Codable, Equatable {
+    var a: String
+    var b: String
+    func involves(_ id: String) -> Bool { a == id || b == id }
+    func other(than id: String) -> String? { a == id ? b : (b == id ? a : nil) }
 }
 
 /// A persistent persona that owns sessions and the loadout they inherit.
@@ -96,6 +106,33 @@ struct HarnessSessionRecord: Codable, Identifiable, Equatable {
 extension HarnessData {
     func agent(_ id: String) -> HarnessAgent? { agents.first { $0.id == id } }
     func session(_ id: String) -> HarnessSessionRecord? { sessions.first { $0.id == id } }
+
+    /// Chats linked to this one that still exist.
+    func linkedChats(of id: String) -> [HarnessSessionRecord] {
+        (chatLinks ?? []).compactMap { $0.other(than: id) }.compactMap { session($0) }
+    }
+
+    func chatsLinked(_ x: String, _ y: String) -> Bool {
+        x != y && (chatLinks ?? []).contains { $0.involves(x) && $0.involves(y) }
+    }
+
+    /// Links (or, with `on: false`, unlinks) two chats of this workspace.
+    /// Returns an error when that can't be done.
+    @discardableResult
+    mutating func setChatLink(_ x: String, _ y: String, on: Bool) -> String? {
+        guard x != y else { return "a chat can't be linked to itself" }
+        guard session(x) != nil, session(y) != nil else { return "both chats must be in this workspace" }
+        var l = (chatLinks ?? []).filter { !($0.involves(x) && $0.involves(y)) }
+        if on { l.append(ChatPair(a: x, b: y)) }
+        chatLinks = l.isEmpty ? nil : l
+        return nil
+    }
+
+    /// Forgets a deleted chat's links.
+    mutating func dropChatLinks(_ id: String) {
+        let l = (chatLinks ?? []).filter { !$0.involves(id) }
+        chatLinks = l.isEmpty ? nil : l
+    }
     func sessions(of agentID: String) -> [HarnessSessionRecord] {
         sessions.filter { $0.agentID == agentID }.sorted { $0.lastActiveAt > $1.lastActiveAt }
     }

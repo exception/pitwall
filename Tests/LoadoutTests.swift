@@ -37,6 +37,15 @@ final class LoadoutTests: XCTestCase {
         session.outputSink = { _ in }
     }
 
+    /// Codex starts MCP servers with almost no environment: the chat's Pitwall
+    /// server must be told its chat, board and this app's socket explicitly.
+    func testPitwallServerKnowsItsChatAndApp() {
+        let env = session.pitwallIntegration["env"] as? [String: String]
+        XCTAssertEqual(env?[PitwallEnv.chatID], "h-loadout")
+        XCTAssertEqual(env?[PitwallEnv.boardID], boardID)
+        XCTAssertEqual(env?[PitwallEnv.appSocket], PitwallPaths.appSocket.path)
+    }
+
     func testClosestLevelWins() {
         XCTAssertEqual(session.resolved(\.model)?.value, "opus")
         XCTAssertEqual(session.resolved(\.model)?.from, .agent)
