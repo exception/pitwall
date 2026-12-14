@@ -92,8 +92,12 @@ final class MiniAppServer {
         guard buf.count - bodyStart >= length else { return nil }
         let target = String(first[1])
         let comps = URLComponents(string: target)
+        // Form-style decoding: the web app builds queries with URLSearchParams, which writes spaces as "+".
         var query: [String: String] = [:]
-        for q in comps?.queryItems ?? [] { query[q.name] = q.value ?? "" }
+        for part in (comps?.percentEncodedQuery ?? "").split(separator: "&") {
+            let kv = part.split(separator: "=", maxSplits: 1).map { String($0).replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? String($0) }
+            if let k = kv.first, !k.isEmpty { query[k] = kv.count > 1 ? kv[1] : "" }
+        }
         return Request(method: String(first[0]), path: comps?.path ?? target, query: query, headers: headers,
                        body: buf.subdata(in: bodyStart..<(bodyStart + length)))
     }

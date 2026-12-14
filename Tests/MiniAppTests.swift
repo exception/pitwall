@@ -50,4 +50,11 @@ final class MiniAppTests: XCTestCase {
         XCTAssertEqual(r?.headers["x-init-data"], "abc")
         XCTAssertEqual(r?.body, Data("abcde".utf8))
     }
+
+    /// The web app builds links with URLSearchParams, which writes spaces as "+".
+    func testQueryDecodesPlusAsSpace() {
+        let r = MiniAppServer.parse(Data("GET /api/attachment?path=%2Ftmp%2FScreenshot+2026-12-14+at+10.02.png&n=a%2Bb HTTP/1.1\r\n\r\n".utf8))
+        XCTAssertEqual(r?.query["path"], "/tmp/Screenshot 2026-12-14 at 10.02.png")
+        XCTAssertEqual(r?.query["n"], "a+b")
+    }
 }

@@ -783,6 +783,10 @@ exec python3 $PWD/scripts/fake-engine.py \"\$(cat $FAKE/claude.fixture)\" \"\$@\
   check "a 5 MB file uploads (over the 4 MB API limit)" 'api -X POST --data-binary @$OUT/up.bin -H "Content-Type: application/octet-stream" "$U/api/upload?name=big.bin&chat=$ID" | grep -q big.bin'
   check "stranger can't upload" '[[ $(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Init-Data: $STRANGER" --data-binary @$OUT/up.png "$U/api/upload?name=x.png") == 401 ]]'
   check "the upload can be shown back" 'api -o $OUT/up-back.png "$U/api/attachment?path=$UPATH" && cmp -s $OUT/up-back.png $OUT/up.png'
+  # As the phone loads an <img>: URLSearchParams query (spaces become "+"), the launch data in the query.
+  local SPATH=$(api -X POST --data-binary @$OUT/up.png -H "Content-Type: application/octet-stream" "$U/api/upload?name=Screenshot+2026-12-14+at+10.02.png&chat=$ID" | python3 -c "import json,sys; print(json.load(sys.stdin).get('path',''))")
+  local SQ=$(python3 -c "import urllib.parse,sys; print(urllib.parse.urlencode({'path': sys.argv[1], 'auth': sys.argv[2]}))" "$SPATH" "$AUTH")
+  check "an image named with spaces loads like the phone asks for it" '[[ $SPATH == *"Screenshot 2026-12-14 at 10.02.png" ]] && curl -sf -o $OUT/up-sp.png "$U/api/attachment?$SQ" && cmp -s $OUT/up-sp.png $OUT/up.png'
   check "nothing outside attachments can be read" '[[ $(api -s -o /dev/null -w "%{http_code}" "$U/api/attachment?path=$PITWALL_HOME/secrets.json") == 404 && $(api -s -o /dev/null -w "%{http_code}" "$U/api/attachment?path=$ATT/../secrets.json") == 404 ]]'
   # The fixture's next turn asks again: answer it, so the file message goes out instead of queueing.
   local ASK2=$(api $U/api/state | python3 -c "import json,sys; print(next((a['id'] for a in json.load(sys.stdin)['asks'] if a.get('chat')=='$ID'), ''))")
