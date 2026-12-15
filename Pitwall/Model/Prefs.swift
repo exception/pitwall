@@ -62,6 +62,10 @@ final class Prefs: ObservableObject {
     /// The Telegram Mini App (served through a Cloudflare quick tunnel).
     /// Agents can send messages and files to the paired Telegram chat (send_to_phone).
     @Published var agentPhone: Bool { didSet { d.set(agentPhone, forKey: "agentPhone") } }
+    /// A Cloudflare named tunnel on your own domain (stable address), instead
+    /// of quick tunnels. Both empty: quick tunnels.
+    @Published var tunnelName: String { didSet { d.set(tunnelName, forKey: "tunnelName"); MiniApp.shared.restartTunnel() } }
+    @Published var tunnelHost: String { didSet { d.set(tunnelHost, forKey: "tunnelHost"); MiniApp.shared.restartTunnel() } }
     @Published var miniApp: Bool { didSet { d.set(miniApp, forKey: "miniApp"); DispatchQueue.main.async { MiniApp.shared.sync() } } }
 
     // MARK: Terminal
@@ -102,6 +106,8 @@ final class Prefs: ObservableObject {
         awayUnansweredMinutes = d.object(forKey: "awayUnansweredMinutes") as? Double ?? 3
         awayDoneNotices = b("awayDoneNotices", true)
         miniApp = b("miniApp", false)
+        tunnelName = d.string(forKey: "tunnelName") ?? ""
+        tunnelHost = d.string(forKey: "tunnelHost") ?? ""
         agentPhone = b("agentPhone", true)
     }
 

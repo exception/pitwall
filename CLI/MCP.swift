@@ -17,11 +17,25 @@ final class MCPServer {
         "open_terminal", "watch_command", "wait_for", "follow_pr", "search_terminals", "close_tile", "send_to_phone",
     ]
 
+    /// A remote agent's tools, by what it may do (Settings → Macs → Remote agents).
+    private static let remoteTools: [String: Set<String>] = [
+        "see": ["list_boards", "list_tiles", "read_tile", "search_terminals"],
+        "talk": ["list_boards", "list_tiles", "read_tile", "search_terminals", "send_message", "read_messages"],
+        "full": ["list_boards", "list_tiles", "read_tile", "search_terminals", "send_message", "read_messages",
+                 "start_agent", "open_terminal", "watch_command", "close_tile"],
+    ]
+
     private var visibleTools: [Tool] {
-        Control.chatID == nil ? tools.filter { $0.name != "start_agent" } : tools.filter { Self.chatTools.contains($0.name) }
+        if Control.remoteID != nil {
+            let allowed = Self.remoteTools[Control.remoteLevel] ?? Self.remoteTools["see"]!
+            return tools.filter { allowed.contains($0.name) }
+        }
+        return Control.chatID == nil ? tools.filter { $0.name != "start_agent" } : tools.filter { Self.chatTools.contains($0.name) }
     }
 
     private static let tileInstructions = "Pitwall is the infinite canvas this agent's terminal lives on. Use set_status to keep the user informed, open to show files or dev servers, open_terminal to start helpers, watch_command to run tests or builds you want the user to see, and follow_pr to track CI on your pull request. To work with another repo, use list_boards and open_portal. To wait on CI, a deploy or a rollout, call wait_for and end your turn: Pitwall wakes you with the result, so never block on gh run watch, sleep or polling loops."
+
+    private static let remoteInstructions = "Pitwall is a Mac app where the user runs AI coding agents (Claude Code, Codex) as terminal tiles on boards (one per project). You reach it remotely. Use list_boards and list_tiles to see what's going on, read_tile to read a terminal or agent, search_terminals to find output. Depending on what the user allowed: send_message gives an agent on the wall a message (it can reply; read replies with read_messages), and start_agent starts a new agent on a board (pass board; cwd is a path on the user's Mac). Paths are on the Mac, not on your machine."
 
     private static let chatInstructions = "You are a Pitwall harness agent. Pitwall also has a canvas (the wall) of terminals and agents. To hand off a substantial, separable piece of work, call start_agent: it starts a Claude Code or Codex agent on the wall, in its own git worktree by default, and Pitwall sends you its result as a new message when it finishes a turn. Then end your turn instead of polling. Talk to agents you started with send_message, check them with list_links and read_tile. list_links also lists the other harness chats in this workspace (kind \"harness\"); message any of them with send_message and its id. Paired true means the user paired that chat with yours to work together. Harness chats aren't tiles, so list_tiles never shows them. Use open to show the user files or dev servers on the wall, and wait_for for CI, deploys or rollouts (end your turn; the result comes back as a message)."
 
@@ -33,12 +47,16 @@ final class MCPServer {
                 "agent": ["type": "string", "enum": ["claude", "codex"], "description": "Which agent (default claude)."],
                 "cwd": ["type": "string", "description": "Repository or folder (absolute). Defaults to this chat's folder."],
                 "worktree": ["type": "boolean", "description": "Work in its own git worktree and branch (default true). Use false only for read-only tasks."],
+                "board": ["type": "string", "description": "Board id or name to start it on (remote agents: see list_boards). Its folder is the default cwd."],
              ], "required": ["task"]]) { a in
             var args: [String: String] = ["task": a["task"] as? String ?? "",
                                           "cwd": a["cwd"] as? String ?? FileManager.default.currentDirectoryPath,
                                           "agent": a["agent"] as? String ?? "claude"]
             args["worktree"] = (a["worktree"] as? Bool ?? true) ? "1" : "0"
+            if let b = a["board"] as? String, !b.isEmpty { args["board"] = b }
+            if Control.remoteID != nil, a["cwd"] == nil { args["cwd"] = "" }
             let id = try self.call("agent.new", args: args)
+            if Control.remoteID != nil { return "Started wall agent in tile \(id). Check on it with read_tile; it can message you, and you read that with read_messages." }
             return "Started wall agent in tile \(id). Pitwall sends you its result when it finishes a turn; end your turn now instead of polling."
         },
         Tool(name: "list_tiles",
@@ -216,7 +234,7 @@ final class MCPServer {
                     "protocolVersion": (params["protocolVersion"] as? String) ?? "2025-06-18",
                     "capabilities": ["tools": [:]],
                     "serverInfo": ["name": "pitwall", "version": "0.1.0"],
-                    "instructions": Control.chatID == nil ? Self.tileInstructions : Self.chatInstructions,
+                    "instructions": Control.remoteID != nil ? Self.remoteInstructions : Control.chatID == nil ? Self.tileInstructions : Self.chatInstructions,
                 ])
             case "ping":
                 respond(id, result: [:])

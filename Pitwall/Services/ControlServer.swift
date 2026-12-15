@@ -197,6 +197,17 @@ final class ControlServer {
             return Portals.isAgent(t, hooked: ctl.hookedTiles)
         }
 
+        // A remote agent (through /mcp): only what its level allows, checked here too.
+        let remote = args["remote"].flatMap { RemoteMCP.shared.client($0) }
+        if args["remote"] != nil {
+            guard let remote else { return fail("That remote agent was removed in Pitwall.") }
+            let see: Set<String> = ["tile.list", "board.list", "tile.read", "search"]
+            let talk = see.union(["link.send", "link.inbox"])
+            let full = talk.union(["agent.new", "tile.new", "tile.watch", "tile.close"])
+            let allowed = remote.level == .full ? full : remote.level == .talk ? talk : see
+            guard allowed.contains(req.cmd) else { return fail("\(remote.name) isn't allowed to do that. The user can change it in Pitwall → Settings → Macs.") }
+        }
+
         switch req.cmd {
         case "tile.list":
             let b: Board
@@ -245,6 +256,25 @@ final class ControlServer {
             if let n = Int(args["count"] ?? ""), n > 1 {
                 let ids = onCallerBoard { ctl.fanOut(task: args["task"] ?? "", repo: args["cwd"], agent: agent, count: min(n, 5)) }
                 return ok(.string(ids.joined(separator: ",")))
+            }
+            if let remote {
+                // Started by a remote agent: on the board it names, in that board's folder.
+                guard !(args["task"] ?? "").isEmpty else { return fail("task required") }
+                var b = ctl.board
+                if let q = args["board"], !q.isEmpty {
+                    switch Portals.board(q, in: store.boards) {
+                    case .success(let x): b = x
+                    case .failure(let e): return fail(e.message)
+                    }
+                }
+                let cwd = args["cwd"].flatMap { $0.isEmpty ? nil : $0 } ?? b.root ?? NSHomeDirectory()
+                let prompt = (args["task"] ?? "") + "\n\n(Started through Pitwall by the remote agent \"\(remote.name)\". To report back or ask it something, use the pitwall send_message tool with tile_id \(remote.id).)"
+                let id = ctl.creating(on: b.id, quiet: true) {
+                    ctl.newAgent(task: args["task"] ?? "", repo: cwd, worktree: args["worktree"] == "1",
+                                 agent: agent, at: nil, parent: nil, prompt: agent == .shell ? nil : prompt)
+                }
+                RemoteMCP.shared.noteTalked(client: remote.id, tile: id)
+                return ok(.string(id))
             }
             if let chat {
                 // Started by a harness agent: it gets the results, the tile says who asked.
@@ -1137,6 +1167,25 @@ final class ControlServer {
             Mesh.shared.setLevel(id, l)
             return ok()
 
+        case "remote.list":
+            return ok(.array(RemoteMCP.shared.clients.map { c in
+                .object(["id": .string(c.id), "name": .string(c.name), "level": .string(c.level.rawValue),
+                         "lastUsed": .string(c.lastUsed.map { ISO8601DateFormatter().string(from: $0) } ?? "")])
+            } + [.object(["endpoint": .string(RemoteMCP.shared.endpoint ?? "")])]))
+        case "remote.add":
+            let l = args["level"].flatMap(MeshPeer.Level.init(rawValue:)) ?? .talk
+            let (c, token) = RemoteMCP.shared.add(name: args["name"] ?? "", level: l)
+            return ok(.object(["id": .string(c.id), "token": .string(token), "endpoint": .string(RemoteMCP.shared.endpoint ?? "")]))
+        case "remote.drop":
+            guard let id = args["client"], RemoteMCP.shared.client(id) != nil else { return fail("remote drop <id>") }
+            RemoteMCP.shared.remove(id)
+            return ok()
+        case "remote.level":
+            guard let id = args["client"], RemoteMCP.shared.client(id) != nil,
+                  let l = args["level"].flatMap(MeshPeer.Level.init(rawValue:)) else { return fail("remote level <id> see|talk|full") }
+            RemoteMCP.shared.setLevel(id, l)
+            return ok()
+
         case "phone.send":
             // An agent (or the CLI) sends a message and files to the user's phone.
             var name = "Pitwall", context: String?
@@ -1160,6 +1209,15 @@ final class ControlServer {
             }
 
         case "link.send":
+            if let remote {
+                guard let to = req.tileID else { return fail("tile_id required") }
+                switch ctl.sendMessage(from: remote.id, to: to, text: args["text"] ?? "", remoteName: remote.name + " (remote agent)") {
+                case .failure(let e): return fail(e.message)
+                case .success(let d):
+                    RemoteMCP.shared.noteTalked(client: remote.id, tile: to)
+                    return ok(.string(d.text))
+                }
+            }
             guard let from, let to = req.tileID else { return fail("tile_id required") }
             switch ctl.sendMessage(from: from, to: to, text: args["text"] ?? "") {
             case .failure(let e): return fail(e.message)
@@ -1215,7 +1273,7 @@ final class ControlServer {
             return ok(.string("closed"))
 
         case "link.inbox":
-            guard let id = from ?? req.tileID else { return fail("run this inside a Pitwall tile") }
+            guard let id = remote?.id ?? from ?? req.tileID else { return fail("run this inside a Pitwall tile") }
             let msgs = store.inbox[id] ?? []
             store.inbox[id] = nil
             return ok(.array(msgs.map { .object(["from": .string($0.from), "fromName": .string($0.fromName), "text": .string($0.text)]) }))

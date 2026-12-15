@@ -1057,7 +1057,17 @@ final class CanvasController: NSObject {
 
     /// Delivers a message from one tile's agent to a linked (or portaled) tile's agent.
     @discardableResult
-    func sendMessage(from: String, to: String, text: String) -> Result<Delivery, PortalError> {
+    func sendMessage(from: String, to: String, text: String, remoteName: String? = nil) -> Result<Delivery, PortalError> {
+        // To a remote agent (Codex elsewhere, through /mcp): agents it messaged or
+        // started may answer; it picks the message up with read_messages.
+        if let rc = RemoteMCP.shared.client(to) {
+            guard RemoteMCP.shared.mayReply(from: from, to: to) else {
+                return .failure(PortalError("\(rc.name) hasn't messaged you; only agents it talked to can message it."))
+            }
+            let name = store.findTile(from)?.tile.displayName ?? from
+            store.inbox[to, default: []].append(AgentMessage(from: from, fromName: name, text: text))
+            return .success(.delivered)
+        }
         // To a harness chat: from another chat of its workspace, or a tile it
         // started; it reads it as a new message.
         if let c = store.findChat(to) {
@@ -1079,18 +1089,18 @@ final class CanvasController: NSObject {
             return .success(.delivered)
         }
         guard let (b, target) = store.findTile(to) else { return .failure(PortalError("No such tile")) }
-        let chatSource = store.findChat(from)
+        let chatSource = remoteName == nil ? store.findChat(from) : nil
         if chatSource != nil, target.delegatedBy != from {
             return .failure(PortalError("You can message only the wall agents you started (see list_links)."))
         }
-        let route = chatSource == nil ? Portals.route(from: from, to: to, boards: store.boards, portals: store.portals) : nil
-        guard chatSource != nil || route != nil else {
+        let route = chatSource == nil && remoteName == nil ? Portals.route(from: from, to: to, boards: store.boards, portals: store.portals) : nil
+        guard chatSource != nil || route != nil || remoteName != nil else {
             return .failure(PortalError("Those tiles aren't linked. Ask the user to connect them on the canvas, or use open_portal for an agent on another board."))
         }
         guard target.kind == .agent || hookedTiles.contains(to) else { return .failure(PortalError("\(target.displayName) isn't running an agent.")) }
         let srcInfo = store.findTile(from)
         let source = srcInfo?.tile
-        var fromName = chatSource.map { ($0.agent?.name ?? "Harness agent") + " (harness)" } ?? source?.displayName ?? from
+        var fromName = remoteName ?? chatSource.map { ($0.agent?.name ?? "Harness agent") + " (harness)" } ?? source?.displayName ?? from
         switch route {
         case .link(let link, let lb)?:
             store.update(lb.id) { bb in if let i = bb.links.firstIndex(where: { $0.id == link.id }) { bb.links[i].lastActivity = Date() } }

@@ -149,7 +149,7 @@ final class MiniAppServer {
     }
 
     private func write(_ c: NWConnection, _ status: Int, _ type: String, _ extra: String, _ body: Data) {
-        let reason = [200: "OK", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 413: "Payload Too Large", 500: "Error"][status] ?? "OK"
+        let reason = [200: "OK", 202: "Accepted", 405: "Method Not Allowed", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 413: "Payload Too Large", 500: "Error"][status] ?? "OK"
         var d = Data("HTTP/1.1 \(status) \(reason)\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\n\(extra)Connection: close\r\n\r\n".utf8)
         d.append(body)
         c.send(content: d, completion: .contentProcessed { _ in c.cancel() })

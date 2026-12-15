@@ -39,7 +39,7 @@ final class MiniApp: ObservableObject {
     /// Follows the setting and the bot: running only while both are there.
     func sync() {
         // Also while this Mac is a hub with satellites: they reach it through the tunnel.
-        let want = (Prefs.shared.miniApp && TelegramChannel.token != nil && AwayRelay.shared.config.telegram.ownerID != nil) || Mesh.shared.wantsTunnel
+        let want = (Prefs.shared.miniApp && TelegramChannel.token != nil && AwayRelay.shared.config.telegram.ownerID != nil) || Mesh.shared.wantsTunnel || RemoteMCP.shared.wantsTunnel
         if want, status == .off || isFailed { start() }
         if !want, status != .off { stop() }
     }
@@ -90,6 +90,15 @@ final class MiniApp: ObservableObject {
         try? FileManager.default.removeItem(at: runInfo)
     }
 
+    /// The address setting changed: start over with the new kind of tunnel.
+    func restartTunnel() {
+        DispatchQueue.main.async {
+            guard self.status != .off else { return }
+            self.stop()
+            self.sync()
+        }
+    }
+
     /// Quitting: stop the tunnel; the menu button gets the new address next launch.
     func shutdown() { tunnel.stop(); server.stop() }
 
@@ -120,6 +129,8 @@ final class MiniApp: ObservableObject {
     // MARK: Routing
 
     private func route(_ req: MiniAppServer.Request, _ c: NWConnection) -> MiniAppServer.Response {
+        // Remote agents (Codex on Windows…): their own bearer tokens, whether or not the Mini App is on.
+        if req.path == "/mcp" { return RemoteMCP.shared.handle(req, c, server: server) }
         // Running only for Connected Macs: the phone app stays off.
         guard Prefs.shared.miniApp else { return .status(403, "The Mini App is off in Pitwall's Settings → Away.") }
         if !req.path.hasPrefix("/api/") { return file(req.path) }
@@ -279,7 +290,9 @@ final class MiniAppTunnel {
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: bin)
-        p.arguments = ["tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:\(port)"]
+        let named = Self.named
+        p.arguments = named.map { ["tunnel", "--no-autoupdate", "run", "--url", "http://127.0.0.1:\(port)", $0.name] }
+            ?? ["tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:\(port)"]
         let err = Pipe()
         p.standardError = err
         p.standardOutput = FileHandle.nullDevice
@@ -289,7 +302,13 @@ final class MiniAppTunnel {
             let d = h.availableData
             guard !d.isEmpty, let s = String(data: d, encoding: .utf8) else { return }
             buffer += s
-            if !found, let r = buffer.range(of: #"https://[a-z0-9-]+\.trycloudflare\.com"#, options: .regularExpression),
+            // A named tunnel: its address is fixed, so it's ready once Cloudflare has a connection.
+            if !found, let named, buffer.contains("Registered tunnel connection"), let url = URL(string: "https://\(named.host)/") {
+                found = true
+                buffer = ""
+                DispatchQueue.main.async { self?.failures = 0; self?.done?(.success(url)) }
+            }
+            if !found, named == nil, let r = buffer.range(of: #"https://[a-z0-9-]+\.trycloudflare\.com"#, options: .regularExpression),
                let url = URL(string: String(buffer[r])) {
                 found = true
                 buffer = ""
@@ -307,7 +326,11 @@ final class MiniAppTunnel {
                 if !found { self.failures += 1 }
                 // Cloudflare limits how often quick tunnels can be made (HTTP 429).
                 let wait = found ? 5 : min(5 * (1 << min(self.failures - 1, 5)), 120)
-                let why = said.contains("429") ? "Cloudflare is limiting new tunnels" : found ? "The tunnel stopped" : "The tunnel didn't start"
+                let why = said.contains("429") ? "Cloudflare is limiting new tunnels"
+                    : found ? "The tunnel stopped"
+                    : named != nil && said.contains("cert.pem") ? "cloudflared isn't logged in (run: cloudflared tunnel login)"
+                    : named != nil && said.lowercased().contains("not found") ? "No tunnel named \(named!.name) in your Cloudflare account"
+                    : "The tunnel didn't start"
                 self.done?(.failure(Failure(message: "\(why); trying again in \(wait) s")))
                 DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(wait)) { self.launch() }
             }
@@ -317,6 +340,18 @@ final class MiniAppTunnel {
             try p.run(); process = p
             try? String(p.processIdentifier).write(to: pidFile, atomically: true, encoding: .utf8)
         } catch { done?(.failure(Failure(message: "Couldn't start cloudflared"))) }
+    }
+
+    /// Settings → Macs → Address. Test instances use one only when told
+    /// (PITWALL_NAMED_TUNNEL="name host"), so they never share the real app's tunnel.
+    static var named: (name: String, host: String)? {
+        let env = ProcessInfo.processInfo.environment
+        if env["PITWALL_HOME"]?.isEmpty == false {
+            let parts = (env["PITWALL_NAMED_TUNNEL"] ?? "").split(separator: " ").map(String.init)
+            return parts.count == 2 ? (parts[0], parts[1]) : nil
+        }
+        let n = Prefs.shared.tunnelName.trimmingCharacters(in: .whitespaces), h = Prefs.shared.tunnelHost.trimmingCharacters(in: .whitespaces)
+        return n.isEmpty || h.isEmpty ? nil : (n, h.replacingOccurrences(of: "https://", with: "").trimmingCharacters(in: CharacterSet(charactersIn: "/")))
     }
 
     /// Asks Cloudflare's resolver directly (1.1.1.1 over HTTPS, so nothing

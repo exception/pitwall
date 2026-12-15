@@ -911,7 +911,46 @@ scenario_mesh() {
   for h in $MA $MB; do [[ -S $h/run/daemon.sock ]] && echo '{"op":"shutdown"}' | nc -U $h/run/daemon.sock >/dev/null 2>&1; done
 }
 
-if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal harness away miniapp phone tabs mesh); fi
+scenario_remote() {
+  echo "remote: MCP for agents elsewhere (Codex on Windows) at /mcp with a token per client"
+  q() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)" 2>/dev/null; }
+  reset; start_app
+  local J=$($H remote add "Codex test" see) TOK ID PORT U
+  TOK=$(print -r -- $J | q 'd["token"]'); ID=$(print -r -- $J | q 'd["id"]')
+  local n=0; until [[ -s $PITWALL_HOME/run/miniapp.json ]] || (( ++n > 20 )); do sleep 0.25; done
+  PORT=$(python3 -c "import json; print(json.load(open('$PITWALL_HOME/run/miniapp.json'))['port'])"); U=http://127.0.0.1:$PORT/mcp
+  rpc() { curl -s -m 20 -X POST $U -H "Authorization: Bearer ${2:-$TOK}" -d "$1"; }
+  call() { rpc '{"jsonrpc":"2.0","id":"c'$RANDOM'","method":"tools/call","params":{"name":"'$1'","arguments":'$2'}}'; }
+  tools() { rpc '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | q '",".join(t["name"] for t in d["result"]["tools"])'; }
+  check "a wrong token gets 401" '[[ $(curl -s -o /dev/null -w "%{http_code}" -X POST $U -H "Authorization: Bearer pw_nope" -d "{}") == 401 ]]'
+  check "initialize answers with the client's id" '[[ $(rpc "{\"jsonrpc\":\"2.0\",\"id\":\"init-1\",\"method\":\"initialize\",\"params\":{}}" | q "d[\"id\"]") == init-1 ]]'
+  check "a notification gets 202" '[[ $(curl -s -o /dev/null -w "%{http_code}" -X POST $U -H "Authorization: Bearer $TOK" -d "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") == 202 ]]'
+  check "See only lists the read tools" '[[ $(tools) == list_tiles,list_boards,search_terminals,read_tile ]]'
+  check "See can't call send_message" 'call send_message "{\"tile_id\":\"x\",\"text\":\"x\"}" | grep -q "unknown tool"'
+  # The app checks the level too, whatever the helper believes.
+  check "the app refuses what the level doesn't allow" 'print -r -- "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"start_agent\",\"arguments\":{\"task\":\"x\"}}}" | env -u PITWALL_TILE_ID PITWALL_REMOTE_CLIENT=$ID PITWALL_REMOTE_LEVEL=full $H mcp | grep -q "isn.t allowed"'
+  $H remote level $ID full >/dev/null; sleep 0.5
+  check "Full adds start_agent and messaging" '[[ $(tools) == *start_agent* && $(tools) == *send_message* ]]'
+  local T=$($H tile new --cwd $PWD --title "Agent") T2=$($H tile new --cwd $PWD --title "Other")
+  sleep 1
+  print -r -- '{"session_id":"s1","hook_event_name":"UserPromptSubmit","prompt":"hi"}' | PITWALL_TILE_ID=$T $H hook UserPromptSubmit
+  print -r -- '{"session_id":"s1","hook_event_name":"Stop"}' | PITWALL_TILE_ID=$T $H hook Stop; sleep 0.5
+  check "remote → wall agent is delivered" 'call send_message "{\"tile_id\":\"$T\",\"text\":\"echo remote-ping\"}" | grep -q delivered'
+  sleep 1
+  check "the agent sees who sent it" '$H tile read $T | grep -q "Codex test (remote agent)"'
+  reply() { print -r -- '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_message","arguments":{"tile_id":"'$ID'","text":"'$2'"}}}' | PITWALL_TILE_ID=$1 $H mcp; }
+  check "an agent it messaged can reply" 'reply $T remote-pong | grep -q delivered'
+  check "other tiles can't message it" 'reply $T2 spam | grep -q "hasn.t messaged you"'
+  check "read_messages returns the reply" 'call read_messages "{}" | grep -q remote-pong'
+  check "start_agent refuses an unknown board" 'call start_agent "{\"task\":\"x\",\"board\":\"nope\"}" | grep -q "no board named nope"'
+  $H remote add "Keeps the server up" see >/dev/null; $H remote drop $ID >/dev/null
+  check "a removed client's token stops working" '[[ $(curl -s -o /dev/null -w "%{http_code}" -X POST $U -H "Authorization: Bearer $TOK" -d "{}") == 401 ]]'
+  $H remote drop $($H remote list | q 'd[0]["id"]') >/dev/null; sleep 1
+  check "with no clients and no Mini App, nothing listens" '[[ $(curl -s -o /dev/null -w "%{http_code}" -m 3 -X POST $U -d "{}") == 000 ]]'
+  stop_app
+}
+
+if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal harness away miniapp phone tabs mesh remote); fi
 for s in $scenarios; do scenario_$s; done
 reset
 echo; [[ $FAILED == 0 ]] && echo "All UI scenarios passed. Screenshots: $OUT/" || { echo "Some UI scenarios FAILED. See $OUT/"; exit 1; }

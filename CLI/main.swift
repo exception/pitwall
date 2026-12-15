@@ -66,10 +66,14 @@ enum Control {
     static var boardID: String? { ProcessInfo.processInfo.environment[PitwallEnv.boardID] }
     /// Set when this helper serves a harness chat (its MCP server).
     static var chatID: String? { ProcessInfo.processInfo.environment[PitwallEnv.chatID].flatMap { $0.isEmpty ? nil : $0 } }
+    /// Set when this helper serves a remote agent over Pitwall's /mcp (the app starts it).
+    static var remoteID: String? { ProcessInfo.processInfo.environment["PITWALL_REMOTE_CLIENT"].flatMap { $0.isEmpty ? nil : $0 } }
+    static var remoteLevel: String { ProcessInfo.processInfo.environment["PITWALL_REMOTE_LEVEL"] ?? "see" }
 
     static func send(_ cmd: String, tile: String? = nil, args: [String: String] = [:], timeout: TimeInterval = 30) throws -> ControlResponse {
         var args = args
-        if let me = tileID ?? chatID { args["from"] = me }
+        if let r = remoteID { args["remote"] = r }
+        else if let me = tileID ?? chatID { args["from"] = me }
         let req = ControlRequest(cmd: cmd, tileID: tile ?? tileID, boardID: boardID, args: args)
         return try UnixSocket.roundTrip(socketPath, req, as: ControlResponse.self, timeout: timeout)
     }
@@ -406,6 +410,18 @@ case "mesh":
     }
     let op = ["add": "adding"][sub] ?? sub
     do { exit(Control.printResult(try Control.send("mesh." + op, args: a))) }
+    catch { fputs("pitwall: is the app running? (\(error))\n", stderr); exit(1) }
+case "remote":
+    // Remote MCP clients: `remote list|add <name> [see|talk|full]|drop <id>|level <id> <level>`.
+    let sub = rest.first ?? "list"
+    var a: [String: String] = [:]
+    switch sub {
+    case "add": a["name"] = rest[safe: 1] ?? ""; a["level"] = rest[safe: 2] ?? "talk"
+    case "drop": a["client"] = rest[safe: 1] ?? ""
+    case "level": a["client"] = rest[safe: 1] ?? ""; a["level"] = rest[safe: 2] ?? ""
+    default: break
+    }
+    do { exit(Control.printResult(try Control.send("remote." + sub, args: a))) }
     catch { fputs("pitwall: is the app running? (\(error))\n", stderr); exit(1) }
 case "link":
     let ids = rest.filter { !$0.hasPrefix("--") }
