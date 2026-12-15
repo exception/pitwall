@@ -37,6 +37,9 @@ struct Subagent: Equatable {
     /// A background shell command (Claude's run_in_background Bash), not an
     /// agent: it doesn't keep the chat working after the turn ends.
     var shell = false
+    /// Started in the background (run_in_background): it outlives its call
+    /// and the turn. A foreground command is just a slow tool call.
+    var background = false
 }
 
 struct ToolCall: Equatable {
@@ -591,21 +594,74 @@ final class HarnessSession: ObservableObject, Identifiable {
 
     func append(_ item: ChatItem) {
         track(item)
-        if let i = index[item.id] { items[i] = item; return }
+        if let i = index[item.id] { items[i] = item; noteSubagents(items[i], at: i); return }
         index[item.id] = items.count
         items.append(item)
+        noteSubagents(item, at: items.count - 1)
     }
 
     func update(_ id: String, _ change: (inout ChatItem) -> Void) {
         guard let i = index[id] else { return }
         change(&items[i])
         track(items[i])
+        noteSubagents(items[i], at: i)
+    }
+
+    // MARK: Subagents for the sidebar
+
+    /// A subagent as the sidebar lists it, under its chat.
+    struct SubagentEntry: Equatable, Identifiable {
+        let id: String
+        var sub: Subagent
+    }
+    /// This turn's subagents plus any still running from earlier ones, and
+    /// background commands while they run.
+    private(set) var sidebarSubagents: [SubagentEntry] = []
+    /// Calls that started an agent or a background command, in order.
+    private var subagentCalls: [String] = []
+    /// Where the latest message from the user sits.
+    private var lastUserAt = -1
+
+    private func noteSubagents(_ item: ChatItem, at i: Int) {
+        switch item.kind {
+        case .user where item.parent == nil:
+            guard i > lastUserAt else { return }
+            lastUserAt = i
+        case .tool(let t):
+            guard let sub = t.sub, !sub.shell || sub.background else { return }
+            if !subagentCalls.contains(item.id) { subagentCalls.append(item.id) }
+        default:
+            return
+        }
+        let now: [SubagentEntry] = subagentCalls.compactMap { id in
+            guard let i = index[id], case .tool(let t) = items[i].kind, let sub = t.sub else { return nil }
+            let show = sub.shell ? sub.status == .running : i > lastUserAt || sub.status == .running
+            return show ? SubagentEntry(id: id, sub: sub) : nil
+        }
+        guard now != sidebarSubagents else { return }
+        sidebarSubagents = now
+        HarnessSessions.shared.objectWillChange.send()
     }
 
     func item(_ id: String) -> ChatItem? { index[id].map { items[$0] } }
 
     /// A subagent's own steps, in order.
     func children(of id: String) -> [ChatItem] { items.filter { $0.parent == id } }
+
+    /// The engine started or stopped: nothing the old process ran is still
+    /// going, and those tasks never report back.
+    func endRunningTasks() {
+        for id in items.compactMap({ if case .tool(let t) = $0.kind, t.sub?.status == .running { return $0.id }; return nil }) {
+            update(id) { i in
+                guard case .tool(var t) = i.kind, t.sub?.status == .running else { return }
+                t.sub?.status = .stopped
+                t.sub?.doing = nil
+                t.sub?.endedAt = Date()
+                if t.status == .running { t.status = .failed }
+                i.kind = .tool(t)
+            }
+        }
+    }
 
     /// Agents it started that are still going (background shell commands aren't agents).
     var runningSubagents: Bool {

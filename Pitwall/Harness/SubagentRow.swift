@@ -22,9 +22,9 @@ struct SubagentRow: View {
                     glyph.padding(.top, 1)
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
-                            Text(sub.description.isEmpty ? "Subagent" : sub.description)
+                            Text(sub.description.isEmpty ? (sub.shell ? "Background command" : "Subagent") : sub.description)
                                 .font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                            Text(sub.kind).font(.system(size: 10, weight: .medium))
+                            Text(sub.shell ? "background" : sub.kind).font(.system(size: 10, weight: .medium))
                                 .padding(.horizontal, 5).padding(.vertical, 1)
                                 .background(Capsule().fill(Color.primary.opacity(0.07)))
                                 .foregroundStyle(.secondary)
@@ -38,7 +38,7 @@ struct SubagentRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Subagent: \(sub.description). \(statusWords)")
+            .accessibilityLabel("\(sub.shell ? "Background command" : "Subagent"): \(sub.description). \(statusWords)")
             if expanded && !steps.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(steps) { step in stepView(step) }
@@ -65,7 +65,7 @@ struct SubagentRow: View {
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .fill(Color(ns: sub.status == .failed ? Theme.red : Theme.blue).opacity(0.16))
                 .frame(width: 22, height: 22)
-            Image(systemName: sub.status == .failed ? "exclamationmark" : sub.status == .completed ? "checkmark" : "arrow.triangle.branch")
+            Image(systemName: sub.status == .failed ? "exclamationmark" : sub.status == .completed ? "checkmark" : sub.shell ? "terminal" : "arrow.triangle.branch")
                 .font(.system(size: 10, weight: .bold))
                 .foregroundStyle(Color(ns: sub.status == .failed ? Theme.red : Theme.blue))
         }
@@ -75,7 +75,7 @@ struct SubagentRow: View {
         if needsYou {
             Text("A step needs your OK").font(.system(size: 12, weight: .medium)).foregroundStyle(Color(ns: Theme.amberText))
         } else if running {
-            ShimmerText(text: sub.doing ?? "Starting…").font(.system(size: 12)).lineLimit(1)
+            ShimmerText(text: sub.doing ?? (sub.shell ? "Running in the background" : "Starting…")).font(.system(size: 12)).lineLimit(1)
         } else {
             let tools = steps.filter { if case .tool = $0.kind { return true }; return false }.count
             Text(statusWords + (tools > 0 ? " · \(tools) step\(tools == 1 ? "" : "s")" : ""))

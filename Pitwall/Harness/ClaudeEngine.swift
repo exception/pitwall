@@ -121,7 +121,7 @@ final class ClaudeEngine: ChatEngine {
     func ingest(tag: Character, json o: [String: Any], session s: HarnessSession) {
         let type = o["type"] as? String
         // The engine started or stopped: no turn runs in a fresh (or dead) process.
-        if tag == "m" { turnRunning = false; return }
+        if tag == "m" { turnRunning = false; s.endRunningTasks(); return }
         if tag == "i" { return ingestSent(o, type: type, s) }
         // A subagent's traffic carries the id of the call that started it; its
         // steps nest under that call. Its live typing isn't shown.
@@ -138,6 +138,7 @@ final class ClaudeEngine: ChatEngine {
                 var sub = Subagent(kind: o["subagent_type"] as? String ?? "agent", description: o["description"] as? String ?? "")
                 sub.taskID = o["task_id"] as? String
                 sub.shell = o["task_type"] as? String == "local_bash"
+                sub.background = o["is_backgrounded"] as? Bool ?? false
                 s.update(tid) { i in if case .tool(var t) = i.kind { t.sub = sub; t.status = .running; i.kind = .tool(t) } }
             case "task_progress":
                 guard let tid = o["tool_use_id"] as? String ?? (o["task_id"] as? String).flatMap({ taskTools[$0] }) else { break }

@@ -619,11 +619,55 @@ struct HarnessSidebar: View {
     @ViewBuilder private func chat(_ r: HarnessSessionRecord, agent: HarnessAgent?, avatar: Bool,
                                    started: [String: [Tile]], collapsed: Set<String>) -> some View {
         let kids = started[r.id] ?? []
+        let subs = chats.existing(r.id)?.sidebarSubagents ?? []
         row(r, agent: agent, selected: model.harness.selectedSessionID == r.id, avatar: avatar,
-            children: kids.count, folded: collapsed.contains(r.id))
+            children: kids.count + subs.count, folded: collapsed.contains(r.id))
         if !collapsed.contains(r.id) {
+            ForEach(Array(subs.enumerated()), id: \.element.id) { i, e in
+                subagentRow(e, chat: r.id, last: kids.isEmpty && i == subs.count - 1)
+            }
             ForEach(Array(kids.enumerated()), id: \.element.id) { i, t in childRow(t, last: i == kids.count - 1) }
         }
+    }
+
+    /// A subagent the chat's agent started (Claude's Agent tool), nested under
+    /// the chat. Clicking it opens the chat at its card.
+    private func subagentRow(_ e: HarnessSession.SubagentEntry, chat: String, last: Bool) -> some View {
+        let s = e.sub
+        let state: AgentState = switch s.status {
+        case .running: .working
+        case .completed: .done
+        case .failed: .error
+        case .stopped: .idle
+        }
+        let title = s.description.isEmpty ? (s.shell ? "Background command" : "Subagent") : s.description
+        let line: String? = switch s.status {
+        case .running: s.doing ?? (s.shell ? "Running" : nil)
+        case .completed: s.endedAt.map { "Done in \(Int($0.timeIntervalSince(s.startedAt).rounded()))s" } ?? "Done"
+        case .failed: "Failed"
+        case .stopped: "Stopped"
+        }
+        return Button {
+            model.selectSession(chat)
+            chats.existing(chat)?.revealTool = e.id
+        } label: {
+            HStack(spacing: 8) {
+                TreeElbow(last: last).stroke(Color.primary.opacity(0.18), lineWidth: 1).frame(width: 12)
+                stateMark(state).frame(width: 11)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title).font(.system(size: 12.5)).lineLimit(1)
+                    Text([s.shell ? "background" : s.kind, line].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: " · "))
+                        .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 4)
+            }
+            .padding(.leading, 18).padding(.trailing, 10).padding(.vertical, 3)
+            .frame(minHeight: 26)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Show in the chat")
+        .accessibilityLabel("\(s.shell ? "Background command" : "Subagent") \(title), \(state.label)")
     }
 
     /// A chat. Under its agent it's indented; elsewhere (Needs you, Favorites,
@@ -701,7 +745,7 @@ struct HarnessSidebar: View {
                     .foregroundStyle(.secondary).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(folded ? "Show the wall agents this chat started" : "Hide the wall agents this chat started")
+                .help(folded ? "Show the agents this chat started" : "Hide the agents this chat started")
             }
             if fav || hovered {
                 Button { model.toggleFavorite(r.id) } label: {
@@ -718,7 +762,7 @@ struct HarnessSidebar: View {
         .onHover { hoverRow = $0 ? r.id : (hoverRow == r.id ? nil : hoverRow) }
         .matchedGeometryEffect(id: r.id, in: rows)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("\(r.displayTitle), \(r.state.label)\(fav ? ", favorite" : "")\(paired.isEmpty ? "" : ", paired")\(children > 0 ? ", \(children) wall agents" : "")")
+        .accessibilityLabel("\(r.displayTitle), \(r.state.label)\(fav ? ", favorite" : "")\(paired.isEmpty ? "" : ", paired")\(children > 0 ? ", \(children) agents" : "")")
         .contextMenu {
             Button(fav ? "Remove from Favorites" : "Add to Favorites") { model.toggleFavorite(r.id) }
             let others = model.harness.sessions.filter { $0.id != r.id }.sorted { $0.lastActiveAt > $1.lastActiveAt }
@@ -1659,7 +1703,7 @@ struct ChatItemView: View {
             // A question replaces its tool row: the card is the call.
             if let q = session.ask(forTool: item.id), q.isQuestion {
                 QuestionCard(ask: q, session: session)
-            } else if call.sub != nil {
+            } else if let sub = call.sub, !sub.shell || sub.background {
                 SubagentRow(id: item.id, call: call, session: session)
             } else if let p = PhoneCard.sendID(call) {
                 PhoneCard(id: p)

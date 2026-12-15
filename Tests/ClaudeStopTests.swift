@@ -206,4 +206,40 @@ final class ClaudeStopTests: XCTestCase {
         XCTAssertFalse(s.engine.turnRunning)
         XCTAssertEqual(s.state, .idle)
     }
+
+    // MARK: Sidebar and stale tasks
+
+    func testSidebarListsSubagentsAndRunningBackgroundCommands() {
+        let s = session()
+        turnStarting("local_agent", in: s)
+        XCTAssertEqual(s.sidebarSubagents.map(\.id), ["toolu_1"])
+        XCTAssertFalse(s.sidebarSubagents[0].sub.shell)
+
+        let b = session()
+        turnStarting("local_bash", in: b)
+        XCTAssertEqual(b.sidebarSubagents.map(\.id), ["toolu_1"], "a running background command shows")
+        XCTAssertTrue(b.sidebarSubagents[0].sub.background)
+        feed(b, "o", ["type": "system", "subtype": "task_notification", "task_id": "b1", "tool_use_id": "toolu_1", "status": "completed"])
+        XCTAssertTrue(b.sidebarSubagents.isEmpty, "a finished background command leaves the sidebar")
+    }
+
+    func testForegroundCommandIsNotListed() {
+        let s = session()
+        userSent(s, "go")
+        feed(s, "o", ["type": "assistant", "message": ["content": [
+            ["type": "tool_use", "id": "toolu_2", "name": "Bash", "input": ["command": "make", "description": "Build"]],
+        ]]])
+        feed(s, "o", ["type": "system", "subtype": "task_started", "task_id": "b2", "tool_use_id": "toolu_2",
+                      "description": "Build", "task_type": "local_bash", "is_backgrounded": false])
+        XCTAssertTrue(s.sidebarSubagents.isEmpty)
+    }
+
+    func testEngineRestartEndsTasksThatNeverReported() {
+        let s = session()
+        turnStarting("local_bash", in: s)
+        feed(s, "m", ["start": "2026-12-15T00:00:00Z"])
+        guard case .tool(let t) = s.item("toolu_1")?.kind else { return XCTFail() }
+        XCTAssertEqual(t.sub?.status, .stopped)
+        XCTAssertTrue(s.sidebarSubagents.isEmpty)
+    }
 }
