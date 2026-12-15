@@ -692,10 +692,16 @@ final class ControlServer {
                 // Tests: "away|schedule <path.png>" draws a view in an offscreen window,
                 // so AppKit controls render for real and nothing appears on screen.
                 let parts = text.split(separator: " ", maxSplits: 1).map(String.init)
-                guard parts.count == 2 else { return fail("ui offscreen away|schedule <path>") }
+                guard parts.count == 2 else { return fail("ui offscreen away|macs|sidebar|schedule <path>") }
                 let content: AnyView
                 let size: NSSize
                 switch parts[0] {
+                case "macs":
+                    content = AnyView(ScrollView { MacsSettings().padding(24) })
+                    size = NSSize(width: 560, height: 640)
+                case "sidebar":
+                    content = AnyView(OtherMacsSection().frame(width: 244).padding(10))
+                    size = NSSize(width: 264, height: 300)
                 case "schedule":
                     guard let s = model.selectedSession else { return fail("no chat") }
                     content = AnyView(ScheduleEditor(session: s) {})
@@ -1104,6 +1110,32 @@ final class ControlServer {
                 return d
             }
             return ok(.array(starter + list + peers))
+
+        case "mesh.status":
+            return ok(JSONValue(any: Mesh.shared.status()))
+        case "mesh.join":
+            Mesh.shared.startJoining()
+            return ok(JSONValue(any: Mesh.shared.status()))
+        case "mesh.cancel":
+            Mesh.shared.cancelJoining()
+            return ok()
+        case "mesh.adding":
+            Mesh.shared.adding = args["on"] != "0"
+            return ok()
+        case "mesh.pair":
+            if let e = Mesh.shared.pair(uri: args["uri"] ?? "") { return fail(e) }
+            return ok(.string("pairing"))
+        case "mesh.pin":
+            if let e = Mesh.shared.pair(nearby: args["mac"] ?? "", code: args["code"] ?? "") { return fail(e) }
+            return ok(.string("pairing"))
+        case "mesh.drop":
+            guard let id = args["mac"], Mesh.shared.peers.contains(where: { $0.id == id }) else { return fail("No such Mac") }
+            Mesh.shared.remove(id)
+            return ok()
+        case "mesh.level":
+            guard let id = args["mac"], let l = args["level"].flatMap(MeshPeer.Level.init(rawValue:)) else { return fail("mesh level <mac> see|talk|full") }
+            Mesh.shared.setLevel(id, l)
+            return ok()
 
         case "phone.send":
             // An agent (or the CLI) sends a message and files to the user's phone.

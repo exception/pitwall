@@ -314,3 +314,8 @@ pre.cmd { margin: 8px 0 0; background: color-mix(in srgb, var(--canvas) 70%, tra
 .pillb[data-pick="model"] { flex-shrink: 1; }
 .pillb[data-pick="perm"] { flex-shrink: 0; }
 .tools.busy .pillb[data-pick="perm"] .pt { display: none; }
+
+/* Connected Macs (in the Workspaces sheet) */
+.mac-row { cursor: default; }
+.mac-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--idle); flex: none; margin: 0 2px; }
+.mac-dot.on { background: var(--green); }

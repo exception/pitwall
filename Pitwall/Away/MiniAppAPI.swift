@@ -75,7 +75,20 @@ enum MiniAppAPI {
             asks.append(o)
         }
         return ["workspaces": workspaces, "agents": agents, "chats": chats, "asks": asks, "tiles": tiles,
-                "engines": engines, "current": store.currentBoardID ?? ""]
+                "engines": engines, "current": store.currentBoardID ?? "", "macs": macs()]
+    }
+
+    /// Connected Macs: this one first, then the others with their workspaces.
+    private static func macs() -> [[String: Any]] {
+        let m = Mesh.shared
+        guard let me = m.me else { return [] }
+        let canAdd = !m.isSatellite
+        var out: [[String: Any]] = [["id": me.id, "name": me.name, "self": true, "online": true, "hub": !m.isSatellite && !m.satellites.isEmpty, "canAdd": canAdd]]
+        for x in m.macs {
+            out.append(["id": x.id, "name": x.name, "online": x.online, "hub": x.isHub, "via": x.via ?? "",
+                        "spaces": x.spaces.map { ["name": $0.name, "color": $0.color, "agents": $0.agents, "working": $0.working, "needs": $0.needs] }])
+        }
+        return out
     }
 
     private static func engineInfo(_ e: ChatEngine) -> [String: Any] {
@@ -189,6 +202,10 @@ enum MiniAppAPI {
             return s
         }
         switch op {
+        case "macpair":
+            // A pairing QR scanned with Telegram's scanner.
+            if let e = Mesh.shared.pair(uri: try str("offer")) { throw Failure(message: e) }
+            return ["ok": true]
         case "send":
             let id = try str("chat"), s = try live(id)
             let text = try message(b, chat: id)

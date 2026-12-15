@@ -86,6 +86,18 @@ struct ControlResponse: Codable {
 
 /// Minimal JSON value for loosely-typed payloads.
 enum JSONValue: Codable, Equatable {
+    /// From JSONSerialization-style values.
+    init(any: Any) {
+        switch any {
+        case let n as NSNumber where CFGetTypeID(n) == CFBooleanGetTypeID(): self = .bool(n.boolValue)
+        case let n as NSNumber: self = .number(n.doubleValue)
+        case let s as String: self = .string(s)
+        case let a as [Any]: self = .array(a.map(JSONValue.init(any:)))
+        case let o as [String: Any]: self = .object(o.mapValues(JSONValue.init(any:)))
+        default: self = .null
+        }
+    }
+
     case string(String), number(Double), bool(Bool), object([String: JSONValue]), array([JSONValue]), null
 
     init(from decoder: Decoder) throws {

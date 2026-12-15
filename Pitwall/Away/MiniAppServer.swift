@@ -27,6 +27,8 @@ final class MiniAppServer {
     /// Runs on the main thread.
     var handle: (Request, NWConnection) -> Response = { _, _ in .status(404, "Not found") }
     private let queue = DispatchQueue(label: "pitwall.miniapp")
+    /// Connected Macs: WebSocket upgrades on /mesh/ws go to this local port.
+    var meshPort: UInt16 = 0
 
     func start(ready: @escaping (UInt16?) -> Void) {
         let params = NWParameters.tcp
@@ -60,11 +62,40 @@ final class MiniAppServer {
             if err != nil || (done && data == nil) { c.cancel(); return }
             if buf.count > Self.limit(buf) { self.reply(c, .status(413, "Too large")); return }
             guard let req = Self.parse(buf) else { self.read(c, buffer: buf); return }
+            if req.headers["upgrade"]?.lowercased() == "websocket" {
+                let port = self.meshPort
+                guard req.path == "/mesh/ws", port != 0 else { self.reply(c, .status(404, "Not found")); return }
+                self.splice(c, first: buf, port: port)
+                return
+            }
             DispatchQueue.main.async {
                 let r = self.handle(req, c)
                 self.reply(c, r)
             }
         }
+    }
+
+    /// Pipes a WebSocket connection to the mesh listener, both ways, as raw bytes.
+    private func splice(_ c: NWConnection, first: Data, port: UInt16) {
+        guard let p = NWEndpoint.Port(rawValue: port) else { c.cancel(); return }
+        let up = NWConnection(host: "127.0.0.1", port: p, using: .tcp)
+        up.stateUpdateHandler = { s in
+            switch s {
+            case .failed, .cancelled: c.cancel()
+            default: break
+            }
+        }
+        up.start(queue: queue)
+        up.send(content: first, completion: .contentProcessed { _ in })
+        func pump(_ from: NWConnection, _ to: NWConnection) {
+            from.receive(minimumIncompleteLength: 1, maximumLength: 1 << 16) { d, _, done, err in
+                if let d, !d.isEmpty { to.send(content: d, completion: .contentProcessed { _ in }) }
+                if err != nil || done { from.cancel(); to.cancel(); return }
+                pump(from, to)
+            }
+        }
+        pump(c, up)
+        pump(up, c)
     }
 
     /// Uploads may be big (a video from the phone); everything else is small.

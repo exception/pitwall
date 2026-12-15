@@ -830,7 +830,88 @@ exec python3 $PWD/scripts/fake-engine.py \"\$(cat $FAKE/claude.fixture)\" \"\$@\
   kill $TGPID 2>/dev/null
 }
 
-if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal harness away miniapp phone tabs); fi
+scenario_mesh() {
+  echo "mesh: Connected Macs, two isolated instances (A = hub, B = joiner) on this Mac"
+  reset
+  local MA=$PITWALL_HOME-mesh-a MB=$PITWALL_HOME-mesh-b TG=18767 PA PB
+  rm -rf $MA $MB; mkdir -p $MA $MB
+  python3 scripts/fake-telegram.py $TG >/dev/null 2>&1 & local TGPID=$!
+  print -r -- '{"telegram-bot":"123:test"}' > $MA/secrets.json; chmod 600 $MA/secrets.json
+  print -r -- '{"telegram":{"ownerID":"777","chatID":"777","botName":"fake_bot"},"slack":{}}' > $MA/channels.json
+  defaults write dev.pitwall.app.isolated miniApp -bool true
+  export PITWALL_MESH_RING=uitest-$$ PITWALL_TELEGRAM_API=http://127.0.0.1:$TG PITWALL_MINIAPP_DIR=$PWD/miniapp
+  ma() { PITWALL_HOME=$MA $H "$@"; }
+  mb() { PITWALL_HOME=$MB $H "$@"; }
+  up_a() { PITWALL_HOME=$MA PITWALL_MESH_NAME="Hub Mac" $APP/Contents/MacOS/Pitwall >$OUT/mesh-a.log 2>&1 & PA=$!; disown; }
+  up_b() { env PITWALL_HOME=$MB PITWALL_MESH_NAME="Mini" "$@" $APP/Contents/MacOS/Pitwall >$OUT/mesh-b.log 2>&1 & PB=$!; disown; }
+  q() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)" 2>/dev/null; }
+  # waits until $1 (a python expression on B's or A's status) is True
+  until_a() { local n=0; until [[ $(ma mesh status 2>/dev/null | q "$1") == True ]] || (( ++n > ${2:-40} )); do sleep 0.5; done; }
+  until_b() { local n=0; until [[ $(mb mesh status 2>/dev/null | q "$1") == True ]] || (( ++n > ${2:-40} )); do sleep 0.5; done; }
+  up_a; up_b; sleep 5
+  check "nothing listens before pairing" '[[ $(ma mesh status | q "d[\"listening\"]") == 0 ]]'
+
+  # 1. QR path, as the hub's Mini App receives it from Telegram's scanner.
+  mb mesh join >/dev/null; until_b '"offer" in d and d["listening"] > 0'
+  local URI=$(mb mesh status | q 'd["offer"]["uri"]') CODE=$(mb mesh status | q 'd["offer"]["code"]')
+  check "the QR doesn't carry the typed code" '[[ -n $CODE && $URI != *"$CODE"* ]]'
+  local n=0; until [[ -s $MA/run/miniapp.json ]] || (( ++n > 20 )); do sleep 0.25; done
+  local MP=$(python3 -c "import json; print(json.load(open('$MA/run/miniapp.json'))['port'])" 2>/dev/null)
+  local AUTH=$(initdata 777 123:test) STRANGER=$(initdata 999 123:test)
+  check "a stranger can't pair a Mac" '[[ $(curl -s -o /dev/null -w "%{http_code}" -H "X-Init-Data: $STRANGER" -H "Content-Type: application/json" -d "{\"offer\":\"$URI\"}" http://127.0.0.1:$MP/api/macpair) == 401 ]]'
+  curl -s -H "X-Init-Data: $AUTH" -H "Content-Type: application/json" -d "{\"offer\":\"$URI\"}" http://127.0.0.1:$MP/api/macpair >/dev/null
+  until_b 'd["role"] == "satellite" and d["macs"][0]["online"]'
+  check "paired from the phone: B is A's satellite" '[[ $(mb mesh status | q "d[\"role\"]") == satellite && $(ma mesh status | q "d[\"role\"]") == hub ]]'
+  local FA=$(ma mesh status | q 'd["pairing"].split()[-1]') FB=$(mb mesh status | q 'd["pairing"].split()[-1]')
+  check "both Macs show the same fingerprint" '[[ -n $FA && $FA == $FB ]]'
+  check "the phone lists the new Mac" 'curl -s -H "X-Init-Data: $AUTH" http://127.0.0.1:$MP/api/state | q "any(m[\"name\"]==\"Mini\" and m[\"online\"] for m in d[\"macs\"])" | grep -q True'
+
+  # 2. Presence: a new workspace on A shows up on B.
+  ma board new mesh-ws >/dev/null 2>&1
+  until_b 'any(s["name"]=="mesh-ws" for s in d["macs"][0]["spaces"])' 20
+  check "B sees A's new workspace" '[[ $(mb mesh status | q "any(s[\"name\"]==\"mesh-ws\" for s in d[\"macs\"][0][\"spaces\"])") == True ]]'
+  PITWALL_HOME=$MB $H ui offscreen "sidebar $PWD/$OUT/mesh-sidebar.png" >/dev/null
+  PITWALL_HOME=$MA $H ui offscreen "macs $PWD/$OUT/mesh-hub.png" >/dev/null
+
+  # 3. The hub restarts: B comes back by itself.
+  kill $PA; sleep 1.5
+  check "B notices the hub is gone" '[[ $(mb mesh status | q "d[\"macs\"][0][\"online\"]") == False ]]'
+  up_a; until_b 'd["macs"][0]["online"]'
+  check "B reconnects after the hub restarts" '[[ $(mb mesh status | q "d[\"macs\"][0][\"online\"]") == True ]]'
+
+  # 4. Without Bonjour, B finds the restarted hub through the bot's menu button.
+  kill $PB; sleep 1; up_b PITWALL_MESH_NO_LAN=1; until_b 'd["macs"] and d["macs"][0]["online"]'
+  local OLD=$(mb mesh status | q 'd["peers"][0]["hubURL"]')
+  kill $PA; sleep 1.5; up_a; until_b 'd["macs"][0]["online"] and d["peers"][0]["hubURL"] != "'$OLD'"' 60
+  check "B rediscovers the hub's new address via the bot" '[[ $(mb mesh status | q "d[\"macs\"][0][\"online\"] and d[\"macs\"][0][\"via\"] == \"tunnel\"") == True ]]'
+  check "B read the hub's address from the bot's menu button" 'curl -s http://127.0.0.1:$TG/_log | grep -q getChatMenuButton'
+
+  # 5. Removing: both forget each other.
+  local BID=$(mb mesh status | q 'd["id"]')
+  ma mesh drop $BID >/dev/null; until_b 'd["role"] == "alone"' 10
+  check "removed on both sides" '[[ $(mb mesh status | q "d[\"role\"]") == alone && $(ma mesh status | q "d[\"role\"]") == alone ]]'
+  check "B says who removed it" 'mb mesh status | q "d[\"hubStatus\"]" | grep -q "Removed by Hub Mac"'
+
+  # 6. PIN on the same network: a wrong code is refused, the right one pairs.
+  kill $PB; sleep 1; up_b; sleep 4
+  mb mesh join >/dev/null; ma mesh add >/dev/null
+  until_a 'any(x["id"]=="'$BID'" for x in d["nearby"])' 30
+  check "A sees B offering to join" '[[ $(ma mesh status | q "any(x[\"id\"]==\"$BID\" for x in d[\"nearby\"])") == True ]]'
+  CODE=$(mb mesh status | q 'd["offer"]["code"]')
+  ma mesh pin $BID $(printf "%06d" $(( (10#$CODE + 1) % 1000000 ))) >/dev/null; sleep 3
+  check "a wrong code is refused" 'ma mesh status | q "d[\"pairing\"]" | grep -q "Wrong code" && [[ $(mb mesh status | q "len(d[\"peers\"])") == 0 ]]'
+  ma mesh pin $BID $CODE >/dev/null; until_b 'd["role"] == "satellite"' 20
+  check "the right code pairs" '[[ $(mb mesh status | q "d[\"role\"]") == satellite ]]'
+  PITWALL_HOME=$MB $H ui offscreen "macs $PWD/$OUT/mesh-satellite.png" >/dev/null
+
+  kill $PA $PB 2>/dev/null; kill $TGPID 2>/dev/null
+  defaults delete dev.pitwall.app.isolated miniApp 2>/dev/null
+  unset PITWALL_MESH_RING PITWALL_TELEGRAM_API PITWALL_MINIAPP_DIR
+  sleep 1
+  for h in $MA $MB; do [[ -S $h/run/daemon.sock ]] && echo '{"op":"shutdown"}' | nc -U $h/run/daemon.sock >/dev/null 2>&1; done
+}
+
+if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal harness away miniapp phone tabs mesh); fi
 for s in $scenarios; do scenario_$s; done
 reset
 echo; [[ $FAILED == 0 ]] && echo "All UI scenarios passed. Screenshots: $OUT/" || { echo "Some UI scenarios FAILED. See $OUT/"; exit 1; }

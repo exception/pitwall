@@ -33,7 +33,7 @@ extension Notification.Name {
 
 struct SettingsView: View {
     enum Section: String, CaseIterable, Identifiable {
-        case appearance, canvas, agents, notifications, away, terminal
+        case appearance, canvas, agents, notifications, away, macs, terminal
         var id: String { rawValue }
         var title: String {
             switch self {
@@ -42,6 +42,7 @@ struct SettingsView: View {
             case .agents: return "Agents"
             case .notifications: return "Notifications"
             case .away: return "Away"
+            case .macs: return "Macs"
             case .terminal: return "Terminal"
             }
         }
@@ -52,6 +53,7 @@ struct SettingsView: View {
             case .agents: return "sparkle"
             case .notifications: return "bell.badge.fill"
             case .away: return "antenna.radiowaves.left.and.right"
+            case .macs: return "laptopcomputer"
             case .terminal: return "terminal.fill"
             }
         }
@@ -62,6 +64,7 @@ struct SettingsView: View {
             case .agents: return Color(ns: Theme.amber)
             case .notifications: return Color(red: 0.89, green: 0.27, blue: 0.33)
             case .away: return Color(red: 0.16, green: 0.62, blue: 0.56)
+            case .macs: return Color(red: 0.36, green: 0.4, blue: 0.5)
             case .terminal: return Color(white: 0.25)
             }
         }
@@ -135,6 +138,7 @@ struct SettingsView: View {
         case .agents: agents
         case .notifications: notifications
         case .away: AwaySettings(prefs: prefs)
+        case .macs: MacsSettings()
         case .terminal: terminal
         }
     }

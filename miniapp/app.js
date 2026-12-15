@@ -357,7 +357,38 @@
       return `<button class="opt" data-ws="${w.id}"><span class="ws-swatch" style="background:${COLORS[w.color % COLORS.length]};width:12px;height:12px"></span>
         <div class="body"><div>${esc(w.name)}</div><div class="sub">${w.folder ? esc(w.folder) + " · " : ""}${live ? live + " working" : cs.length + (cs.length === 1 ? " chat" : " chats")}</div></div>
         ${need ? `<span class="badge amber">${need} need you</span>` : ""}${w.id === ws().id ? '<span class="check">✓</span>' : ""}</button>`;
-    }).join("") + `</div>`);
+    }).join("") + `</div>` + macsGroup());
+  }
+
+  // ---------- Connected Macs ----------
+  function macsGroup() {
+    const macs = S.macs || [], me = macs.find((m) => m.self);
+    if (!me) return "";
+    const others = macs.filter((m) => !m.self);
+    const row = (m) => {
+      const sp = m.spaces || [], working = sp.reduce((a, s) => a + s.working, 0), need = sp.reduce((a, s) => a + s.needs, 0);
+      const sub = m.self ? (m.hub ? "This Mac · hub" : "This Mac") : !m.online ? "Offline" :
+        [m.via === "lan" ? "Same network" : m.via === "tunnel" ? "Through the tunnel" : m.via, sp.length + (sp.length === 1 ? " workspace" : " workspaces"), working ? working + " working" : ""].filter(Boolean).join(" · ");
+      return `<div class="opt mac-row"><span class="mac-dot ${m.online ? "on" : ""}"></span><div class="body"><div>${esc(m.name)}</div><div class="sub">${esc(sub)}</div></div>${need ? `<span class="badge amber">${need} need you</span>` : ""}</div>`;
+    };
+    return `<h3 style="margin-top:18px">Macs</h3><div class="group">${[me, ...others].map(row).join("")}` +
+      (me.canAdd ? `<button class="opt" data-addmac><div class="body"><div style="color:var(--blue);font-weight:600">＋ Add a Mac</div><div class="sub">Scan the code on your other Mac (Settings → Macs → Join)</div></div></button>` : "") + `</div>`;
+  }
+
+  function addMac() {
+    haptic("light");
+    const go = async (text) => {
+      try { await guard(API.pairMac(text)); haptic("ok"); toast("Connecting to your Mac…"); } catch (_) {}
+    };
+    if (inTelegram && tg.isVersionAtLeast && tg.isVersionAtLeast("6.4")) {
+      tg.showScanQrPopup({ text: "Scan the code on your other Mac" }, (text) => {
+        if (!/^pitwall:\/\/pair\?/.test(text || "")) return false; // keep scanning until it's ours
+        closeSheet(); go(text); return true;
+      });
+    } else {
+      const text = prompt("Paste the pairing link from your other Mac");
+      if (text) { closeSheet(); go(text); }
+    }
   }
 
   function openPicker(which) {
@@ -472,6 +503,7 @@
     }));
     root.querySelectorAll("[data-peek]").forEach((b) => b.addEventListener("click", () => openPeek(b.dataset.peek)));
     root.querySelectorAll("[data-ws]").forEach((b) => b.addEventListener("click", () => { haptic("light"); ui.ws = b.dataset.ws; localStorage.setItem("pw.ws", ui.ws); closeSheet(); render(true); }));
+    root.querySelectorAll("[data-addmac]").forEach((b) => b.addEventListener("click", addMac));
     root.querySelectorAll("[data-mode]").forEach((b) => b.addEventListener("click", async () => { haptic("light"); try { await guard(API.setMode(ws().id, b.dataset.mode)); toast(b.dataset.mode === "harness" ? "The Mac shows Harness" : "The Mac shows the wall"); } catch (_) {} }));
     root.querySelectorAll("[data-pick]").forEach((b) => b.addEventListener("click", () => openPicker(b.dataset.pick)));
     root.querySelectorAll("[data-set]").forEach((b) => b.addEventListener("click", async () => {

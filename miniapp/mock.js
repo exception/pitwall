@@ -13,6 +13,11 @@
   };
   const db = {
     engines,
+    macs: [
+      { id: "m1", name: "MacBook Pro", self: true, online: true, hub: true, canAdd: true },
+      { id: "m2", name: "Mac mini", online: true, via: "lan", spaces: [{ name: "billing-api", color: 3, agents: 2, working: 1, needs: 1 }, { name: "infra", color: 5, agents: 0, working: 0, needs: 0 }] },
+      { id: "m3", name: "MacBook Air", online: false, via: "", spaces: [] },
+    ],
     workspaces: [
       { id: "b1", name: "Pitwall", color: 0, mode: "harness", folder: "~/personal/pitwall" },
       { id: "b2", name: "Motordil", color: 1, mode: "code", folder: "~/work/motordil" },
@@ -139,5 +144,11 @@
     setOption: async (cid, key, value) => { chat(cid)[key] = value; emit(); },
     favorite: async (cid) => { const c = chat(cid); c.fav = !c.fav; emit(); },
     setMode: async (ws, mode) => { db.workspaces.find((x) => x.id === ws).mode = mode; emit(); },
+    pairMac: async (offer) => {
+      if (!/^pitwall:\/\/pair\?/.test(offer)) throw new Error("That isn't a Pitwall pairing code.");
+      const n = (new URLSearchParams(offer.split("?")[1]).get("n")) || "Mac";
+      db.macs.push({ id: "m" + Math.random().toString(36).slice(2, 7), name: n, online: true, via: "lan", spaces: [] }); emit();
+      return { ok: true };
+    },
   };
 })();

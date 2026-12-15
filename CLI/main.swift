@@ -392,6 +392,21 @@ case "phone":
     if !files.isEmpty { a["files"] = files.joined(separator: "\n") }
     do { exit(Control.printResult(try Control.send("phone.send", args: a))) }
     catch { fputs("pitwall: \(error)\n", stderr); exit(1) }
+case "mesh":
+    // Connected Macs: `mesh status|join|cancel|add [off]|pair <uri>|pin <mac> <code>|drop <mac>|level <mac> <see|talk|full>`.
+    let sub = rest.first ?? "status"
+    var a: [String: String] = [:]
+    switch sub {
+    case "pair": a["uri"] = rest[safe: 1] ?? ""
+    case "pin": a["mac"] = rest[safe: 1] ?? ""; a["code"] = rest[safe: 2] ?? ""
+    case "drop": a["mac"] = rest[safe: 1] ?? ""
+    case "level": a["mac"] = rest[safe: 1] ?? ""; a["level"] = rest[safe: 2] ?? ""
+    case "add": a["on"] = rest[safe: 1] == "off" ? "0" : "1"
+    default: break
+    }
+    let op = ["add": "adding"][sub] ?? sub
+    do { exit(Control.printResult(try Control.send("mesh." + op, args: a))) }
+    catch { fputs("pitwall: is the app running? (\(error))\n", stderr); exit(1) }
 case "link":
     let ids = rest.filter { !$0.hasPrefix("--") }
     guard ids.count == 2 else { fputs("link <tile|chat> <tile|chat> [--handoff] [--remove]\n", stderr); exit(2) }

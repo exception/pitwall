@@ -16,6 +16,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 lock = threading.Condition()
 updates, log = [], []
+menus = {}
 next_update, next_message = [1], [100]
 
 
@@ -92,6 +93,13 @@ class H(BaseHTTPRequestHandler):
             return self.reply({"ok": True, "result": ready})
         with lock:
             log.append({"method": method, "params": p})
+        if method == "setChatMenuButton":
+            with lock:
+                menus[str(p.get("chat_id"))] = p.get("menu_button")
+            return self.reply({"ok": True, "result": True})
+        if method == "getChatMenuButton":
+            with lock:
+                return self.reply({"ok": True, "result": menus.get(str(p.get("chat_id"))) or {"type": "default"}})
         if method == "getMe":
             return self.reply({"ok": True, "result": {"id": 42, "is_bot": True, "username": "pitwall_test_bot"}})
         if method in ("sendMessage", "sendPhoto", "sendDocument"):

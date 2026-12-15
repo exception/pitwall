@@ -85,6 +85,7 @@
     setOption: (chat, key, value) => post("option", { chat, key, value }),
     favorite: (chat) => post("favorite", { chat }),
     setMode: (ws, mode) => post("mode", { ws, mode }),
+    pairMac: (offer) => post("macpair", { offer }),
   };
   window.PitwallAPI = API;
   poll();

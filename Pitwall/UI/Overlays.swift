@@ -36,6 +36,7 @@ struct SidebarView: View {
                 .buttonStyle(.plain)
                 .help("Add a workspace for a project folder (⇧⌘O)")
             }
+            OtherMacsSection()
             Divider().padding(.horizontal, 8)
             Text("In this workspace")
                 .font(.system(size: 12, weight: .semibold))

@@ -18,7 +18,7 @@ final class MiniApp: ObservableObject {
     }
     @Published private(set) var status: Status = .off
 
-    private let server = MiniAppServer()
+    let server = MiniAppServer()
     private let tunnel = MiniAppTunnel()
     private var waiters: [Waiter] = []
     private var timer: Timer?
@@ -38,7 +38,8 @@ final class MiniApp: ObservableObject {
 
     /// Follows the setting and the bot: running only while both are there.
     func sync() {
-        let want = Prefs.shared.miniApp && TelegramChannel.token != nil && AwayRelay.shared.config.telegram.ownerID != nil
+        // Also while this Mac is a hub with satellites: they reach it through the tunnel.
+        let want = (Prefs.shared.miniApp && TelegramChannel.token != nil && AwayRelay.shared.config.telegram.ownerID != nil) || Mesh.shared.wantsTunnel
         if want, status == .off || isFailed { start() }
         if !want, status != .off { stop() }
     }
@@ -54,7 +55,11 @@ final class MiniApp: ObservableObject {
             self.writeRunInfo(port: port, url: nil)
             if self.isTestInstance, ProcessInfo.processInfo.environment["PITWALL_MINIAPP_TUNNEL"] != "1" {
                 // Isolated instances stay local: tests open 127.0.0.1 directly.
-                self.status = .live(URL(string: "http://127.0.0.1:\(port)/")!)
+                let u = URL(string: "http://127.0.0.1:\(port)/")!
+                self.status = .live(u)
+                self.writeRunInfo(port: port, url: u)
+                // With a fake Bot API, publish it like the tunnel (satellites find the hub there).
+                if ProcessInfo.processInfo.environment["PITWALL_TELEGRAM_API"] != nil { self.setMenuButton(u) }
                 return
             }
             self.tunnel.start(port: port) { [weak self] result in
@@ -115,6 +120,8 @@ final class MiniApp: ObservableObject {
     // MARK: Routing
 
     private func route(_ req: MiniAppServer.Request, _ c: NWConnection) -> MiniAppServer.Response {
+        // Running only for Connected Macs: the phone app stays off.
+        guard Prefs.shared.miniApp else { return .status(403, "The Mini App is off in Pitwall's Settings → Away.") }
         if !req.path.hasPrefix("/api/") { return file(req.path) }
         let auth = req.headers["x-init-data"] ?? req.query["auth"] ?? ""
         guard authorized(auth) else { return .status(401, "Open Pitwall from your paired Telegram account.") }
@@ -248,6 +255,9 @@ final class MiniAppTunnel {
     private var done: ((Result<URL, Failure>) -> Void)?
     /// Tries in a row that ended without a working tunnel; the wait grows with it.
     private var failures = 0
+    /// Each tunnel has its own pid file, so one never stops another (Mini App vs joining a Mac).
+    private let pidName: String
+    init(pidName: String = "miniapp-tunnel.pid") { self.pidName = pidName }
 
     static var binary: String? {
         let candidates = ["/opt/homebrew/bin/cloudflared", "/usr/local/bin/cloudflared"]
@@ -283,7 +293,9 @@ final class MiniAppTunnel {
                let url = URL(string: String(buffer[r])) {
                 found = true
                 buffer = ""
-                DispatchQueue.main.async { self?.failures = 0; self?.done?(.success(url)) }
+                // Hand out the address only once it resolves: an early lookup gets a
+                // "no such host" that resolvers then cache for minutes.
+                Self.waitForDNS(url) { DispatchQueue.main.async { self?.failures = 0; self?.done?(.success(url)) } }
             }
             if buffer.count > 20000 { buffer = String(buffer.suffix(4000)) }
         }
@@ -300,11 +312,25 @@ final class MiniAppTunnel {
                 DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(wait)) { self.launch() }
             }
         }
-        Self.killLeftover()
+        killLeftover()
         do {
             try p.run(); process = p
-            try? String(p.processIdentifier).write(to: Self.pidFile, atomically: true, encoding: .utf8)
+            try? String(p.processIdentifier).write(to: pidFile, atomically: true, encoding: .utf8)
         } catch { done?(.failure(Failure(message: "Couldn't start cloudflared"))) }
+    }
+
+    /// Asks Cloudflare's resolver directly (1.1.1.1 over HTTPS, so nothing
+    /// caches a miss locally) until the new hostname resolves, for up to a minute.
+    static func waitForDNS(_ url: URL, tries: Int = 30, then: @escaping () -> Void) {
+        guard let host = url.host, tries > 0,
+              let q = URL(string: "https://cloudflare-dns.com/dns-query?name=\(host)&type=A") else { then(); return }
+        var r = URLRequest(url: q, timeoutInterval: 5)
+        r.setValue("application/dns-json", forHTTPHeaderField: "Accept")
+        URLSession.shared.dataTask(with: r) { d, _, _ in
+            let answer = d.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["Answer"] as? [Any]
+            if answer?.isEmpty == false { then(); return }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2) { waitForDNS(url, tries: tries - 1, then: then) }
+        }.resume()
     }
 
     func stop() {
@@ -312,13 +338,13 @@ final class MiniAppTunnel {
         failures = 0
         process?.terminate()
         process = nil
-        try? FileManager.default.removeItem(at: Self.pidFile)
+        try? FileManager.default.removeItem(at: pidFile)
     }
 
-    private static var pidFile: URL { PitwallPaths.runDir.appendingPathComponent("miniapp-tunnel.pid") }
+    private var pidFile: URL { PitwallPaths.runDir.appendingPathComponent(pidName) }
 
     /// A tunnel left running by a crash: stop it, if it's still ours.
-    private static func killLeftover() {
+    private func killLeftover() {
         guard let s = try? String(contentsOf: pidFile, encoding: .utf8), let pid = pid_t(s.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 0 else { return }
         var name = [CChar](repeating: 0, count: 64)
         if proc_name(pid, &name, UInt32(name.count)) > 0, String(cString: name) == "cloudflared" { kill(pid, SIGTERM) }
