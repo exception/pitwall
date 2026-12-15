@@ -91,8 +91,13 @@ final class MiniApp: ObservableObject {
     }
 
     /// The address setting changed: start over with the new kind of tunnel.
+    /// Saving sets the name and the host; one restart covers both.
+    private var restartPending = false
     func restartTunnel() {
+        guard !restartPending else { return }
+        restartPending = true
         DispatchQueue.main.async {
+            self.restartPending = false
             guard self.status != .off else { return }
             self.stop()
             self.sync()
@@ -322,7 +327,11 @@ final class MiniAppTunnel {
             err.fileHandleForReading.readabilityHandler = nil
             let said = buffer
             DispatchQueue.main.async {
-                guard let self, self.wanted else { return }
+                // Only the current cloudflared restarts itself. One stopped by
+                // stop() or replaced by a restart must not: its relaunch would
+                // kill the new one, and the two would keep replacing each other.
+                guard let self, self.wanted, self.process === p else { return }
+                self.process = nil
                 if !found { self.failures += 1 }
                 // Cloudflare limits how often quick tunnels can be made (HTTP 429).
                 let wait = found ? 5 : min(5 * (1 << min(self.failures - 1, 5)), 120)
@@ -332,7 +341,7 @@ final class MiniAppTunnel {
                     : named != nil && said.lowercased().contains("not found") ? "No tunnel named \(named!.name) in your Cloudflare account"
                     : "The tunnel didn't start"
                 self.done?(.failure(Failure(message: "\(why); trying again in \(wait) s")))
-                DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(wait)) { self.launch() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(wait)) { if self.process == nil { self.launch() } }
             }
         }
         killLeftover()

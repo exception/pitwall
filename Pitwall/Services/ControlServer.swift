@@ -718,6 +718,10 @@ final class ControlServer {
                 Scheduler.shared.add(sc)
                 Scheduler.shared.runNow(sc.id)
                 return ok(.string(sc.id))
+            case "tunnelrestart":
+                // Tests: what saving Settings → Macs → Address does (name, then host).
+                MiniApp.shared.restartTunnel(); MiniApp.shared.restartTunnel()
+                return ok()
             case "offscreen":
                 // Tests: "away|schedule <path.png>" draws a view in an offscreen window,
                 // so AppKit controls render for real and nothing appears on screen.
