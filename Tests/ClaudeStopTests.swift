@@ -139,4 +139,71 @@ final class ClaudeStopTests: XCTestCase {
         feed(s, "m", ["exit": 143])
         XCTAssertFalse(s.engine.turnRunning)
     }
+
+    /// The CLI echo of what Pitwall sent, then Claude's ack (as the log has them).
+    private func interruptAcked(_ s: HarnessSession, _ rid: String) {
+        feed(s, "i", ["type": "control_request", "request_id": rid, "request": ["subtype": "interrupt"]])
+        feed(s, "o", ["type": "control_response", "response": ["subtype": "success", "request_id": rid, "response": ["still_queued": []]]])
+    }
+
+    private func afterGrace() {
+        let e = expectation(description: "grace")
+        DispatchQueue.main.asyncAfter(deadline: .now() + ClaudeEngine.interruptGrace + 0.1) { e.fulfill() }
+        wait(for: [e], timeout: ClaudeEngine.interruptGrace + 2)
+    }
+
+    /// Issue #8: the chat thought a turn was running after its last result (a
+    /// background subagent streamed on). Stop sent interrupts that Claude acked
+    /// with no result, so the chat stayed working and Send now only queued.
+    func testInterruptNoTurnAnswersEndsTheTurn() {
+        ClaudeEngine.interruptGrace = 0.2
+        let s = session()
+        turnStarting("local_agent", in: s)
+        feed(s, "o", ["type": "stream_event", "event": ["type": "message_start"]])
+        XCTAssertTrue(s.engine.turnRunning)
+        s.send("also this")
+        XCTAssertEqual(s.queued, ["also this"])
+        s.interrupt()
+        XCTAssertEqual(controls("interrupt").count, 1)
+        feed(s, "o", ["type": "system", "subtype": "task_updated", "task_id": "b1", "patch": ["status": "killed"]])
+        feed(s, "o", ["type": "system", "subtype": "task_notification", "task_id": "b1", "tool_use_id": "toolu_1", "status": "stopped"])
+        interruptAcked(s, "pw-1")
+        XCTAssertEqual(s.state, .working, "waits a moment for the interrupted turn's result")
+        afterGrace()
+        XCTAssertFalse(s.engine.turnRunning)
+        XCTAssertEqual(s.state, .idle)
+        XCTAssertEqual(s.queued, [])
+        XCTAssertEqual(userLines, ["also this"], "what was queued goes")
+        s.send("next")
+        XCTAssertEqual(userLines, ["also this", "next"])
+    }
+
+    /// A real turn's result follows the ack at once; the grace check then does nothing.
+    func testInterruptedTurnStillEndsByItsResult() {
+        ClaudeEngine.interruptGrace = 0.2
+        let s = session()
+        userSent(s, "go")
+        s.send("later")
+        interruptAcked(s, "pw-2")
+        feed(s, "o", ["type": "result", "subtype": "error_during_execution"])
+        XCTAssertEqual(userLines, ["later"])
+        userSent(s, "later")
+        XCTAssertTrue(s.engine.turnRunning)
+        afterGrace()
+        XCTAssertTrue(s.engine.turnRunning, "the next turn isn't cut short")
+        XCTAssertEqual(s.state, .working)
+        XCTAssertEqual(userLines, ["later"])
+    }
+
+    /// A chat already stuck when Pitwall updates: its log ends in acked interrupts, and replaying it frees the chat.
+    func testReplayedLogEndingInAckedInterruptsIsIdle() {
+        ClaudeEngine.interruptGrace = 0.2
+        let s = session()
+        userSent(s, "go")
+        interruptAcked(s, "pw-3")
+        interruptAcked(s, "pw-4")
+        afterGrace()
+        XCTAssertFalse(s.engine.turnRunning)
+        XCTAssertEqual(s.state, .idle)
+    }
 }

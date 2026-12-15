@@ -13,6 +13,15 @@ final class ClaudeEngine: ChatEngine {
     private var taskTools: [String: String] = [:]
     /// Between a message (or a task's report waking it) and its result.
     private(set) var turnRunning = false
+    /// Interrupts this app sent that Claude hasn't acknowledged yet.
+    private var interrupts: Set<String> = []
+    /// Counts what the main agent does, so an acknowledged interrupt can tell
+    /// whether a turn answered it.
+    private var mainEvents = 0
+    /// How long an interrupt's acknowledgement waits for the interrupted turn's
+    /// result. Claude sends that result right after acknowledging; between
+    /// turns (only a background task was going) nothing follows the ack.
+    static var interruptGrace: TimeInterval = 2
     private var tokenBase = 0
     /// Characters streamed in the current model call, for a live estimate.
     private var streamedChars = 0
@@ -180,6 +189,7 @@ final class ClaudeEngine: ChatEngine {
             guard let ev = o["event"] as? [String: Any] else { return }
             switch ev["type"] as? String {
             case "message_start":
+                mainEvents += 1
                 // Claude began a turn of its own accord (a report woke it).
                 if !turnRunning {
                     turnRunning = true
@@ -207,6 +217,7 @@ final class ClaudeEngine: ChatEngine {
             }
             if s.state != .waiting { s.setState(.working) }
         case "assistant":
+            mainEvents += 1
             guard let msg = o["message"] as? [String: Any], let blocks = msg["content"] as? [[String: Any]] else { return }
             let uuid = o["uuid"] as? String ?? UUID().uuidString
             if let m = msg["model"] as? String { s.model = m }
@@ -260,7 +271,22 @@ final class ClaudeEngine: ChatEngine {
                     item.kind = .tool(t)
                 }
             }
+        case "control_response":
+            // Claude acknowledged an interrupt. If no turn was running (a
+            // background task kept the chat looking busy), no result follows
+            // and the chat would wait for one forever, queueing every message.
+            guard let r = o["response"] as? [String: Any], let rid = r["request_id"] as? String,
+                  interrupts.remove(rid) != nil else { return }
+            let mark = mainEvents
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.interruptGrace) { [weak self, weak s] in
+                guard let self, let s, self.mainEvents == mark, self.turnRunning || s.state == .working else { return }
+                self.turnRunning = false
+                s.liveText = ""
+                s.setState(.idle)
+                self.flushQueue(s)
+            }
         case "control_request":
+            mainEvents += 1
             guard let rid = o["request_id"] as? String, let req = o["request"] as? [String: Any],
                   req["subtype"] as? String == "can_use_tool" else { return }
             let tool = req["tool_name"] as? String ?? "Tool"
@@ -286,6 +312,7 @@ final class ClaudeEngine: ChatEngine {
             s.append(ChatItem(id: "ask-" + rid, kind: .ask(ask)))
             s.setState(.waiting)
         case "result":
+            mainEvents += 1
             turnRunning = false
             let interrupted = (o["subtype"] as? String) == "error_during_execution"
             // A local model costs nothing; Claude Code's estimate for it is a guess.
@@ -337,10 +364,15 @@ final class ClaudeEngine: ChatEngine {
 
     private func ingestSent(_ o: [String: Any], type: String?, _ s: HarnessSession) {
         switch type {
+        case "control_request":
+            if (o["request"] as? [String: Any])?["subtype"] as? String == "interrupt", let rid = o["request_id"] as? String {
+                interrupts.insert(rid)
+            }
         case "user":
             guard let msg = o["message"] as? [String: Any] else { return }
             let text = Self.text(of: msg["content"])
             s.append(ChatItem(id: "u-\(s.items.count)-\(text.hashValue)", kind: .user(text)))
+            mainEvents += 1
             turnRunning = true
             s.beginTurn()
             s.setState(.working)
