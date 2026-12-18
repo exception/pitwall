@@ -102,6 +102,7 @@ final class CanvasController: NSObject {
 
     /// Brings views in line with the current board.
     func reconcile() {
+        reconcileQueued = false
         let b = board
         var restoreFullScreen: String?
         let justSwitched = renderedBoardID != b.id
@@ -1196,6 +1197,9 @@ final class CanvasController: NSObject {
     func setState(_ id: String, _ s: AgentState, message: String? = nil) {
         guard let (_, t) = store.findTile(id) else { return }
         let changed = t.state != s
+        // Hooks repeat the state they already reported (every tool call is
+        // "working"); nothing to store or lay out.
+        if !changed, message == nil || message == t.statusMessage { return }
         store.updateTile(id) {
             if changed { $0.stateSince = Date() }
             $0.state = s
@@ -1213,7 +1217,7 @@ final class CanvasController: NSObject {
             for m in Windows.shared.models { m.toasts.removeAll { $0.tileID == id && $0.kind == .attention } }
         }
         if changed { model?.objectWillChange.send(); updateAttentionBadge() }
-        if board.id == store.findTile(id)?.board.id { reconcile() }
+        if board.id == store.findTile(id)?.board.id { setNeedsReconcile() }
     }
 
     private func updateAttentionBadge() {
@@ -1697,6 +1701,8 @@ final class CanvasController: NSObject {
             // Claude Code puts a spinner glyph before the task summary.
             // Drop any leading spinner/status glyphs (they change every frame).
             let cleaned = String(title.drop { !$0.isLetter && !$0.isNumber }).trimmingCharacters(in: .whitespaces)
+            // The spinner changes many times a second; the words rarely do.
+            guard store.findTile(id)?.tile.terminalTitle != cleaned else { return }
             store.updateTile(id) { $0.terminalTitle = cleaned }
             if let (_, t) = store.findTile(id), t.kind == .agent, t.name == nil, !cleaned.isEmpty,
                !["claude", "Claude Code", "zsh", "bash"].contains(cleaned) {
@@ -1793,7 +1799,20 @@ final class CanvasController: NSObject {
     }
 
     private func reconcileIfCurrent(_ id: String) {
-        if board.tile(id) != nil { reconcile() }
+        if board.tile(id) != nil { setNeedsReconcile() }
+    }
+
+    private var reconcileQueued = false
+    /// One reconcile at the end of this runloop turn, however many hooks,
+    /// titles and state changes asked for one. Each pass lays out every tile.
+    func setNeedsReconcile() {
+        guard !reconcileQueued else { return }
+        reconcileQueued = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.reconcileQueued else { return }
+            self.reconcileQueued = false
+            self.reconcile()
+        }
     }
 
     // MARK: Polling: git + foreground process

@@ -3,6 +3,7 @@
 
 import AppKit
 import GhosttyKit
+import os
 
 /// Owns the single libghostty app instance and routes its callbacks to the
 /// right `TerminalSurfaceView`.
@@ -164,8 +165,20 @@ final class GhosttyRuntime {
 
     // MARK: Callbacks
 
+    /// Whether a tick is already on its way to the main thread. Ghostty wakes
+    /// us from its IO threads for every burst of output; one tick drains all
+    /// of it, so under load the rest were wasted main-thread work.
+    private static let tickPending = OSAllocatedUnfairLock(initialState: false)
+
     private static func wakeup(_ ud: UnsafeMutableRawPointer?) {
+        let queued = tickPending.withLock { pending in
+            defer { pending = true }
+            return pending
+        }
+        guard !queued else { return }
         DispatchQueue.main.async {
+            // Clear first: a wakeup that lands while we tick queues the next one.
+            tickPending.withLock { $0 = false }
             if let app = GhosttyRuntime.shared.app { ghostty_app_tick(app) }
         }
     }

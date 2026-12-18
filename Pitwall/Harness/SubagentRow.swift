@@ -75,7 +75,7 @@ struct SubagentRow: View {
         if needsYou {
             Text("A step needs your OK").font(.system(size: 12, weight: .medium)).foregroundStyle(Color(ns: Theme.amberText))
         } else if running {
-            ShimmerText(text: sub.doing ?? (sub.shell ? "Running in the background" : "Starting…")).font(.system(size: 12)).lineLimit(1)
+            ShimmerText(text: sub.doing ?? (sub.shell ? "Running in the background" : "Starting…"))
         } else {
             let tools = steps.filter { if case .tool = $0.kind { return true }; return false }.count
             Text(statusWords + (tools > 0 ? " · \(tools) step\(tools == 1 ? "" : "s")" : ""))

@@ -40,8 +40,8 @@ struct ActivityBar: View {
                 ActivityGlyph(phase: activity.phase, tint: waiting ? Color(ns: Theme.amber) : tint)
                 .frame(width: 14, height: 14)
             }
-            ShimmerText(text: current?.name ?? activity.verb, active: !waiting && !persistent)
-                .font(.system(size: 13, weight: .semibold))
+            ShimmerText(text: current?.name ?? activity.verb, active: !waiting && !persistent,
+                        size: 13, weight: .semibold, color: waiting ? Theme.amberText : .labelColor)
                 .foregroundStyle(waiting ? Color(ns: Theme.amberText) : .primary)
                 .lineLimit(1)
                 .contentTransition(.opacity)
@@ -91,85 +91,53 @@ struct ElapsedText: View {
 }
 
 /// A comet circling a faint ring while the agent works; a slow ripple when
-/// it's waiting on you. Still frames when Reduce Motion is on.
+/// it's waiting on you. Still frames when Reduce Motion is on. Drawn with
+/// Core Animation (see LayerMotion.swift) so it costs the main thread nothing.
 struct ActivityGlyph: View {
     let phase: Activity.Phase
     let tint: Color
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        TimelineView(.animation(paused: reduceMotion)) { ctx in
-            Canvas { g, size in
-                let t = reduceMotion ? 0.3 : ctx.date.timeIntervalSinceReferenceDate
-                let r = min(size.width, size.height) / 2
-                let c = CGPoint(x: size.width / 2, y: size.height / 2)
-                if phase == .waiting {
-                    // Ripple out from a steady dot.
-                    let p = (t / 1.6).truncatingRemainder(dividingBy: 1)
-                    let rr = r * (0.35 + 0.65 * p)
-                    g.stroke(Path(ellipseIn: CGRect(x: c.x - rr, y: c.y - rr, width: rr * 2, height: rr * 2)),
-                             with: .color(tint.opacity(0.7 * (1 - p))), lineWidth: 1.5)
-                    let d = r * 0.42
-                    g.fill(Path(ellipseIn: CGRect(x: c.x - d, y: c.y - d, width: d * 2, height: d * 2)), with: .color(tint))
-                    return
-                }
-                let ringR = r - 1.25
-                g.stroke(Path(ellipseIn: CGRect(x: c.x - ringR, y: c.y - ringR, width: ringR * 2, height: ringR * 2)),
-                         with: .color(tint.opacity(0.18)), lineWidth: 1.5)
-                // Writing runs a little faster than thinking; tools in between.
-                let period: Double = switch phase { case .writing: 0.8; case .tool: 1.0; default: 1.25 }
-                let head = (t / period).truncatingRemainder(dividingBy: 1) * 2 * .pi - .pi / 2
-                let tail = 2.0 // radians of trail
-                let steps = 14
-                for i in 0..<steps {
-                    let f = Double(i) / Double(steps)
-                    let a0 = head - tail * (1 - f)
-                    let a1 = head - tail * (1 - f - 1.0 / Double(steps))
-                    var seg = Path()
-                    seg.addArc(center: c, radius: ringR, startAngle: .radians(a0), endAngle: .radians(a1), clockwise: false)
-                    g.stroke(seg, with: .color(tint.opacity(f * f)), style: StrokeStyle(lineWidth: 1.5 + f * 0.6, lineCap: .round))
-                }
-                let hp = CGPoint(x: c.x + ringR * cos(head), y: c.y + ringR * sin(head))
-                g.fill(Path(ellipseIn: CGRect(x: hp.x - 1.6, y: hp.y - 1.6, width: 3.2, height: 3.2)), with: .color(tint))
-                // A breathing core.
-                let breathe = 0.5 + 0.5 * sin(t * 2 * .pi / 1.6)
-                let d = r * (0.18 + 0.08 * breathe)
-                g.fill(Path(ellipseIn: CGRect(x: c.x - d, y: c.y - d, width: d * 2, height: d * 2)),
-                       with: .color(tint.opacity(0.35 + 0.4 * breathe)))
-            }
-        }
-        .accessibilityHidden(true)
+        ActivityGlyphLayer(phase: phase, tint: NSColor(tint), reduceMotion: reduceMotion)
+            .accessibilityHidden(true)
     }
 }
 
-/// Text with a soft highlight sweeping across it.
+/// Text with a soft highlight sweeping across it. A hidden Text sizes it;
+/// the layers draw it.
 struct ShimmerText: View {
     let text: String
     var active = true
+    var size: CGFloat = 12
+    var weight: NSFont.Weight = .regular
+    var color: NSColor = .labelColor
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        let label = Text(text).font(.system(size: size, weight: Font.Weight(weight)))
         if !active || reduceMotion {
-            Text(text)
+            label.foregroundStyle(Color(ns: color))
         } else {
-            Text(text)
-                .opacity(0.55)
+            label.lineLimit(1).hidden()
                 .overlay {
-                    TimelineView(.animation) { ctx in
-                        let p = (ctx.date.timeIntervalSinceReferenceDate / 1.6).truncatingRemainder(dividingBy: 1)
-                        GeometryReader { geo in
-                            let w = geo.size.width
-                            let band = max(36, w * 0.6)
-                            Text(text)
-                                .frame(width: w, alignment: .leading)
-                                .mask(alignment: .leading) {
-                                    LinearGradient(colors: [.clear, .black, .clear], startPoint: .leading, endPoint: .trailing)
-                                        .frame(width: band)
-                                        .offset(x: -band + (w + band * 2) * p)
-                                }
-                        }
-                    }
+                    ShimmerTextLayer(text: text, font: .systemFont(ofSize: size, weight: weight), color: color, reduceMotion: reduceMotion)
+                        // Animated resizes of a platform view stop reporting
+                        // sizes partway, leaving the text cut short: jump.
+                        .transaction { $0.animation = nil }
                 }
+                .accessibilityLabel(text)
+        }
+    }
+}
+
+private extension Font.Weight {
+    init(_ w: NSFont.Weight) {
+        switch w {
+        case .semibold: self = .semibold
+        case .medium: self = .medium
+        case .bold: self = .bold
+        default: self = .regular
         }
     }
 }

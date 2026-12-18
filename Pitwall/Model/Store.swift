@@ -27,18 +27,26 @@ final class Store: ObservableObject {
 
     func board(_ id: String) -> Board? { boards.first { $0.id == id } }
 
-    /// Mutate a board in place and schedule a save.
+    /// Mutate a board in place and schedule a save. A change that leaves the
+    /// board as it was publishes nothing: every window, overlay and the save
+    /// timer listen to `boards`, and callers write on every poll and hook.
     func update(_ boardID: String? = nil, _ change: (inout Board) -> Void) {
         let id = boardID ?? currentBoardID
         guard let i = boards.firstIndex(where: { $0.id == id }) else { return }
-        change(&boards[i])
+        var b = boards[i]
+        change(&b)
+        guard b != boards[i] else { return }
+        boards[i] = b
         scheduleSave()
     }
 
     func updateTile(_ tileID: String, _ change: (inout Tile) -> Void) {
         for bi in boards.indices {
             if let ti = boards[bi].tiles.firstIndex(where: { $0.id == tileID }) {
-                change(&boards[bi].tiles[ti])
+                var t = boards[bi].tiles[ti]
+                change(&t)
+                guard t != boards[bi].tiles[ti] else { return }
+                boards[bi].tiles[ti] = t
                 scheduleSave()
                 return
             }

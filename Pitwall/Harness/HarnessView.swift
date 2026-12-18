@@ -1653,7 +1653,7 @@ struct ThinkingView: View {
             Button { withAnimation(Motion.when(Motion.ease(0.26))) { open.toggle() } } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "brain").font(.system(size: 11))
-                    if live { ShimmerText(text: "Thinking…") } else { Text("Thought") }
+                    if live { ShimmerText(text: "Thinking…", color: .secondaryLabelColor) } else { Text("Thought") }
                     Chevron(open: open)
                 }
                 .font(.system(size: 12)).foregroundStyle(.secondary)
