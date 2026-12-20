@@ -346,6 +346,7 @@
         <span class="pill state"><span class="dot ${stateDot}${c.state === "working" ? " pulse" : ""}"></span>${STATE[c.state]}</span>
         ${c.cost >= 0.01 ? `<span class="pill">$${c.cost.toFixed(2)}</span>` : ""}
         <button class="icon-btn" data-fav title="Favorite" style="color:${c.fav ? "var(--amber)" : "var(--text3)"}"><svg viewBox="0 0 24 24"${c.fav ? ' fill="currentColor"' : ""}><path d="M12 4l2.4 5 5.6.6-4.2 3.8 1.2 5.6L12 16.2 7 19l1.2-5.6L4 9.6 9.6 9z"/></svg></button>
+        <button class="icon-btn" data-delete title="Delete chat" style="color:var(--text3)"><svg viewBox="0 0 24 24"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12M10.5 11v5M13.5 11v5"/></svg></button>
       </div>
       <div class="stream" id="stream">${streamHTML()}</div>
       <div id="composer-wrap">${composerHTML(c)}</div>`;
@@ -478,6 +479,25 @@
       sh.querySelector("[data-close]").addEventListener("click", closeSheet);
     };
     openSheet(draw(), wire);
+  }
+  function confirmDelete(cid) {
+    const c = S.chats.find((x) => x.id === cid); if (!c) return;
+    haptic("warn");
+    const busy = c.state === "working" || c.state === "waiting";
+    openSheet(`<h3>Delete “${esc(c.title)}”?</h3>
+      <div class="field hint">${busy ? "It's still working; deleting stops it. " : ""}The conversation is removed from Pitwall. This can't be undone.</div>
+      <div class="sheet-actions"><button class="btn" data-close>Cancel</button><button class="btn danger" id="del-go">Delete</button></div>`, (sh) => {
+      sh.querySelector("[data-close]").addEventListener("click", closeSheet);
+      sh.querySelector("#del-go").addEventListener("click", async (ev) => {
+        ev.target.disabled = true;
+        try {
+          await guard(API.deleteChat(cid));
+          haptic("ok"); closeSheet(); sessionStorage.removeItem("pw.draft." + cid); clearFiles(cid);
+          if (ui.chat === cid) back();
+          toast("Deleted");
+        } catch (_) { ev.target.disabled = false; }
+      });
+    });
   }
   function waitFor(f, ms) { return new Promise((res) => { const t0 = Date.now(); (function loop() { if (f() || Date.now() - t0 > ms) return res(); setTimeout(loop, 80); })(); }); }
 
@@ -619,6 +639,7 @@
         (sh) => { sh.classList.add("tall"); sh.querySelector("[data-close]").addEventListener("click", closeSheet); });
     }));
     each(root, "[data-fav]", (fav) => fav.addEventListener("click", () => { haptic("light"); guard(API.favorite(ui.chat)).catch(() => {}); }));
+    each(root, "[data-delete]", (b) => b.addEventListener("click", () => confirmDelete(ui.chat)));
     each(root, "[data-stop]", (stop) => stop.addEventListener("click", () => { haptic("warn"); guard(API.stop(ui.chat)).then(() => toast("Stopping"), () => {}); }));
     const draftKey = () => "pw.draft." + ui.chat;
     const update = () => { const t = $("#msg"), sb = $("#send"); if (t && sb && ui.chat) sb.disabled = uploading(ui.chat) || (!t.value.trim() && !readyPaths(ui.chat).length); };

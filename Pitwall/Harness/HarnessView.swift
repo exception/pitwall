@@ -201,10 +201,16 @@ extension AppModel {
     /// Deletes a chat: stops its engine, forgets it, and removes its transcript.
     /// The engine's own conversation (Claude's session file, Codex's thread) stays.
     func deleteChat(_ id: String) {
-        guard let rec = harness.session(id) else { return }
+        toasts.removeAll { $0.chatSessionID == id }
+        Self.deleteChat(id, boardID: boardID)
+    }
+
+    /// The same without a window (the Mini App).
+    static func deleteChat(_ id: String, boardID: String) {
+        let store = Store.shared
+        guard let rec = store.board(boardID)?.harness?.session(id) else { return }
         HarnessSessions.shared.existing(id)?.shutDown()
         HarnessSessions.shared.forget(id)
-        toasts.removeAll { $0.chatSessionID == id }
         store.update(boardID) { b in
             guard var h = b.harness else { return }
             h.sessions.removeAll { $0.id == id }

@@ -94,7 +94,7 @@
   const items = (id) => (tx[id] ||= []);
   const chatData = (id) => { const c = chat(id); return { id, items: JSON.parse(JSON.stringify(items(id))), state: c.state, queued: [], activity: c.state === "working" ? c.preview : undefined,
     bar: c.state === "working" ? { phase: "tool", verb: "Editing", detail: "miniapp/app.js", since: now - 74000, tokens: "12.4k" } : c.state === "waiting" ? { phase: "waiting", verb: "Waiting for you", detail: "Bash", since: now - 4 * min } : undefined }; };
-  const emit = () => { subs.forEach((f) => f({ type: "state" })); if (watching) { const d = chatData(watching); subs.forEach((f) => f({ type: "chat", data: d })); } };
+  const emit = () => { subs.forEach((f) => f({ type: "state" })); if (watching && chat(watching)) { const d = chatData(watching); subs.forEach((f) => f({ type: "chat", data: d })); } };
   const push = (cid, it) => { it.id = iid(); items(cid).push(it); };
 
   function fakeTurn(c, text) {
@@ -155,6 +155,7 @@
     },
     stop: async (cid) => { const c = chat(cid); c.state = "idle"; c.preview = "Stopped"; push(cid, { k: "divider", text: "Stopped" }); emit(); },
     setOption: async (cid, key, value) => { chat(cid)[key] = value; emit(); },
+    deleteChat: async (cid) => { db.chats = db.chats.filter((c) => c.id !== cid); db.asks = db.asks.filter((q) => q.chat !== cid); delete tx[cid]; emit(); return { ok: true }; },
     favorite: async (cid) => { const c = chat(cid); c.fav = !c.fav; emit(); },
     setMode: async (ws, mode) => { db.workspaces.find((x) => x.id === ws).mode = mode; emit(); },
     pairMac: async (offer) => {

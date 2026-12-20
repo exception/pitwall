@@ -802,6 +802,10 @@ exec python3 $PWD/scripts/fake-engine.py \"\$(cat $FAKE/claude.fixture)\" \"\$@\
   sleep 3
   check "new chat from just a file; the file moves into its folder" '[[ -n $NEW2 && ! -e $NUP ]] && ls $ATT/$NEW2/*first.png >/dev/null 2>&1 && grep -q "first.png" $PITWALL_HOME/chats/$NEW2.log'
   check "stranger can't act" '[[ $(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Init-Data: $STRANGER" -d "{\"chat\":\"$ID\",\"text\":\"x\"}" $U/api/send) == 401 ]]'
+  check "stranger can't delete a chat" '[[ $(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Init-Data: $STRANGER" -d "{\"chat\":\"$NEW2\"}" $U/api/delete) == 401 ]]'
+  api -X POST -H "Content-Type: application/json" -d "{\"chat\":\"$NEW2\"}" $U/api/delete >/dev/null
+  sleep 1
+  check "delete removes the chat, its transcript and files" '! api $U/api/state | grep -q "\"$NEW2\"" && [[ ! -e $PITWALL_HOME/chats/$NEW2.log && ! -e $ATT/$NEW2 ]]'
   # The real UI against the real API, as Telegram opens it (launch data in the URL hash).
   local CH="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
   if [[ -x $CH ]]; then

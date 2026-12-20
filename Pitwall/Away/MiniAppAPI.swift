@@ -237,6 +237,11 @@ enum MiniAppAPI {
             default: throw Failure(message: "Unknown option")
             }
             return ["ok": true]
+        case "delete":
+            let id = try str("chat")
+            guard let c = Store.shared.findChat(id) else { throw Failure(message: "That chat is gone") }
+            AppModel.deleteChat(id, boardID: c.board.id)
+            return ["ok": true]
         case "favorite":
             let id = try str("chat")
             guard let c = Store.shared.findChat(id) else { throw Failure(message: "That chat is gone") }
