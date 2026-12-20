@@ -237,6 +237,12 @@ enum MiniAppAPI {
             default: throw Failure(message: "Unknown option")
             }
             return ["ok": true]
+        case "removews":
+            let id = try str("ws")
+            guard Store.shared.board(id) != nil else { throw Failure(message: "That workspace is gone") }
+            guard Store.shared.boards.count > 1 else { throw Failure(message: "Pitwall needs one workspace; this is the last") }
+            if let hub = Windows.shared.hub { hub.removeBoard(id) } else { CanvasController.stopEverything(in: id); Store.shared.removeBoard(id) }
+            return ["ok": true]
         case "delete":
             let id = try str("chat")
             guard let c = Store.shared.findChat(id) else { throw Failure(message: "That chat is gone") }

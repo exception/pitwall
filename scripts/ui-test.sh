@@ -806,6 +806,14 @@ exec python3 $PWD/scripts/fake-engine.py \"\$(cat $FAKE/claude.fixture)\" \"\$@\
   api -X POST -H "Content-Type: application/json" -d "{\"chat\":\"$NEW2\"}" $U/api/delete >/dev/null
   sleep 1
   check "delete removes the chat, its transcript and files" '! api $U/api/state | grep -q "\"$NEW2\"" && [[ ! -e $PITWALL_HOME/chats/$NEW2.log && ! -e $ATT/$NEW2 ]]'
+  local RB=$($H board new "Doomed" | tr -d '"[:space:]'); sleep 0.5
+  $H tile new --title "Doomed sleeper" -- python3 -c 'import time; time.sleep(600)  # pw-doomed-ws' >/dev/null; sleep 1.5
+  $H board switch "${WS%% *}" >/dev/null 2>&1; sleep 0.5
+  check "a second workspace with a running terminal" '[[ -n $RB ]] && pgrep -f pw-doomed-ws >/dev/null'
+  check "stranger can't remove a workspace" '[[ $(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Init-Data: $STRANGER" -d "{\"ws\":\"$RB\"}" $U/api/removews) == 401 ]]'
+  api -X POST -H "Content-Type: application/json" -d "{\"ws\":\"$RB\"}" $U/api/removews >/dev/null
+  sleep 1.5
+  check "remove workspace from the app: gone, and its terminal stopped" '! api $U/api/state | grep -q "\"$RB\"" && ! pgrep -f pw-doomed-ws >/dev/null'
   # The real UI against the real API, as Telegram opens it (launch data in the URL hash).
   local CH="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
   if [[ -x $CH ]]; then

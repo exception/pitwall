@@ -240,6 +240,7 @@ pre.cmd { margin: 8px 0 0; background: color-mix(in srgb, var(--canvas) 70%, tra
 .btns.end { justify-content: flex-end; margin-top: 12px; }
 .btns.end .btn { flex: 0 0 auto; padding: 8px 14px; font-size: 14px; border-radius: 10px; }
 .btn.primary { background: var(--blue); color: #fff; }
+.btn.danger-outline { width: 100%; background: transparent; color: var(--red); border: 1px solid color-mix(in srgb, var(--red) 40%, transparent); }
 .btn.danger { background: var(--red, #E5484D); color: #fff; }
 .btn.plain { background: transparent; color: var(--text2); }
 .btn.outline { background: transparent; border: 1px solid color-mix(in srgb, var(--text) 18%, transparent); }

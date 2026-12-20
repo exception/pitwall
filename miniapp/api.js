@@ -85,6 +85,7 @@
     setOption: (chat, key, value) => post("option", { chat, key, value }),
     favorite: (chat) => post("favorite", { chat }),
     deleteChat: (chat) => post("delete", { chat }),
+    removeWorkspace: (ws) => post("removews", { ws }),
     setMode: (ws, mode) => post("mode", { ws, mode }),
     pairMac: (offer) => post("macpair", { offer }),
   };

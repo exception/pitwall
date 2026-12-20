@@ -188,7 +188,8 @@ extension Array {
 import SwiftUI
 
 /// "Open in New Pitwall Tab" (or "Show Tab" when it's open elsewhere) for a
-/// workspace's context menu. Nothing for the workspace this window shows.
+/// workspace's context menu (not for the one this window shows), and
+/// "Remove Workspace…" while there's more than one.
 struct WorkspaceTabItems: View {
     let model: AppModel
     let boardID: String
@@ -202,5 +203,25 @@ struct WorkspaceTabItems: View {
             }
             Divider()
         }
+        if model.store.boards.count > 1 {
+            Button("Remove Workspace…", role: .destructive) { Self.confirmRemove(boardID, model: model) }
+        }
+    }
+
+    static func confirmRemove(_ id: String, model: AppModel) {
+        guard let b = model.store.board(id) else { return }
+        let chats = b.harness?.sessions.count ?? 0, terms = b.tiles.filter(\.isTerminalBacked).count
+        var gone: [String] = []
+        if chats > 0 { gone.append("\(chats) chat\(chats == 1 ? "" : "s")") }
+        if terms > 0 { gone.append("\(terms) terminal\(terms == 1 ? "" : "s")") }
+        let alert = NSAlert()
+        alert.messageText = "Remove “\(b.name)”?"
+        alert.informativeText = (gone.isEmpty ? "" : "Its \(gone.joined(separator: " and ")) stop and are deleted. ")
+            + "Files in its folder stay. This can't be undone."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Remove").hasDestructiveAction = true
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        (model.controller ?? Windows.shared.hub)?.removeBoard(id)
     }
 }

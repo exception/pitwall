@@ -149,15 +149,24 @@ extension CanvasController {
         model?.objectWillChange.send()
     }
 
-    /// Removing a board closes its portals first (sessions keep running).
+    /// Removing a board closes its portals, then stops what ran in it: its
+    /// terminals and agents, and its chats (deleted like "Delete Chat").
     func removeBoard(_ id: String) {
+        guard store.boards.count > 1, store.board(id) != nil else { return }
         for p in store.portals where p.a.boardID == id || p.b.boardID == id { closePortal(p.id, by: .boardRemoved(id)) }
+        Self.stopEverything(in: id)
         store.removeBoard(id)
         // Windows that showed it: close the tab, or (the last one) move on.
         for w in Windows.shared.all where w.controller.boardID == id {
             if Windows.shared.all.count > 1 { w.window?.close() } else { w.controller.switchBoard(store.current.id) }
         }
         reconcile()
+    }
+
+    static func stopEverything(in id: String) {
+        guard let b = Store.shared.board(id) else { return }
+        for c in b.harness?.sessions ?? [] { AppModel.deleteChat(c.id, boardID: id) }
+        for t in b.tiles where t.isTerminalBacked { if let sid = t.sessionID { Sessions.kill(sid) } }
     }
 
     // MARK: Messages through a portal

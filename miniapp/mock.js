@@ -155,6 +155,12 @@
     },
     stop: async (cid) => { const c = chat(cid); c.state = "idle"; c.preview = "Stopped"; push(cid, { k: "divider", text: "Stopped" }); emit(); },
     setOption: async (cid, key, value) => { chat(cid)[key] = value; emit(); },
+    removeWorkspace: async (ws) => {
+      if (db.workspaces.length < 2) throw new Error("Pitwall needs one workspace; this is the last");
+      db.workspaces = db.workspaces.filter((w) => w.id !== ws); db.chats = db.chats.filter((c) => c.ws !== ws);
+      db.asks = db.asks.filter((q) => q.ws !== ws); db.tiles = db.tiles.filter((t) => t.ws !== ws); db.agents = db.agents.filter((a) => a.ws !== ws);
+      if (db.current === ws) db.current = db.workspaces[0].id; emit(); return { ok: true };
+    },
     deleteChat: async (cid) => { db.chats = db.chats.filter((c) => c.id !== cid); db.asks = db.asks.filter((q) => q.chat !== cid); delete tx[cid]; emit(); return { ok: true }; },
     favorite: async (cid) => { const c = chat(cid); c.fav = !c.fav; emit(); },
     setMode: async (ws, mode) => { db.workspaces.find((x) => x.id === ws).mode = mode; emit(); },

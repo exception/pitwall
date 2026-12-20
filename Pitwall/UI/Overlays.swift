@@ -16,11 +16,8 @@ struct SidebarView: View {
                         model.controller?.switchBoard(b.id)
                     }
                     .contextMenu {
-                        WorkspaceTabItems(model: model, boardID: b.id)
                         Button("Rename…") { renameBoard(b) }
-                        if model.store.boards.count > 1 {
-                            Button("Remove workspace") { model.controller?.removeBoard(b.id) }
-                        }
+                        WorkspaceTabItems(model: model, boardID: b.id)
                     }
                 }
                 Button(action: model.addBoard) {

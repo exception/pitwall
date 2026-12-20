@@ -263,10 +263,11 @@
     const w = ws(), ts = S.tiles.filter((t) => t.ws === w.id);
     const modeSeg = `<div class="field" style="margin-top:12px"><label>Mode on the Mac</label><div class="seg">
       <button data-mode="harness" class="${w.mode === "harness" ? "on" : ""}">Harness</button><button data-mode="code" class="${w.mode === "code" ? "on" : ""}">Code (wall)</button></div></div>`;
+    const remove = S.workspaces.length > 1 ? `<div class="field" style="margin-top:22px"><button class="btn danger-outline" data-removews="${esc(w.id)}">Remove ${esc(w.name)}…</button></div>` : "";
     return modeSeg + `<div class="section">Tiles</div>` + (ts.length ? `<div class="list">` + ts.map((t) => `<button class="row tile-card" ${t.readable ? `data-peek="${t.id}"` : ""}>
       <span class="kind">${KIND[t.kind] || KIND.terminal}</span>
       <div class="body"><div class="title"><span class="t">${esc(t.title)}</span></div><div class="sub">${esc(t.sub)}</div></div>
-      <div class="meta"><span class="dot s-${t.state}${t.state === "working" ? " pulse" : ""}"></span></div></button>`).join("") + `</div>` : `<div class="empty">No terminals on this wall.</div>`);
+      <div class="meta"><span class="dot s-${t.state}${t.state === "working" ? " pulse" : ""}"></span></div></button>`).join("") + `</div>` : `<div class="empty">No terminals on this wall.</div>`) + remove;
   }
 
   // ---------- Chat view ----------
@@ -499,6 +500,26 @@
       });
     });
   }
+  function confirmRemoveWS(id) {
+    const w = S.workspaces.find((x) => x.id === id); if (!w) return;
+    haptic("warn");
+    const chats = chatsIn(id).length, terms = S.tiles.filter((t) => t.ws === id && t.kind !== "pr").length;
+    const gone = [chats && chats + (chats === 1 ? " chat" : " chats"), terms && terms + (terms === 1 ? " terminal" : " terminals")].filter(Boolean);
+    openSheet(`<h3>Remove “${esc(w.name)}”?</h3>
+      <div class="field hint">${gone.length ? "Its " + gone.join(" and ") + " stop and are deleted. " : ""}Files in its folder stay. This can't be undone.</div>
+      <div class="sheet-actions"><button class="btn" data-close>Cancel</button><button class="btn danger" id="rm-go">Remove</button></div>`, (sh) => {
+      sh.querySelector("[data-close]").addEventListener("click", closeSheet);
+      sh.querySelector("#rm-go").addEventListener("click", async (ev) => {
+        ev.target.disabled = true;
+        try {
+          await guard(API.removeWorkspace(id));
+          haptic("ok"); closeSheet();
+          if (ui.ws === id) { ui.ws = null; localStorage.removeItem("pw.ws"); }
+          S = API.state; pickWorkspace(); ui.tab = "chats"; render(true); toast("Removed");
+        } catch (_) { ev.target.disabled = false; }
+      });
+    });
+  }
   function waitFor(f, ms) { return new Promise((res) => { const t0 = Date.now(); (function loop() { if (f() || Date.now() - t0 > ms) return res(); setTimeout(loop, 80); })(); }); }
 
   function openPeek(tid) {
@@ -639,6 +660,7 @@
         (sh) => { sh.classList.add("tall"); sh.querySelector("[data-close]").addEventListener("click", closeSheet); });
     }));
     each(root, "[data-fav]", (fav) => fav.addEventListener("click", () => { haptic("light"); guard(API.favorite(ui.chat)).catch(() => {}); }));
+    each(root, "[data-removews]", (b) => b.addEventListener("click", () => confirmRemoveWS(b.dataset.removews)));
     each(root, "[data-delete]", (b) => b.addEventListener("click", () => confirmDelete(ui.chat)));
     each(root, "[data-stop]", (stop) => stop.addEventListener("click", () => { haptic("warn"); guard(API.stop(ui.chat)).then(() => toast("Stopping"), () => {}); }));
     const draftKey = () => "pw.draft." + ui.chat;
