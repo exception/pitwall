@@ -64,9 +64,13 @@
     trayHooks[key] && trayHooks[key]();
   }
   function pickFiles(key, chat) {
+    // iOS drops the change event of an input that isn't in the document.
     const input = document.createElement("input");
-    input.type = "file"; input.multiple = true;
+    input.type = "file"; input.multiple = true; input.hidden = true;
+    document.body.appendChild(input);
+    input.addEventListener("cancel", () => input.remove());
     input.addEventListener("change", () => {
+      input.remove();
       for (const file of input.files) {
         const f = { id: Math.random().toString(36).slice(2, 8), name: file.name || "Photo", size: file.size, image: /^image\//.test(file.type),
           preview: /^image\//.test(file.type) ? URL.createObjectURL(file) : null, progress: 0, path: null, error: null };
@@ -139,7 +143,8 @@
       v.innerHTML = `<div class="empty">${API.connected ? "No workspaces yet." : "Connecting to your Mac…"}</div>`;
       return;
     }
-    v.innerHTML = ui.chat ? chatView() : ui.tab === "chats" ? chatsView() : ui.tab === "agents" ? agentsView() : wallView();
+    const html = ui.chat ? chatView() : ui.tab === "chats" ? chatsView() : ui.tab === "agents" ? agentsView() : wallView();
+    if (animate) v.innerHTML = html; else morph(v, html);
     if (animate) { v.classList.remove("view-enter"); void v.offsetWidth; v.classList.add("view-enter"); }
     bind(v);
     if (ui.chat) scrollStream(false);
@@ -162,15 +167,44 @@
     return `<div class="btns end"><button class="btn plain" data-answer="${esc(q.id)}" data-d="deny">Deny</button>${middle}<button class="btn primary" data-answer="${esc(q.id)}" data-d="allow">Allow</button></div>`;
   }
   // The Mac's question card: a header, the question, choices with their detail, "Something else…".
-  function questionHTML(q, withOpen) {
-    const qs = q.questions || [];
-    if (qs.length !== 1 || qs[0].multi) return q.chat && withOpen ? `<div class="btns end"><button class="btn ghost" data-open="${q.chat}">Answer in the chat</button></div>` : `<div class="hint">Several questions: answer them on the Mac.</div>`;
-    const x = qs[0];
-    return `<div class="choices">${x.options.map((o) => `<button class="choice" data-pickq="${esc(q.id)}" data-qid="${esc(x.id)}" data-label="${esc(o.label)}"><span class="radio"></span><span><b>${esc(o.label)}</b>${o.detail ? `<span class="od">${esc(o.detail)}</span>` : ""}</span></button>`).join("")}
-      ${x.other ? `<div class="other"><span class="pen">✎</span><input data-otherq="${esc(q.id)}" data-qid="${esc(x.id)}" placeholder="Something else…" enterkeyhint="send"><button class="btn primary small" data-othersend="${esc(q.id)}">Send</button></div>` : ""}</div>`;
+  // One single-choice question answers on the tap; anything more collects picks
+  // (kept across redraws) and sends them together.
+  const qdraft = {}; // ask id → { picked: { qid: [labels] }, other: { qid: text } }
+  const qd = (id) => (qdraft[id] ||= { picked: {}, other: {} });
+  const quick = (q) => (q.questions || []).length === 1 && !q.questions[0].multi;
+  function answersOf(q) {
+    const d = qd(q.id), out = {};
+    for (const x of q.questions || []) {
+      let v = (d.picked[x.id] || []).slice();
+      const o = (d.other[x.id] || "").trim();
+      if (o) v = x.multi ? v.concat(o) : [o];
+      if (v.length) out[x.id] = v;
+    }
+    return out;
+  }
+  const qReady = (q) => Object.keys(answersOf(q)).length === (q.questions || []).length;
+  function questionHTML(q) {
+    const d = qd(q.id), one = quick(q), qs = q.questions || [];
+    const body = qs.map((x) => {
+      const picked = d.picked[x.id] || [];
+      const opts = x.options.map((o) => `<button class="choice${picked.includes(o.label) ? " on" : ""}" data-pickq="${esc(q.id)}" data-qid="${esc(x.id)}" data-label="${esc(o.label)}"><span class="${x.multi ? "box" : "radio"}"></span><span><b>${esc(o.label)}</b>${o.detail ? `<span class="od">${esc(o.detail)}</span>` : ""}</span></button>`).join("");
+      const other = x.other ? `<div class="other"><span class="pen">✎</span><input data-otherq="${esc(q.id)}" data-qid="${esc(x.id)}" value="${esc(d.other[x.id] || "")}" placeholder="Something else…" enterkeyhint="${one ? "send" : "done"}">${one ? `<button class="btn primary small" data-othersend="${esc(q.id)}">Send</button>` : ""}</div>` : "";
+      return `<div class="q">${x.header ? `<div class="qh">${esc(x.header)}</div>` : ""}<div class="qtext">${esc(x.text)}</div>${x.multi ? `<div class="qm">Pick any</div>` : ""}<div class="choices">${opts}${other}</div></div>`;
+    }).join("");
+    const submit = one ? "" : `<div class="btns end"><button class="btn primary" data-qsubmit="${esc(q.id)}"${qReady(q) ? "" : " disabled"}>Send answer${qs.length > 1 ? "s" : ""}</button></div>`;
+    return `<div class="qform" data-askform="${esc(q.id)}">${body}${submit}</div>`;
+  }
+  // Shows the picks without redrawing (a redraw would close the keyboard).
+  function syncQ(q) {
+    const d = qd(q.id);
+    document.querySelectorAll(`[data-askform="${CSS.escape(q.id)}"]`).forEach((f) => {
+      f.querySelectorAll("[data-pickq]").forEach((b) => b.classList.toggle("on", (d.picked[b.dataset.qid] || []).includes(b.dataset.label)));
+      f.querySelectorAll("[data-otherq]").forEach((i) => { const v = d.other[i.dataset.qid] || ""; if (i.value !== v) i.value = v; });
+      const s = f.querySelector("[data-qsubmit]"); if (s) s.disabled = !qReady(q);
+    });
   }
   function askBody(q) {
-    if (q.kind === "question") return (q.questions || []).map((x) => `${x.header ? `<div class="qh">${esc(x.header)}</div>` : ""}<div class="qtext">${esc(x.text)}</div>`).join("");
+    if (q.kind === "question") return "";
     const extra = q.detail && q.detail !== q.summary ? `<div class="cmd-sub">${esc(q.detail)}</div>` : "";
     return `<pre class="cmd">${esc(q.summary)}</pre>${extra}`;
   }
@@ -321,8 +355,8 @@
   function refreshStream() {
     const s = $("#stream"); if (!s) return;
     const atBottom = s.scrollHeight - s.scrollTop - s.clientHeight < 80;
-    s.innerHTML = streamHTML(); bind(s);
-    const slot = $(".bar-slot"); if (slot) slot.innerHTML = barHTML(ui.data);
+    morph(s, streamHTML()); bind(s);
+    const slot = $(".bar-slot"); if (slot) morph(slot, barHTML(ui.data));
     if (atBottom) scrollStream(false);
   }
   async function openChat(cid) {
@@ -423,7 +457,7 @@
       sh.querySelectorAll("[data-seg] button").forEach((b) => b.addEventListener("click", () => {
         const k = b.closest("[data-seg]").dataset.seg; draft[k] = b.dataset.v; if (k === "agent") draft.model = null;
         const t = $("#nc-text").value; haptic("light");
-        sh.innerHTML = `<div class="grab"></div>` + draw(); wire(sh);
+        sh.innerHTML = `<div class="grab"></div>` + draw(); bind(sh); wire(sh);
         $("#nc-text").value = t; trayHooks.new();
       }));
       const ta = $("#nc-text"), go = $("#nc-go");
@@ -476,66 +510,130 @@
   const guard = (p) => Promise.resolve(p).catch((e) => { haptic("err"); toast(e.message); throw e; });
 
   // ---------- Events ----------
+  // Redraws keep the nodes that didn't change, so bind() skips what it already wired.
+  const wired = new WeakMap();
+  function each(root, sel, f) {
+    const list = [...root.querySelectorAll(sel)];
+    if (root.matches && root.matches(sel)) list.unshift(root);
+    for (const el of list) {
+      let s = wired.get(el); if (!s) wired.set(el, (s = new Set()));
+      if (!s.has(sel)) { s.add(sel); f(el); }
+    }
+  }
+  // Updates `el` to `html` in place: unchanged nodes stay, and so does the field
+  // you're typing in (replacing it would drop or reset the phone's keyboard).
+  function morph(el, html) {
+    const next = document.createElement(el.tagName); next.innerHTML = html;
+    patch(el, next);
+  }
+  const KEEP = new Set(["value", "disabled", "style", "class"]);
+  const sameKey = (a, b) => [...a.attributes, ...b.attributes].every((x) => KEEP.has(x.name) || a.getAttribute(x.name) === b.getAttribute(x.name));
+  function patch(a, b) {
+    const an = [...a.childNodes], bn = [...b.childNodes], focus = document.activeElement;
+    bn.forEach((n, i) => {
+      const o = an[i];
+      if (!o) return a.appendChild(n);
+      if (o.isEqualNode(n)) return;
+      if (o.nodeType === 1 && n.nodeType === 1 && o.tagName === n.tagName && focus && o !== document.body && o.contains(focus)) {
+        if (o === focus) { if (sameKey(o, n)) return; }
+        else {
+          for (const x of [...o.attributes]) if (!n.hasAttribute(x.name)) o.removeAttribute(x.name);
+          for (const x of [...n.attributes]) if (o.getAttribute(x.name) !== x.value) o.setAttribute(x.name, x.value);
+          return patch(o, n);
+        }
+      }
+      a.replaceChild(n, o);
+    });
+    for (let i = an.length - 1; i >= bn.length; i--) if (an[i].parentNode === a) a.removeChild(an[i]);
+  }
   function bind(root) {
-    root.querySelectorAll("[data-open]").forEach((b) => b.addEventListener("click", () => { closeSheet(); openChat(b.dataset.open); }));
-    root.querySelectorAll("[data-answer]").forEach((b) => b.addEventListener("click", async (ev) => {
+    each(root, "[data-open]", (b) => b.addEventListener("click", () => { closeSheet(); openChat(b.dataset.open); }));
+    each(root, "[data-answer]", (b) => b.addEventListener("click", async (ev) => {
       ev.stopPropagation(); const d = b.dataset.d;
       b.parentElement.querySelectorAll("button").forEach((x) => (x.disabled = true));
       try { await guard(API.answer(b.dataset.answer, d)); haptic(d === "deny" ? "warn" : "ok"); toast(d === "deny" ? "Denied" : d === "always" ? "Always allowed" : "Allowed"); }
       catch (_) { b.parentElement.querySelectorAll("button").forEach((x) => (x.disabled = false)); }
     }));
-    root.querySelectorAll("[data-pickq]").forEach((b) => b.addEventListener("click", async (ev) => {
+    const askOf = (id) => S.asks.find((x) => x.id === id);
+    each(root, "[data-pickq]", (b) => b.addEventListener("click", async (ev) => {
       ev.stopPropagation();
-      try { await guard(API.answer(b.dataset.pickq, "answer", { [b.dataset.qid]: [b.dataset.label] })); haptic("ok"); toast("Answered"); } catch (_) {}
+      const q = askOf(b.dataset.pickq); if (!q) return;
+      if (quick(q)) {
+        try { await guard(API.answer(q.id, "answer", { [b.dataset.qid]: [b.dataset.label] })); delete qdraft[q.id]; haptic("ok"); toast("Answered"); } catch (_) {}
+        return;
+      }
+      const x = q.questions.find((y) => y.id === b.dataset.qid), d = qd(q.id), cur = d.picked[x.id] || [], l = b.dataset.label;
+      d.picked[x.id] = x.multi ? (cur.includes(l) ? cur.filter((y) => y !== l) : cur.concat(l)) : [l];
+      if (!x.multi) d.other[x.id] = "";
+      haptic("light"); syncQ(q);
+    }));
+    each(root, "[data-qsubmit]", (b) => b.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const q = askOf(b.dataset.qsubmit); if (!q || !qReady(q)) return;
+      b.disabled = true;
+      try { await guard(API.answer(q.id, "answer", answersOf(q))); delete qdraft[q.id]; haptic("ok"); toast("Answered"); } catch (_) { b.disabled = false; }
+    }));
+    each(root, "[data-otherq]", (i) => i.addEventListener("input", () => {
+      const q = askOf(i.dataset.otherq); if (!q) return;
+      const x = q.questions.find((y) => y.id === i.dataset.qid), d = qd(q.id);
+      d.other[x.id] = i.value;
+      if (!x.multi && i.value.trim()) d.picked[x.id] = [];
+      syncQ(q);
     }));
     const sendOther = async (id, input) => {
       const t = input.value.trim(); if (!t) return;
       input.disabled = true;
-      try { await guard(API.answer(id, "answer", { [input.dataset.qid]: [t] })); haptic("ok"); toast("Answered"); } catch (_) { input.disabled = false; }
+      try { await guard(API.answer(id, "answer", { [input.dataset.qid]: [t] })); delete qdraft[id]; haptic("ok"); toast("Answered"); } catch (_) { input.disabled = false; }
     };
-    root.querySelectorAll("[data-othersend]").forEach((b) => b.addEventListener("click", (ev) => {
+    each(root, "[data-othersend]", (b) => b.addEventListener("click", (ev) => {
       ev.stopPropagation(); const i = b.parentElement.querySelector("[data-otherq]"); if (i) sendOther(b.dataset.othersend, i);
     }));
-    root.querySelectorAll("[data-otherq]").forEach((i) => i.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); sendOther(i.dataset.otherq, i); } }));
-    root.querySelectorAll("[data-newwith]").forEach((b) => b.addEventListener("click", () => openNewChat(b.dataset.newwith)));
-    root.querySelectorAll("[data-sentfile]").forEach((b) => b.addEventListener("click", (ev) => {
+    each(root, "[data-otherq]", (i) => i.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Enter") return;
+      ev.preventDefault(); const q = askOf(i.dataset.otherq);
+      if (q && quick(q)) sendOther(q.id, i); else i.blur();
+    }));
+    each(root, "[data-newwith]", (b) => b.addEventListener("click", () => openNewChat(b.dataset.newwith)));
+    each(root, "[data-sentfile]", (b) => b.addEventListener("click", (ev) => {
       ev.stopPropagation(); haptic("light"); openSent(b.dataset.sentfile, Number(b.dataset.i), b.dataset.kind, b.dataset.name);
     }));
-    root.querySelectorAll("[data-peek]").forEach((b) => b.addEventListener("click", () => openPeek(b.dataset.peek)));
-    root.querySelectorAll("[data-ws]").forEach((b) => b.addEventListener("click", () => { haptic("light"); ui.ws = b.dataset.ws; localStorage.setItem("pw.ws", ui.ws); closeSheet(); render(true); }));
-    root.querySelectorAll("[data-addmac]").forEach((b) => b.addEventListener("click", addMac));
-    root.querySelectorAll("[data-mode]").forEach((b) => b.addEventListener("click", async () => { haptic("light"); try { await guard(API.setMode(ws().id, b.dataset.mode)); toast(b.dataset.mode === "harness" ? "The Mac shows Harness" : "The Mac shows the wall"); } catch (_) {} }));
-    root.querySelectorAll("[data-pick]").forEach((b) => b.addEventListener("click", () => openPicker(b.dataset.pick)));
-    root.querySelectorAll("[data-set]").forEach((b) => b.addEventListener("click", async () => {
+    each(root, "[data-peek]", (b) => b.addEventListener("click", () => openPeek(b.dataset.peek)));
+    each(root, "[data-ws]", (b) => b.addEventListener("click", () => { haptic("light"); ui.ws = b.dataset.ws; localStorage.setItem("pw.ws", ui.ws); closeSheet(); render(true); }));
+    each(root, "[data-addmac]", (b) => b.addEventListener("click", addMac));
+    each(root, "[data-mode]", (b) => b.addEventListener("click", async () => { haptic("light"); try { await guard(API.setMode(ws().id, b.dataset.mode)); toast(b.dataset.mode === "harness" ? "The Mac shows Harness" : "The Mac shows the wall"); } catch (_) {} }));
+    each(root, "[data-pick]", (b) => b.addEventListener("click", () => openPicker(b.dataset.pick)));
+    each(root, "[data-set]", (b) => b.addEventListener("click", async () => {
       haptic("light"); closeSheet();
       try { await guard(API.setOption(ui.chat, b.dataset.set, b.dataset.v)); toast(b.dataset.set === "perm" ? "Permissions set" : "Set · from the next turn"); } catch (_) {}
     }));
-    root.querySelectorAll("[data-attach]").forEach((b) => b.addEventListener("click", (ev) => {
+    each(root, "[data-attach]", (b) => b.addEventListener("click", (ev) => {
       ev.preventDefault(); const key = b.dataset.attach; pickFiles(key, key === "new" ? null : key);
     }));
-    root.querySelectorAll("[data-unattach]").forEach((b) => b.addEventListener("click", (ev) => {
+    each(root, "[data-unattach]", (b) => b.addEventListener("click", (ev) => {
       ev.stopPropagation(); const key = b.dataset.unattach;
       pending[key] = filesOf(key).filter((f) => f.id !== b.dataset.fid); haptic("light"); drawTray(key);
     }));
-    root.querySelectorAll("[data-img]").forEach((b) => b.addEventListener("click", (ev) => {
+    each(root, "[data-img]", (b) => b.addEventListener("click", (ev) => {
       ev.stopPropagation(); haptic("light");
       openSheet(`<h3>${esc(b.dataset.name)}</h3><img class="artifact-img" src="${esc(b.dataset.img)}" alt=""><div class="sheet-actions" style="margin-top:12px"><button class="btn" data-close>Close</button></div>`,
         (sh) => { sh.classList.add("tall"); sh.querySelector("[data-close]").addEventListener("click", closeSheet); });
     }));
-    const fav = root.querySelector("[data-fav]"); if (fav) fav.addEventListener("click", () => { haptic("light"); guard(API.favorite(ui.chat)).catch(() => {}); });
-    const stop = root.querySelector("[data-stop]"); if (stop) stop.addEventListener("click", () => { haptic("warn"); guard(API.stop(ui.chat)).then(() => toast("Stopping"), () => {}); });
-    const ta = root.querySelector("#msg"), send = root.querySelector("#send");
-    if (ta) {
-      const key = "pw.draft." + ui.chat, saved = sessionStorage.getItem(key);
-      const fkey = ui.chat;
-      const update = () => { const t = $("#msg"), sb = $("#send"); if (t && sb) sb.disabled = uploading(fkey) || (!t.value.trim() && !readyPaths(fkey).length); };
-      trayHooks[fkey] = update;
+    each(root, "[data-fav]", (fav) => fav.addEventListener("click", () => { haptic("light"); guard(API.favorite(ui.chat)).catch(() => {}); }));
+    each(root, "[data-stop]", (stop) => stop.addEventListener("click", () => { haptic("warn"); guard(API.stop(ui.chat)).then(() => toast("Stopping"), () => {}); }));
+    const draftKey = () => "pw.draft." + ui.chat;
+    const update = () => { const t = $("#msg"), sb = $("#send"); if (t && sb && ui.chat) sb.disabled = uploading(ui.chat) || (!t.value.trim() && !readyPaths(ui.chat).length); };
+    if (ui.chat) trayHooks[ui.chat] = update;
+    each(root, "#msg", (ta) => {
+      const saved = sessionStorage.getItem(draftKey());
       if (saved && !ta.value) ta.value = saved;
-      update();
-      ta.addEventListener("input", () => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 140) + "px"; update(); sessionStorage.setItem(key, ta.value); });
-      ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) send.click(); });
+      ta.addEventListener("input", () => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 140) + "px"; update(); sessionStorage.setItem(draftKey(), ta.value); });
+      ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { const sb = $("#send"); if (sb) sb.click(); } });
+    });
+    if (root.querySelector("#send")) update();
+    each(root, "#send", (send) => {
       send.addEventListener("click", async () => {
-        const text = ta.value.trim(), cid = ui.chat, picked = filesOf(cid).filter((f) => f.path);
+        const ta = $("#msg"); if (!ta) return;
+        const key = draftKey(), text = ta.value.trim(), cid = ui.chat, picked = filesOf(cid).filter((f) => f.path);
         if ((!text && !picked.length) || uploading(cid)) return;
         ta.value = ""; ta.style.height = "auto"; send.disabled = true; sessionStorage.removeItem(key); haptic("light");
         clearFiles(cid); drawTray(cid);
@@ -545,7 +643,7 @@
         try { const r = await API.send(cid, text, picked.map((f) => f.path)); if (r.queued) toast("Queued for when this turn ends"); }
         catch (e) { haptic("err"); toast(e.message); ta.value = text; pending[cid] = picked.concat(filesOf(cid)); drawTray(cid); }
       });
-    }
+    });
   }
 
   // Re-rendering the chat must not eat what you're typing.
@@ -554,9 +652,9 @@
     const s = $("#stream"), keep = s && s.scrollHeight - s.scrollTop - s.clientHeight > 80 ? s.scrollTop : null;
     f();
     const n = $("#msg");
-    if (n && v) n.value = v;
+    if (n && v && n.value !== v) n.value = v;
     if (n && ui.chat && trayHooks[ui.chat]) trayHooks[ui.chat]();
-    if (n && focus) n.focus();
+    if (n && focus && document.activeElement !== n) n.focus();
     if (keep !== null && $("#stream")) $("#stream").scrollTop = keep;
   }
 

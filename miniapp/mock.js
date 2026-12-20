@@ -40,6 +40,9 @@
     ],
     asks: [
       { id: "c:h2:q1", ws: "b1", chat: "h2", kind: "tool", tool: "Bash", summary: "swift test --filter WindowsTests", detail: "", canAlways: true },
+      { id: "c:h1:q2", ws: "b1", chat: "h1", kind: "question", tool: "AskUserQuestion", summary: "", detail: "", canAlways: false, questions: [
+        { id: "Where should answers go?", header: "Answers", text: "Where should answers go?", multi: false, other: true, options: [{ label: "Inline", detail: "In the transcript" }, { label: "Sheet", detail: "A bottom sheet" }] },
+        { id: "Which platforms?", header: "Platforms", text: "Which platforms?", multi: true, other: true, options: [{ label: "iOS", detail: "" }, { label: "Android", detail: "" }, { label: "Desktop", detail: "" }] }] },
       { id: "w:p1", ws: "b2", tile: "t4", who: "codex · bids-index", kind: "tool", tool: "Bash", summary: "cargo test -p auctions", detail: "", canAlways: false },
     ],
     tiles: [
@@ -62,6 +65,7 @@
       { k: "turn", text: "Done in 2m 14s · 18.2k tokens" },
       { k: "user", text: "Looks good. Now wire it to the Mac." },
       { k: "phone", sent: "p-demo0001", from: "Claude", title: "Mini App prototype", text: "The first screens are ready. Open the prototype below and tell me what to change.", status: "sent", files: [{ i: 0, name: "prototype.html", kind: "html", size: 18432 }] },
+      { k: "ask", ask: "c:h1:q2" },
     ],
     h2: [
       { k: "user", text: "Review the multi-window tabs branch. Focus on toasts and restore." },
@@ -82,6 +86,8 @@
   Object.values(tx).forEach((l) => l.forEach((i) => (i.id = iid())));
 
   const subs = new Set();
+  // ?tick=1: the Mac's updates while an agent works, once a second (for testing the composer).
+  if (new URLSearchParams(location.search).get("tick")) setInterval(() => { db.chats.forEach((c) => { if (c.state === "working") c.at = Date.now(); }); emit(); }, 1000);
   const blobs = {};
   let watching = null;
   const chat = (id) => db.chats.find((c) => c.id === id);
@@ -129,7 +135,14 @@
       await window.PitwallAPI.send(c.id, text, files);
       return { id: c.id };
     },
-    answer: async (askID, decision) => {
+    answer: async (askID, decision, answers) => {
+      if (decision === "answer") {
+        const q = db.asks.find((x) => x.id === askID); if (!q) throw new Error("Already answered");
+        db.asks = db.asks.filter((x) => x.id !== askID);
+        const t = items(q.chat), i = t.findIndex((x) => x.ask === askID); if (i >= 0) t.splice(i, 1);
+        push(q.chat, { k: "divider", text: "Answered from Telegram: " + Object.values(answers).map((v) => v.join(", ")).join(" · ") });
+        emit(); return;
+      }
       const q = db.asks.find((x) => x.id === askID); if (!q) return;
       db.asks = db.asks.filter((x) => x.id !== askID);
       if (q.chat) {
