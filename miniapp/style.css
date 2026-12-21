@@ -251,10 +251,10 @@ pre.cmd { margin: 8px 0 0; background: color-mix(in srgb, var(--canvas) 70%, tra
 .choice b { display: block; font-weight: 600; font-size: 14px; }
 .choice .od { display: block; margin-top: 2px; }
 .radio { width: 16px; height: 16px; border-radius: 50%; border: 1.5px solid var(--text3); flex-shrink: 0; margin-top: 2px; }
-.box { width: 16px; height: 16px; border-radius: 4px; border: 1.5px solid var(--text3); flex-shrink: 0; margin-top: 2px; }
+.cbox { width: 16px; height: 16px; border-radius: 4px; border: 1.5px solid var(--text3); flex-shrink: 0; margin-top: 2px; }
 .choice.on { border-color: var(--blue); background: color-mix(in srgb, var(--blue) 10%, transparent); }
 .choice.on .radio { border: 5px solid var(--blue); }
-.choice.on .box { border-color: var(--blue); background: var(--blue) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 8.5l2.5 2.5L12 5.5' fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/100% no-repeat; }
+.choice.on .cbox { border-color: var(--blue); background: var(--blue) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 8.5l2.5 2.5L12 5.5' fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/100% no-repeat; }
 .q + .q { margin-top: 14px; padding-top: 4px; border-top: 1px solid var(--hair); }
 .qm { font-size: 12px; color: var(--text3); margin-top: 2px; }
 .btn[disabled] { opacity: .45; }

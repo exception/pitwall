@@ -187,7 +187,7 @@
     const d = qd(q.id), one = quick(q), qs = q.questions || [];
     const body = qs.map((x) => {
       const picked = d.picked[x.id] || [];
-      const opts = x.options.map((o) => `<button class="choice${picked.includes(o.label) ? " on" : ""}" data-pickq="${esc(q.id)}" data-qid="${esc(x.id)}" data-label="${esc(o.label)}"><span class="${x.multi ? "box" : "radio"}"></span><span><b>${esc(o.label)}</b>${o.detail ? `<span class="od">${esc(o.detail)}</span>` : ""}</span></button>`).join("");
+      const opts = x.options.map((o) => `<button class="choice${picked.includes(o.label) ? " on" : ""}" data-pickq="${esc(q.id)}" data-qid="${esc(x.id)}" data-label="${esc(o.label)}"><span class="${x.multi ? "cbox" : "radio"}"></span><span><b>${esc(o.label)}</b>${o.detail ? `<span class="od">${esc(o.detail)}</span>` : ""}</span></button>`).join("");
       const other = x.other ? `<div class="other"><span class="pen">✎</span><input data-otherq="${esc(q.id)}" data-qid="${esc(x.id)}" value="${esc(d.other[x.id] || "")}" placeholder="Something else…" enterkeyhint="${one ? "send" : "done"}">${one ? `<button class="btn primary small" data-othersend="${esc(q.id)}">Send</button>` : ""}</div>` : "";
       return `<div class="q">${x.header ? `<div class="qh">${esc(x.header)}</div>` : ""}<div class="qtext">${esc(x.text)}</div>${x.multi ? `<div class="qm">Pick any</div>` : ""}<div class="choices">${opts}${other}</div></div>`;
     }).join("");
