@@ -60,7 +60,7 @@ struct InboxView: View {
         // The chat on screen doesn't need a reminder.
         let open = Windows.shared.isShown(b.id) && b.currentMode == .harness && NSApp.isActive
             ? h.selectedSessionID : nil
-        for r in h.sessions {
+        for r in h.activeSessions {
             let agent = h.agent(r.agentID)?.name
             let title = agent.map { "\($0) · \(r.displayTitle)" } ?? r.displayTitle
             let target = Target.chat(board: b.id, session: r.id)

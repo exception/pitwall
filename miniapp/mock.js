@@ -34,7 +34,9 @@
       { id: "h1", ws: "b1", agent: "a1", folder: "~/personal/pitwall", title: "Telegram mini app", state: "working", at: now - 1 * min, preview: "Writing the initData check…", model: "opus", effort: "high", perm: "acceptEdits", cost: 1.84, fav: true },
       { id: "h2", ws: "b1", agent: "a2", title: "Review multi-window tabs", state: "waiting", at: now - 4 * min, preview: "Wants to run swift test", model: "gpt-5.5-codex", effort: "medium", perm: "auto", cost: 0 },
       { id: "h3", ws: "b1", agent: "a3", title: "Ship 0.2.4", state: "done", at: now - 38 * min, preview: "Notarized and stapled. DMG is at build/release/Pitwall-0.2.4.dmg", model: "sonnet", effort: "medium", perm: "default", cost: 0.42 },
-      { id: "h4", ws: "b1", agent: "a1", title: "Zoom perf on busy boards", state: "idle", at: now - 26 * 60 * min, preview: "Chrome now scales via bounds during live zoom.", model: "opus", effort: "high", perm: "acceptEdits", cost: 3.1 },
+      { id: "h4", ws: "b1", agent: "a1", title: "Zoom perf on busy boards", state: "idle", at: now - 26 * 60 * min, preview: "Chrome now scales via bounds during live zoom.", model: "opus", effort: "high", perm: "acceptEdits", cost: 3.1, hint: "PR #212 was merged", hintShort: "Merged" },
+      { id: "h7", ws: "b1", agent: "a3", title: "Bump Sparkle to 2.7", state: "idle", at: now - 4 * 24 * 60 * min, preview: "Bumped and tested the update path.", model: "sonnet", effort: "medium", perm: "default", cost: 0.3, hint: "Nothing happened for 4 days", hintShort: "4d quiet" },
+      { id: "h8", ws: "b1", agent: "a1", title: "Ghostty license review", state: "idle", at: now - 9 * 24 * 60 * min, archived: now - 2 * 24 * 60 * min, preview: "Shell-integration scripts are GPLv3; kept them out of the bundle.", model: "opus", effort: "high", perm: "default", cost: 0.8 },
       { id: "h5", ws: "b2", agent: "a4", title: "Auction close race", state: "error", at: now - 12 * min, preview: "cargo test failed: 2 tests", model: "opus", effort: "high", perm: "default", cost: 0.97 },
       { id: "h6", ws: "b3", agent: "a5", title: "Sparkle appcast", state: "idle", at: now - 3 * 24 * 60 * min, preview: "Done.", model: "sonnet", effort: "low", perm: "default", cost: 0.12 },
     ],
@@ -163,6 +165,17 @@
     },
     deleteChat: async (cid) => { db.chats = db.chats.filter((c) => c.id !== cid); db.asks = db.asks.filter((q) => q.chat !== cid); delete tx[cid]; emit(); return { ok: true }; },
     favorite: async (cid) => { const c = chat(cid); c.fav = !c.fav; emit(); },
+    archive: async (cid, stop) => {
+      const c = chat(cid); if (!c) throw new Error("That chat is gone");
+      if ((c.state === "working" || c.state === "waiting") && !stop) throw new Error("It's still working; archiving stops it");
+      c.archived = Date.now(); c.state = "idle"; delete c.hint; delete c.hintShort; db.asks = db.asks.filter((q) => q.chat !== cid); emit(); return { ok: true };
+    },
+    unarchive: async (cid) => { const c = chat(cid); delete c.archived; emit(); return { ok: true }; },
+    keep: async (cid) => { const c = chat(cid); delete c.hint; delete c.hintShort; emit(); return { ok: true }; },
+    archiveFinished: async (ws) => {
+      const done = db.chats.filter((c) => c.ws === ws && c.hint && !c.archived);
+      done.forEach((c) => { c.archived = Date.now(); delete c.hint; delete c.hintShort; }); emit(); return { archived: done.length };
+    },
     setMode: async (ws, mode) => { db.workspaces.find((x) => x.id === ws).mode = mode; emit(); },
     pairMac: async (offer) => {
       if (!/^pitwall:\/\/pair\?/.test(offer)) throw new Error("That isn't a Pitwall pairing code.");

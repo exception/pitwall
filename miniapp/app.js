@@ -12,7 +12,7 @@
   const inTelegram = !!(tg && tg.initData);
 
   let S = API.state;
-  const ui = { tab: Q.get("tab") || "chats", ws: localStorage.getItem("pw.ws"), chat: null, data: null };
+  const ui = { tab: Q.get("tab") || "chats", ws: localStorage.getItem("pw.ws"), chat: null, data: null, archivedOpen: Q.get("archived") === "1" };
 
   // ---------- Telegram chrome ----------
   if (inTelegram) {
@@ -34,6 +34,8 @@
   const ws = () => S.workspaces.find((w) => w.id === ui.ws) || S.workspaces.find((w) => w.id === S.current) || S.workspaces[0];
   const agent = (id) => S.agents.find((a) => a.id === id) || { id, name: "Agent", color: 0, engine: "claude" };
   const chatsIn = (wsID) => S.chats.filter((c) => c.ws === wsID);
+  const openIn = (wsID) => chatsIn(wsID).filter((c) => !c.archived);
+  const busy = (c) => c.state === "working" || c.state === "waiting";
   const asksFor = (cid) => S.asks.filter((q) => q.chat === cid);
   const engine = (kind) => (S.engines && S.engines[kind]) || { models: [], efforts: [], perms: [] };
   const engineOf = (c) => engine(agent(c.agent).engine);
@@ -151,14 +153,20 @@
   }
 
   // ---------- Chats tab ----------
+  // A chat row sits on its swipe action: slide it left to archive (or, archived, to unarchive).
+  const BOX = '<svg viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="4" rx="1"/><path d="M5 8.5v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-10M10 12.5h4"/></svg>';
+  const UNBOX = '<svg viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="4" rx="1"/><path d="M5 8.5v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-10M12 17.5v-6M9.5 14l2.5-2.5 2.5 2.5"/></svg>';
   function chatRow(c) {
     const a = agent(c.agent), asks = asksFor(c.id).length;
-    return `<button class="row" data-open="${c.id}">
-      ${avatar(a, c.state, 34)}
+    const meta = asks ? '<span class="pill amber">Needs you</span>' : c.state === "error" ? '<span class="pill red">Error</span>'
+      : c.archived ? ago(c.archived) : c.hintShort ? `<span class="done-hint">${esc(c.hintShort)}</span>` : ago(c.at);
+    return `<div class="swipe" data-swipe="${c.id}"><div class="swipe-under">${c.archived ? UNBOX + "<span>Unarchive</span>" : BOX + "<span>Archive</span>"}</div>
+      <button class="row${c.archived ? " archived" : ""}" data-open="${c.id}">
+      ${avatar(a, c.archived ? null : c.state, 34)}
       <div class="body"><div class="title"><span class="t">${esc(c.title)}</span>${c.fav ? '<span class="star">★</span>' : ""}</div>
       <div class="sub">${esc(a.name)}${c.preview ? " · " + esc(c.preview) : ""}</div></div>
-      <div class="meta">${asks ? '<span class="pill amber">Needs you</span>' : c.state === "error" ? '<span class="pill red">Error</span>' : ago(c.at)}</div>
-    </button>`;
+      <div class="meta">${meta}</div>
+    </button></div>`;
   }
   const verb = (tool) => ({ Bash: "Run a command", Edit: "Edit a file", Write: "Write a file", MultiEdit: "Edit a file", WebFetch: "Fetch a page", Read: "Read a file" })[tool] || "Use " + tool;
   function askButtons(q, withOpen) {
@@ -228,13 +236,21 @@
     return `<div class="ask"><div class="who">${who}${where}</div><div class="ask-h">${askTitle(q, name)}</div>${askBody(q)}${askButtons(q, true)}</div>`;
   }
   function chatsView() {
-    const list = chatsIn(ws().id).sort((a, b) => b.at - a.at);
+    const all = chatsIn(ws().id), list = all.filter((c) => !c.archived).sort((a, b) => b.at - a.at);
+    const archived = all.filter((c) => c.archived).sort((a, b) => b.archived - a.archived);
     const asks = S.asks; // from every workspace: that's what you open the app for
     const favs = list.filter((c) => c.fav), rest = list.filter((c) => !c.fav);
+    const done = list.filter((c) => c.hint);
     let h = "";
     if (asks.length) h += `<div class="section">Needs you <span class="count">${asks.length}</span></div>` + asks.map(askCard).join("");
+    if (done.length >= 2) h += `<div class="finished"><div class="body"><b>${done.length} chats look finished</b><div class="sub">${esc([...new Set(done.map((c) => c.hintShort))].join(" · "))}</div></div>
+      <button class="btn small" data-keepall>Not yet</button><button class="btn small primary" data-archiveall>Archive all</button></div>`;
     if (favs.length) h += `<div class="section">Favorites <span class="n">${favs.length}</span></div><div class="list">${favs.map(chatRow).join("")}</div>`;
     h += `<div class="section">Recent</div>` + (rest.length ? `<div class="list">${rest.map(chatRow).join("")}</div>` : `<div class="empty">No ${favs.length ? "other " : ""}chats in ${esc(ws().name)}.<br>Tap + to start one.</div>`);
+    if (archived.length) {
+      h += `<button class="section fold${ui.archivedOpen ? " on" : ""}" data-archived>${CHEV}Archived <span class="n">${archived.length}</span></button>`;
+      if (ui.archivedOpen) h += `<div class="list">${archived.map(chatRow).join("")}</div>`;
+    }
     return h;
   }
 
@@ -243,7 +259,7 @@
     const as = S.agents.filter((a) => a.ws === ws().id);
     if (!as.length) return `<div class="empty">No agents in ${esc(ws().name)}.<br>Add one on the Mac in Harness mode.</div>`;
     return `<div class="section">Agents</div><div class="list">` + as.map((a) => {
-      const cs = chatsIn(ws().id).filter((c) => c.agent === a.id);
+      const cs = openIn(ws().id).filter((c) => c.agent === a.id);
       const live = cs.find((c) => c.state === "waiting") || cs.find((c) => c.state === "working");
       return `<button class="row" data-newwith="${a.id}">${avatar(a, live && live.state, 34)}
         <div class="body"><div class="title"><span class="t">${esc(a.name)}</span><span class="eng">${a.engine === "codex" ? "Codex" : "Claude Code"}</span></div>
@@ -347,8 +363,10 @@
         <span class="pill state"><span class="dot ${stateDot}${c.state === "working" ? " pulse" : ""}"></span>${STATE[c.state]}</span>
         ${c.cost >= 0.01 ? `<span class="pill">$${c.cost.toFixed(2)}</span>` : ""}
         <button class="icon-btn" data-fav title="Favorite" style="color:${c.fav ? "var(--amber)" : "var(--text3)"}"><svg viewBox="0 0 24 24"${c.fav ? ' fill="currentColor"' : ""}><path d="M12 4l2.4 5 5.6.6-4.2 3.8 1.2 5.6L12 16.2 7 19l1.2-5.6L4 9.6 9.6 9z"/></svg></button>
+        <button class="icon-btn" data-archive title="${c.archived ? "Unarchive" : "Archive"} chat" style="color:var(--text3)">${c.archived ? UNBOX : BOX}</button>
         <button class="icon-btn" data-delete title="Delete chat" style="color:var(--text3)"><svg viewBox="0 0 24 24"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12M10.5 11v5M13.5 11v5"/></svg></button>
       </div>
+      ${c.archived ? `<div class="archived-note">Archived ${ago(c.archived) === "now" ? "just now" : ago(c.archived) + " ago"}. Sending a message brings it back.</div>` : ""}
       <div class="stream" id="stream">${streamHTML()}</div>
       <div id="composer-wrap">${composerHTML(c)}</div>`;
   }
@@ -389,7 +407,7 @@
   function openWorkspaces() {
     haptic("light");
     openSheet(`<h3>Workspaces</h3><div class="group">` + S.workspaces.map((w) => {
-      const cs = chatsIn(w.id), live = cs.filter((c) => c.state === "working").length, need = S.asks.filter((q) => q.ws === w.id).length;
+      const cs = openIn(w.id), live = cs.filter((c) => c.state === "working").length, need = S.asks.filter((q) => q.ws === w.id).length;
       return `<button class="opt" data-ws="${w.id}"><span class="ws-swatch" style="background:${COLORS[w.color % COLORS.length]};width:12px;height:12px"></span>
         <div class="body"><div>${esc(w.name)}</div><div class="sub">${w.folder ? esc(w.folder) + " · " : ""}${live ? live + " working" : cs.length + (cs.length === 1 ? " chat" : " chats")}</div></div>
         ${need ? `<span class="badge amber">${need} need you</span>` : ""}${w.id === ws().id ? '<span class="check">✓</span>' : ""}</button>`;
@@ -500,6 +518,96 @@
       });
     });
   }
+  // Archive puts a chat away (its engine stops; everything stays). Delete is the destructive one.
+  async function archive(cid, stop) {
+    const c = S.chats.find((x) => x.id === cid); if (!c) return false;
+    if (busy(c) && !stop) { confirmArchiveBusy(cid); return false; }
+    try {
+      await guard(API.archive(cid, !!stop));
+      haptic("ok");
+      if (ui.chat === cid) back();
+      undoToast(`Archived “${c.title}”`, () => API.unarchive(cid));
+      return true;
+    } catch (_) { return false; }
+  }
+  async function unarchive(cid) {
+    try { await guard(API.unarchive(cid)); haptic("ok"); toast("Back in Recent"); } catch (_) {}
+  }
+  function confirmArchiveBusy(cid) {
+    const c = S.chats.find((x) => x.id === cid); if (!c) return;
+    haptic("warn");
+    openSheet(`<h3>Archive “${esc(c.title)}”?</h3>
+      <div class="field hint">It's still working; archiving stops it. The conversation stays, and you can pick it up again from Archived.</div>
+      <div class="sheet-actions"><button class="btn" data-close>Cancel</button><button class="btn primary" id="arc-go">Archive and stop</button></div>`, (sh) => {
+      sh.querySelector("[data-close]").addEventListener("click", closeSheet);
+      sh.querySelector("#arc-go").addEventListener("click", async (ev) => { ev.target.disabled = true; closeSheet(); await archive(cid, true); });
+    });
+  }
+
+  // A toast with Undo: stays a little longer than the plain one, and takes taps.
+  let undoT;
+  function undoToast(text, undo) {
+    const u = $("#undo");
+    u.innerHTML = `<span class="t">${esc(text)}</span><button>Undo</button>`;
+    u.classList.add("on");
+    clearTimeout(undoT); undoT = setTimeout(() => u.classList.remove("on"), 5000);
+    u.querySelector("button").addEventListener("click", async () => {
+      clearTimeout(undoT); u.classList.remove("on"); haptic("light");
+      try { await guard(undo()); } catch (_) {}
+    }, { once: true });
+  }
+
+  // Slide a row left: past a third of the way it archives (or unarchives) on release.
+  // Vertical drags still scroll the list; a slide never opens the chat.
+  let swiping = false;
+  const calm = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+  function wireSwipe(el) {
+    const row = el.querySelector(".row"), under = el.querySelector(".swipe-under"), cid = el.dataset.swipe;
+    let x0 = 0, y0 = 0, dx = 0, axis = null, armed = false, swallow = false;
+    const set = (x, anim) => {
+      row.style.transition = anim && !calm() ? "transform .28s cubic-bezier(.2,.8,.2,1)" : "none";
+      row.style.transform = x ? `translateX(${x}px)` : "";
+      under.style.opacity = x ? Math.min(1, -x / 60) : 0;
+    };
+    el.addEventListener("touchstart", (e) => {
+      if (e.touches.length !== 1) return;
+      x0 = e.touches[0].clientX; y0 = e.touches[0].clientY; dx = 0; axis = null; armed = false;
+    }, { passive: true });
+    el.addEventListener("touchmove", (e) => {
+      const t = e.touches[0], mx = t.clientX - x0, my = t.clientY - y0;
+      if (!axis) { if (Math.abs(mx) < 8 && Math.abs(my) < 8) return; axis = Math.abs(mx) > Math.abs(my) * 1.3 && mx < 0 ? "x" : "y"; if (axis === "x") swiping = true; }
+      if (axis !== "x") return;
+      e.preventDefault();
+      dx = Math.min(0, mx);
+      set(dx, false);
+      const past = -dx > el.offsetWidth * 0.33;
+      if (past !== armed) { armed = past; el.classList.toggle("armed", past); haptic("light"); }
+    }, { passive: false });
+    const end = async () => {
+      if (axis !== "x") return;
+      swallow = true; setTimeout(() => (swallow = false), 350);
+      const c = S.chats.find((x) => x.id === cid);
+      el.classList.remove("armed");
+      if (!armed || !c) { set(0, true); swiping = false; return; }
+      if (!c.archived && busy(c)) { set(0, true); swiping = false; return confirmArchiveBusy(cid); }
+      // Off to the left, the row folds away, then the list redraws without it.
+      set(-el.offsetWidth, true);
+      el.style.transition = calm() ? "none" : "height .22s cubic-bezier(.2,.8,.2,1) .12s, opacity .2s .12s";
+      el.style.height = el.offsetHeight + "px"; void el.offsetHeight;
+      el.style.height = "0px"; el.style.opacity = "0";
+      setTimeout(async () => {
+        swiping = false;
+        const ok = c.archived ? (await unarchive(cid), true) : await archive(cid);
+        if (!ok) { el.style.height = ""; el.style.opacity = ""; set(0, true); }
+        render(false);
+      }, calm() ? 0 : 300);
+    };
+    el.addEventListener("touchend", end);
+    el.addEventListener("touchcancel", () => { if (axis === "x") { set(0, true); swiping = false; el.classList.remove("armed"); } });
+    // The click that follows a slide isn't a tap on the row.
+    el.addEventListener("click", (e) => { if (swallow) { e.stopPropagation(); e.preventDefault(); } }, true);
+  }
+
   function confirmRemoveWS(id) {
     const w = S.workspaces.find((x) => x.id === id); if (!w) return;
     haptic("warn");
@@ -662,6 +770,20 @@
     each(root, "[data-fav]", (fav) => fav.addEventListener("click", () => { haptic("light"); guard(API.favorite(ui.chat)).catch(() => {}); }));
     each(root, "[data-removews]", (b) => b.addEventListener("click", () => confirmRemoveWS(b.dataset.removews)));
     each(root, "[data-delete]", (b) => b.addEventListener("click", () => confirmDelete(ui.chat)));
+    each(root, "[data-archive]", (b) => b.addEventListener("click", () => {
+      const c = S.chats.find((x) => x.id === ui.chat); if (!c) return;
+      c.archived ? unarchive(c.id) : archive(c.id);
+    }));
+    each(root, "[data-swipe]", wireSwipe);
+    each(root, "[data-archived]", (b) => b.addEventListener("click", () => { haptic("light"); ui.archivedOpen = !ui.archivedOpen; render(false); }));
+    each(root, "[data-archiveall]", (b) => b.addEventListener("click", async () => {
+      b.disabled = true;
+      try { const r = await guard(API.archiveFinished(ws().id)); haptic("ok"); toast(`Archived ${r.archived} chat${r.archived === 1 ? "" : "s"}`); } catch (_) { b.disabled = false; }
+    }));
+    each(root, "[data-keepall]", (b) => b.addEventListener("click", async () => {
+      haptic("light");
+      for (const c of openIn(ws().id).filter((x) => x.hint)) { try { await API.keep(c.id); } catch (_) {} }
+    }));
     each(root, "[data-stop]", (stop) => stop.addEventListener("click", () => { haptic("warn"); guard(API.stop(ui.chat)).then(() => toast("Stopping"), () => {}); }));
     const draftKey = () => "pw.draft." + ui.chat;
     const update = () => { const t = $("#msg"), sb = $("#send"); if (t && sb && ui.chat) sb.disabled = uploading(ui.chat) || (!t.value.trim() && !readyPaths(ui.chat).length); };
@@ -717,6 +839,12 @@
       const f = p.files[Number(Q.get("file") || 0)]; if (f) openSent(p.sent, f.i, f.kind, f.name);
     }).catch((e) => toast(e.message));
     if (Q.get("send")) setTimeout(() => API.send(ui.chat, Q.get("send")), 300);
+    // Screenshots of a row mid-slide (demo only): ?swipe=<chat id>
+    if (API.demo && Q.get("swipe")) setTimeout(() => {
+      const el = document.querySelector(`[data-swipe="${Q.get("swipe")}"]`); if (!el) return;
+      el.classList.add("armed"); el.querySelector(".row").style.transform = `translateX(${-Math.round(el.offsetWidth * 0.42)}px)`;
+      el.querySelector(".swipe-under").style.opacity = 1;
+    }, 50);
     // Screenshots of the tray (demo only): ?attach=<chat id or new>
     if (API.demo && Q.get("attach")) {
       const k = Q.get("attach"), dot = "data:image/svg+xml," + encodeURIComponent("<svg xmlns='http://www.w3.org/2000/svg' width='80' height='80'><rect width='80' height='80' fill='%235B9CFF'/><circle cx='28' cy='30' r='10' fill='white'/><path d='M0 70 L30 45 L50 60 L80 35 L80 80 L0 80Z' fill='%23ECEDEF'/></svg>").replace(/%25/g, "%");
@@ -742,6 +870,7 @@
     }
     if (!started) { render(false); boot(); return; }
     if ($("#sheet").classList.contains("on")) return; // don't yank a sheet you're using
+    if (swiping) return; // or a row under your finger
     keepDraft(() => render(false));
   });
 

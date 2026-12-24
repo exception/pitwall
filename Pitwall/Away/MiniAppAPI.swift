@@ -14,6 +14,8 @@ enum MiniAppAPI {
         var asks: [[String: Any]] = [], tiles: [[String: Any]] = []
         var engines: [String: Any] = [:]
         for kind in EngineKind.allCases { engines[kind.rawValue] = engineInfo(HarnessSessions.engineCatalog(kind)) }
+        ArchiveHints.shared.start()
+        let hints = ArchiveHints.shared.hints
 
         for b in store.boards {
             let folder: String = b.root.map { ($0 as NSString).abbreviatingWithTildeInPath } ?? ""
@@ -26,8 +28,9 @@ enum MiniAppAPI {
                                         "model": a.model ?? fallback]
                 agents.append(o)
             }
-            let recent = (h?.sessions ?? []).sorted { $0.lastActiveAt > $1.lastActiveAt }.prefix(80)
-            for r in recent {
+            // Open chats, then the most recently archived (the phone folds those away).
+            let recent = (h?.activeSessions ?? []).sorted { $0.lastActiveAt > $1.lastActiveAt }.prefix(80)
+            for r in Array(recent) + (h?.archivedSessions ?? []).prefix(30) {
                 guard let a = h?.agent(r.agentID) else { continue }
                 let live = HarnessSessions.shared.existing(r.id)
                 let e = live?.engine ?? HarnessSessions.engineCatalog(a.engine)
@@ -37,6 +40,8 @@ enum MiniAppAPI {
                 c["at"] = ms(r.lastActiveAt)
                 c["preview"] = r.preview ?? ""
                 c["fav"] = r.favorite == true
+                if let at = r.archivedAt { c["archived"] = ms(at) }
+                if let hint = hints[r.id] { c["hint"] = hint.reason; c["hintShort"] = hint.short }
                 c["model"] = model ?? ""
                 let defaultEffort: String? = e.models.first { $0.id == model }?.defaultEffort
                 let effort: String? = live?.chosenEffort ?? r.effort ?? a.effort ?? defaultEffort
@@ -248,6 +253,30 @@ enum MiniAppAPI {
             guard let c = Store.shared.findChat(id) else { throw Failure(message: "That chat is gone") }
             AppModel.deleteChat(id, boardID: c.board.id)
             return ["ok": true]
+        case "archive":
+            // Working chats only with stop: true (the phone asked first).
+            let id = try str("chat")
+            guard let c = Store.shared.findChat(id) else { throw Failure(message: "That chat is gone") }
+            if c.chat.isArchived { return ["ok": true] }
+            guard AppModel.archiveChat(id, boardID: c.board.id, stop: b["stop"] as? Bool == true) else {
+                throw Failure(message: "It's still working; archiving stops it")
+            }
+            return ["ok": true]
+        case "unarchive":
+            let id = try str("chat")
+            guard let c = Store.shared.findChat(id) else { throw Failure(message: "That chat is gone") }
+            AppModel.unarchiveChat(id, boardID: c.board.id)
+            return ["ok": true]
+        case "keep":
+            // "Not finished": stop suggesting it.
+            let id = try str("chat")
+            guard let c = Store.shared.findChat(id) else { throw Failure(message: "That chat is gone") }
+            AppModel.keepChat(id, boardID: c.board.id)
+            return ["ok": true]
+        case "archivefinished":
+            let ws = try str("ws")
+            guard Store.shared.board(ws) != nil else { throw Failure(message: "That workspace is gone") }
+            return ["archived": AppModel.archiveSuggested(boardID: ws)]
         case "favorite":
             let id = try str("chat")
             guard let c = Store.shared.findChat(id) else { throw Failure(message: "That chat is gone") }

@@ -217,7 +217,7 @@ extension AppModel {
             h.dropChatLinks(id)
             if h.selectedSessionID == id {
                 // The agent's next most recent chat, or nothing.
-                h.selectedSessionID = h.sessions(of: rec.agentID).first?.id
+                h.selectedSessionID = h.activeSessions(of: rec.agentID).first?.id
             }
             b.harness = h
         }
@@ -356,13 +356,20 @@ struct HarnessSidebar: View {
     @ObservedObject private var approvals = ApprovalCenter.shared
     @State private var addingAgent = false
     @State private var deleting: HarnessSessionRecord?
+    /// A working chat waiting for "Archive and Stop" to be confirmed.
+    @State private var archivingBusy: HarnessSessionRecord?
+    /// The row slid open to show its actions.
+    @State private var slidOpen: String?
+    @ObservedObject private var hints = ArchiveHints.shared
     @State private var pickingWorkspace = false
     @State private var hoverRow: String?
     @Namespace private var rows
 
     var body: some View {
         let h = model.harness
-        let needs = h.sessions.filter { $0.needsYou == true || $0.state == .waiting }
+        let active = h.activeSessions
+        let archived = h.archivedSessions
+        let needs = active.filter { $0.needsYou == true || $0.state == .waiting }
         let needIDs = Set(needs.map(\.id))
         let collapsed = Set(h.collapsed ?? [])
         // Wall agents each chat started, and the ones of those waiting on the user.
@@ -370,16 +377,17 @@ struct HarnessSidebar: View {
         let started = Dictionary(grouping: model.store.boards.flatMap(\.tiles).filter {
             $0.kind == .agent && $0.delegatedBy.map(chatIDs.contains) == true
         }, by: { $0.delegatedBy! })
-        let waitingTiles = h.sessions.flatMap { started[$0.id] ?? [] }.filter { $0.state == .waiting }
-        let favorites = h.sessions.filter { $0.favorite == true }.sorted { $0.lastActiveAt > $1.lastActiveAt }
+        let waitingTiles = active.flatMap { started[$0.id] ?? [] }.filter { $0.state == .waiting }
+        let favorites = active.filter { $0.favorite == true }.sorted { $0.lastActiveAt > $1.lastActiveAt }
         // Across agents, minus what's already listed above. With one agent its
         // own list is already the recent one.
         let recent = h.agents.count > 1
-            ? Array(h.sessions.filter { $0.favorite != true && !needIDs.contains($0.id) }
+            ? Array(active.filter { $0.favorite != true && !needIDs.contains($0.id) }
                 .sorted { $0.lastActiveAt > $1.lastActiveAt }.prefix(4))
             : []
         // Each chat shows once: Needs you, then Favorites, then Recent, then its agent.
         let above = needIDs.union(favorites.map(\.id)).union(recent.map(\.id))
+        let finished = active.filter { hints.hints[$0.id] != nil }
         VStack(alignment: .leading, spacing: 12) {
             Color.clear.frame(height: 30) // traffic lights and the mode switch
             workspaceMenu
@@ -411,6 +419,7 @@ struct HarnessSidebar: View {
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
+                    if finished.count >= 2 { finishedBanner(finished) }
                     if !needs.isEmpty || !waitingTiles.isEmpty {
                         header("Needs you", count: needs.count + waitingTiles.count)
                         ForEach(needs) { r in chat(r, agent: h.agent(r.agentID), avatar: true, started: started, collapsed: collapsed) }
@@ -471,11 +480,11 @@ struct HarnessSidebar: View {
                                 .onEnded { _ in withAnimation(Motion.when(.snappy)) { dragAgent = nil } }
                                 .exclusively(before: TapGesture().onEnded { model.editingAgentID = a.id }))
                             // A chat listed above (needs you, starred, recent) moves up there, and back.
-                            ForEach(h.sessions(of: a.id).filter { !above.contains($0.id) }) { r in
+                            ForEach(h.activeSessions(of: a.id).filter { !above.contains($0.id) }) { r in
                                 chat(r, agent: a, avatar: false, started: started, collapsed: collapsed)
                             }
-                            if h.sessions(of: a.id).isEmpty {
-                                Text("No chats yet").font(.system(size: 12)).foregroundStyle(.tertiary).padding(.horizontal, 38).padding(.vertical, 4)
+                            if h.activeSessions(of: a.id).isEmpty {
+                                Text(h.sessions(of: a.id).isEmpty ? "No chats yet" : "No open chats").font(.system(size: 12)).foregroundStyle(.tertiary).padding(.horizontal, 38).padding(.vertical, 4)
                             }
                         }
                         .background(GeometryReader { g in
@@ -488,20 +497,33 @@ struct HarnessSidebar: View {
                         .offset(y: lifted ? dragY - dragGrab - (agentFrames[a.id]?.minY ?? 0) : 0)
                         .zIndex(lifted ? 1 : 0)
                     } }
+                    if !archived.isEmpty {
+                        Spacer().frame(height: 10)
+                        // Folded until opened ("archived.open" is the unusual key: open, not folded).
+                        section("archived.open", "Archived", count: archived.count, collapsed: collapsed, inverted: true)
+                        if collapsed.contains("archived.open") {
+                            ForEach(archived) { r in archivedRow(r, agent: h.agent(r.agentID)) }
+                        }
+                    }
                 }
                 .coordinateSpace(name: "agents")
                 .onPreferenceChange(AgentFrames.self) { agentFrames = $0 }
             }
             Spacer(minLength: 0)
+            if let last = model.lastArchived { undoStrip(last) }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 12)
+        .onAppear { ArchiveHints.shared.start() }
         .animation(Motion.when(.spring(duration: 0.3, bounce: 0.12)), value: needIDs)
+        .animation(Motion.when(.spring(duration: 0.3, bounce: 0.12)), value: archived.map(\.id))
+        .animation(Motion.when(.snappy), value: model.lastArchived?.id)
         .animation(Motion.when(.snappy), value: collapsed)
         .animation(Motion.when(.spring(duration: 0.3, bounce: 0.12)), value: above)
         .frame(width: 264)
         .frame(maxHeight: .infinity, alignment: .top)
         .modifier(DeleteChatAlert(chat: $deleting, model: model))
+        .modifier(ArchiveBusyAlert(chat: $archivingBusy, model: model))
         .modifier(RemoveAgentAlert(model: model))
         .background(Color(ns: Theme.sidebarFill))
     }
@@ -603,8 +625,8 @@ struct HarnessSidebar: View {
     }
 
     /// A sidebar section's title; click it to fold the section away.
-    private func section(_ key: String, _ title: String, count: Int?, collapsed: Set<String>) -> some View {
-        let folded = collapsed.contains(key)
+    private func section(_ key: String, _ title: String, count: Int?, collapsed: Set<String>, inverted: Bool = false) -> some View {
+        let folded = collapsed.contains(key) != inverted
         return Button { model.toggleCollapsed(key) } label: {
             HStack(spacing: 5) {
                 Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
@@ -686,6 +708,7 @@ struct HarnessSidebar: View {
         let uses = r.state == .working ? live?.connectors ?? [] : []
         let forwarded = r.state == .waiting ? relay.forwarded[r.id] ?? [] : []
         let paired = model.harness.linkedChats(of: r.id)
+        let hint = hints.hints[r.id]
         return HStack(spacing: 6) {
             Button { model.selectSession(r.id) } label: {
                 HStack(spacing: 8) {
@@ -705,7 +728,17 @@ struct HarnessSidebar: View {
                     }
                     Spacer(minLength: 4)
                     if !hovered && !fav && children == 0 && uses.isEmpty && r.remoteChannel == nil && forwarded.isEmpty && paired.isEmpty {
-                        Text(r.lastActiveAt.elapsedShort).font(.system(size: 11)).foregroundStyle(.tertiary)
+                        if let hint {
+                            // Looks finished: a quiet note, the Archive button on hover.
+                            HStack(spacing: 3) {
+                                Image(systemName: "archivebox").font(.system(size: 9))
+                                Text(hint.short).font(.system(size: 11))
+                            }
+                            .foregroundStyle(.tertiary)
+                            .help("Looks finished: \(hint.reason). Archive it from here, or right-click › Not Finished.")
+                        } else {
+                            Text(r.lastActiveAt.elapsedShort).font(.system(size: 11)).foregroundStyle(.tertiary)
+                        }
                     }
                 }
                 .contentShape(Rectangle())
@@ -753,6 +786,17 @@ struct HarnessSidebar: View {
                 .buttonStyle(.plain)
                 .help(folded ? "Show the agents this chat started" : "Hide the agents this chat started")
             }
+            if hovered, let hint {
+                Button { archive(r) } label: {
+                    Text("Archive").font(.system(size: 10.5, weight: .medium))
+                        .padding(.horizontal, 6).padding(.vertical, 1.5)
+                        .background(Capsule().fill(Color.primary.opacity(0.08)))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Looks finished: \(hint.reason). Archive keeps it to reopen later.")
+                .transition(.opacity)
+            }
             if fav || hovered {
                 Button { model.toggleFavorite(r.id) } label: {
                     Image(systemName: fav ? "star.fill" : "star").font(.system(size: 11))
@@ -766,12 +810,17 @@ struct HarnessSidebar: View {
         .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(selected ? Color.primary.opacity(0.08) : .clear))
         .contentShape(Rectangle())
         .onHover { hoverRow = $0 ? r.id : (hoverRow == r.id ? nil : hoverRow) }
+        // Two fingers left: Archive (slide all the way to archive straight off), Delete.
+        .slideActions(id: r.id, open: $slidOpen, [
+            SwipeAction(id: "archive", title: "Archive", icon: "archivebox.fill", tint: Color(ns: Theme.blue)) { archive(r) },
+            SwipeAction(id: "delete", title: "Delete", icon: "trash.fill", tint: Color(ns: Theme.red)) { deleting = r },
+        ])
         .matchedGeometryEffect(id: r.id, in: rows)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(r.displayTitle), \(r.state.label)\(fav ? ", favorite" : "")\(paired.isEmpty ? "" : ", paired")\(children > 0 ? ", \(children) agents" : "")")
         .contextMenu {
             Button(fav ? "Remove from Favorites" : "Add to Favorites") { model.toggleFavorite(r.id) }
-            let others = model.harness.sessions.filter { $0.id != r.id }.sorted { $0.lastActiveAt > $1.lastActiveAt }
+            let others = model.harness.activeSessions.filter { $0.id != r.id }.sorted { $0.lastActiveAt > $1.lastActiveAt }
             if !others.isEmpty {
                 Menu("Pair with Chat") {
                     ForEach(others, id: \.id) { o in
@@ -783,7 +832,118 @@ struct HarnessSidebar: View {
                 .help("Mark chats that work together; their agents see it in list_links")
             }
             Divider()
+            Button("Archive Chat") { archive(r) }
+            if hint != nil { Button("Not Finished") { model.keepChat(r.id) } }
             Button("Delete Chat…", role: .destructive) { deleting = r }
+        }
+    }
+
+    /// Archives now, or asks first when that would stop work in progress.
+    private func archive(_ r: HarnessSessionRecord) {
+        withAnimation(Motion.when(.snappy)) {
+            if !model.archiveChat(r.id) { archivingBusy = r }
+        }
+    }
+
+    /// "N chats look finished": archive them all at once, or say they aren't.
+    private func finishedBanner(_ chats: [HarnessSessionRecord]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 7) {
+                Image(systemName: "archivebox").font(.system(size: 11)).foregroundStyle(.secondary)
+                Text("\(chats.count) chats look finished").font(.system(size: 12, weight: .medium))
+                Spacer(minLength: 4)
+                Button { withAnimation(Motion.when(.snappy)) { chats.forEach { model.keepChat($0.id) } } } label: {
+                    Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
+                }
+                .buttonStyle(.plain).foregroundStyle(.tertiary)
+                .help("They aren't finished: stop suggesting these")
+                .accessibilityLabel("Not finished")
+            }
+            HStack(spacing: 6) {
+                Text(Set(chats.compactMap { hints.hints[$0.id]?.short }).sorted().joined(separator: " · "))
+                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                Spacer(minLength: 4)
+                Button("Archive All") {
+                    withAnimation(Motion.when(.snappy)) { _ = AppModel.archiveSuggested(boardID: model.boardID) }
+                    model.lastArchived = nil
+                }
+                .buttonStyle(.action(.secondary))
+                .controlSize(.small)
+                .fixedSize()
+                .help(chats.map { "\($0.displayTitle): \(hints.hints[$0.id]?.reason ?? "")" }.joined(separator: "\n"))
+            }
+            .padding(.leading, 18)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.05)))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+        .padding(.bottom, 10)
+        .transition(.opacity.combined(with: .move(edge: .top)))
+    }
+
+    /// An archived chat: opens to read; Unarchive brings it back, Delete removes it.
+    private func archivedRow(_ r: HarnessSessionRecord, agent: HarnessAgent?) -> some View {
+        let hovered = hoverRow == r.id
+        let selected = model.harness.selectedSessionID == r.id
+        return HStack(spacing: 6) {
+            Button { model.selectSession(r.id) } label: {
+                HStack(spacing: 8) {
+                    AgentAvatar(agent: agent, size: 22).opacity(0.55)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(r.displayTitle).font(.system(size: 13, weight: selected ? .semibold : .regular)).lineLimit(1)
+                            .foregroundStyle(.secondary)
+                        Text([agent?.name, r.archivedLabel].compactMap { $0 }.joined(separator: " · "))
+                            .font(.system(size: 11)).foregroundStyle(.tertiary).lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if hovered {
+                Button { withAnimation(Motion.when(.snappy)) { model.unarchiveChat(r.id) } } label: {
+                    Image(systemName: "tray.and.arrow.up").font(.system(size: 11))
+                }
+                .buttonStyle(.plain).foregroundStyle(.secondary)
+                .help("Unarchive")
+            }
+        }
+        .padding(.leading, 8).padding(.trailing, 10).padding(.vertical, 4)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(selected ? Color.primary.opacity(0.08) : .clear))
+        .contentShape(Rectangle())
+        .onHover { hoverRow = $0 ? r.id : (hoverRow == r.id ? nil : hoverRow) }
+        .slideActions(id: r.id, open: $slidOpen, [
+            SwipeAction(id: "unarchive", title: "Unarchive", icon: "tray.and.arrow.up.fill", tint: Color(ns: Theme.blue)) {
+                withAnimation(Motion.when(.snappy)) { model.unarchiveChat(r.id) }
+            },
+            SwipeAction(id: "delete", title: "Delete", icon: "trash.fill", tint: Color(ns: Theme.red)) { deleting = r },
+        ])
+        .matchedGeometryEffect(id: r.id, in: rows)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(r.displayTitle), archived")
+        .contextMenu {
+            Button("Unarchive") { withAnimation(Motion.when(.snappy)) { model.unarchiveChat(r.id) } }
+            Button("Unarchive and Open") { withAnimation(Motion.when(.snappy)) { model.unarchiveChat(r.id, open: true) } }
+            Divider()
+            Button("Delete Chat…", role: .destructive) { deleting = r }
+        }
+    }
+
+    /// "Archived “…” · Undo", for a few seconds after archiving.
+    private func undoStrip(_ last: (id: String, title: String)) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "archivebox.fill").font(.system(size: 11)).foregroundStyle(.secondary)
+            Text("Archived “\(last.title)”").font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
+            Spacer(minLength: 4)
+            Button("Undo") { withAnimation(Motion.when(.snappy)) { model.unarchiveChat(last.id, open: true) } }
+                .buttonStyle(.plain).font(.system(size: 12, weight: .semibold)).foregroundStyle(Color(ns: Theme.blue))
+        }
+        .padding(.horizontal, 10).padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.07)))
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+        .task(id: last.id) {
+            try? await Task.sleep(for: .seconds(6))
+            if model.lastArchived?.id == last.id { withAnimation(Motion.when(.snappy)) { model.lastArchived = nil } }
         }
     }
 
@@ -883,6 +1043,43 @@ struct RemoveAgentAlert: ViewModifier {
             Text(chats.isEmpty ? "This can't be undone."
                  : "Its \(chats.count == 1 ? "chat is" : "\(chats.count) chats are") deleted too\(busy ? ", and work in progress stops" : ""). This can't be undone.")
         }
+    }
+}
+
+/// Archiving a chat that's working stops it: only once the user says so.
+struct ArchiveBusyAlert: ViewModifier {
+    @Binding var chat: HarnessSessionRecord?
+    let model: AppModel
+
+    func body(content: Content) -> some View {
+        content.alert("Archive “\(chat?.displayTitle ?? "chat")”?",
+                      isPresented: Binding(get: { chat != nil }, set: { if !$0 { chat = nil } }),
+                      presenting: chat) { r in
+            Button("Archive and Stop") { withAnimation(Motion.when(.snappy)) { _ = model.archiveChat(r.id, stop: true) } }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("It's still working. Archiving stops it; the conversation stays, and you can pick it up again from Archived.")
+        }
+    }
+}
+
+/// Over an archived chat: it's put away, and how to bring it back.
+struct ArchivedBanner: View {
+    @ObservedObject var model: AppModel
+    let record: HarnessSessionRecord
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "archivebox").foregroundStyle(.secondary)
+            Text("\(record.archivedLabel?.capitalizedFirst ?? "Archived"). Sending a message brings it back.")
+                .font(.system(size: 12)).foregroundStyle(.secondary)
+            Spacer()
+            Button("Unarchive") { withAnimation(Motion.when(.snappy)) { model.unarchiveChat(record.id) } }
+                .buttonStyle(.action(.secondary)).controlSize(.small)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 7)
+        .background(Color.primary.opacity(0.04))
+        .overlay(alignment: .bottom) { Divider().opacity(0.5) }
     }
 }
 
@@ -986,6 +1183,7 @@ struct ChatPane: View {
         VStack(spacing: 0) {
             header(record, agent)
             Divider().opacity(0.5)
+            if let record, record.isArchived { ArchivedBanner(model: model, record: record) }
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 14) {

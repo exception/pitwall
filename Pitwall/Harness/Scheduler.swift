@@ -139,7 +139,7 @@ final class Scheduler: ObservableObject {
     /// "Report to": the result goes to that agent's latest chat on the board.
     private func report(_ s: Schedule, chat: HarnessSessionRecord, board: Board) {
         guard let to = s.reportTo, let h = board.harness, h.agent(to) != nil else { return }
-        let target = h.sessions(of: to).first?.id ?? {
+        let target = h.activeSessions(of: to).first?.id ?? {
             let r = HarnessSessionRecord(agentID: to, cwd: board.root)
             Store.shared.update(board.id) { $0.harness?.sessions.append(r) }
             return r.id

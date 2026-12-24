@@ -510,6 +510,51 @@ PITWALL_FAKE_ARGV_LOG=$PWD/$OUT/argv.log exec python3 $PWD/scripts/fake-engine.p
   stop_app
 }
 
+scenario_archive() {
+  echo "archive: archived chats leave the lists and keep everything; finished ones are suggested; rows slide"
+  reset
+  local FAKE=$PWD/$OUT/fake-bin FIX=$PWD/Tests/Fixtures/harness A B C D
+  mkdir -p $FAKE
+  print -r -- "#!/bin/zsh
+exec python3 $PWD/scripts/fake-engine.py \"\$(cat $FAKE/claude.fixture)\" \"\$@\"" > $FAKE/claude
+  chmod +x $FAKE/claude
+  echo $FIX/claude/06_resume_after_restart.jsonl > $FAKE/claude.fixture
+  export PITWALL_CLAUDE_BIN=$FAKE/claude
+  start_app
+  $H ui mode harness >/dev/null; $H ui window 1100x720 >/dev/null
+  A=$($H ui chat "--agent claude Fix the flaky login test" | tr -d '"'); wait_chat done 20
+  B=$($H ui chat "--agent claude Bump Sparkle" | tr -d '"'); wait_chat done 20
+  C=$($H ui chat "--agent claude Review the zoom change" | tr -d '"'); wait_chat done 20
+  D=$($H ui chat "--agent claude License review" | tr -d '"'); wait_chat done 20
+  $H ui chatage $A 80 >/dev/null; $H ui chatage $B 100 >/dev/null; $H ui chatage $C 30 >/dev/null
+  local HINTS=$($H ui archivehints)
+  check "quiet for days: suggested ($HINTS)" '[[ $HINTS == *"$A Nothing happened for 3 days"* && $HINTS == *"$B Nothing happened for 4 days"* ]]'
+  check "a day quiet, or just finished: not suggested" '[[ $HINTS != *$C* && $HINTS != *$D* ]]'
+  $H ui keepchat $A >/dev/null
+  check "Not Finished stops suggesting it" '! $H ui archivehints | grep -q $A'
+  $H ui snapshot $PWD/$OUT/archive-hints.png >/dev/null
+  local SEL=$($H ui archive $D | tr -d '"')
+  check "archive: out of the list, the open chat moves on, transcript kept" '$H ui archived | grep -q $D && [[ $SEL != $D && -e $PITWALL_HOME/chats/$D.log ]]'
+  $H ui archived open >/dev/null
+  $H ui swipe $C -110 >/dev/null; sleep 0.8
+  $H ui snapshot $PWD/$OUT/archive-slide.png >/dev/null
+  check "a short slide only shows the actions" '! $H ui archived | grep -q $C'
+  $H ui swipe $C 200 >/dev/null; sleep 0.5
+  $H ui swipe $B -240 >/dev/null; sleep 0.8
+  check "a long slide archives" '$H ui archived | grep -q $B'
+  $H ui chat "--open $D" >/dev/null; sleep 1
+  $H ui snapshot $PWD/$OUT/archive-open.png >/dev/null
+  check "opening an archived chat keeps it archived" '$H ui archived | grep -q $D'
+  $H ui chat "--open $D Pick it back up" >/dev/null; sleep 2
+  check "a message brings it back" '! $H ui archived | grep -q $D && grep -q "Pick it back up" $PITWALL_HOME/chats/$D.log'
+  $H ui unarchive $B >/dev/null
+  check "unarchive" '! $H ui archived | grep -q $B'
+  $H ui deletechat $C >/dev/null; sleep 0.5
+  check "delete is still delete" '[[ ! -e $PITWALL_HOME/chats/$C.log ]]'
+  unset PITWALL_CLAUDE_BIN
+  stop_app
+}
+
 scenario_away() {
   echo "away: approvals go to a (fake) Telegram bot and are answered from the phone"
   reset
@@ -806,6 +851,22 @@ exec python3 $PWD/scripts/fake-engine.py \"\$(cat $FAKE/claude.fixture)\" \"\$@\
   api -X POST -H "Content-Type: application/json" -d "{\"chat\":\"$NEW2\"}" $U/api/delete >/dev/null
   sleep 1
   check "delete removes the chat, its transcript and files" '! api $U/api/state | grep -q "\"$NEW2\"" && [[ ! -e $PITWALL_HOME/chats/$NEW2.log && ! -e $ATT/$NEW2 ]]'
+  # Archive is not delete: out of the list, everything kept; a message brings it back.
+  post() { api -X POST -H "Content-Type: application/json" -d "$2" $U/api/$1; }
+  chatf() { api $U/api/state | python3 -c "import json,sys; c=next((c for c in json.load(sys.stdin)['chats'] if c['id']=='$1'), None); print('gone' if c is None else c.get('$2', ''))"; }
+  check "stranger can't archive" '[[ $(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Init-Data: $STRANGER" -d "{\"chat\":\"$NEW\"}" $U/api/archive) == 401 ]]'
+  local NST=$(chatf $NEW state)
+  if [[ $NST == working || $NST == waiting ]]; then
+    check "a busy chat isn't archived unless told to stop" 'post archive "{\"chat\":\"$NEW\"}" | grep -q "still working" && [[ -z $(chatf $NEW archived) ]]'
+  fi
+  post archive "{\"chat\":\"$NEW\",\"stop\":true}" >/dev/null; sleep 0.5
+  check "archive: listed as archived, transcript kept" '[[ -n $(chatf $NEW archived) && -e $PITWALL_HOME/chats/$NEW.log ]]'
+  post unarchive "{\"chat\":\"$NEW\"}" >/dev/null; sleep 0.3
+  check "unarchive: back in the list" '[[ -z $(chatf $NEW archived) ]]'
+  post archive "{\"chat\":\"$NEW\"}" >/dev/null; sleep 0.3
+  post send "{\"chat\":\"$NEW\",\"text\":\"back from the archive\"}" >/dev/null; sleep 2
+  check "a message to an archived chat unarchives it" '[[ -z $(chatf $NEW archived) ]] && grep -q "back from the archive" $PITWALL_HOME/chats/$NEW.log'
+  check "archive all finished answers" 'post archivefinished "{\"ws\":\"${WS% *}\"}" | grep -q "\"archived\""'
   local RB=$($H board new "Doomed" | tr -d '"[:space:]'); sleep 0.5
   $H tile new --title "Doomed sleeper" -- python3 -c 'import time; time.sleep(600)  # pw-doomed-ws' >/dev/null; sleep 1.5
   $H board switch "${WS%% *}" >/dev/null 2>&1; sleep 0.5
@@ -962,7 +1023,7 @@ scenario_remote() {
   stop_app
 }
 
-if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal harness away miniapp phone tabs mesh remote); fi
+if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal harness archive away miniapp phone tabs mesh remote); fi
 for s in $scenarios; do scenario_$s; done
 reset
 echo; [[ $FAILED == 0 ]] && echo "All UI scenarios passed. Screenshots: $OUT/" || { echo "Some UI scenarios FAILED. See $OUT/"; exit 1; }

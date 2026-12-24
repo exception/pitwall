@@ -34,7 +34,7 @@ extension AwayRelay {
     }
 
     private func recentChats() -> [(Board, HarnessSessionRecord)] {
-        Store.shared.boards.flatMap { b in (b.harness?.sessions ?? []).map { (b, $0) } }
+        Store.shared.boards.flatMap { b in (b.harness?.activeSessions ?? []).map { (b, $0) } }
             .sorted { ($0.1.state.priority, $1.1.lastActiveAt) < ($1.1.state.priority, $0.1.lastActiveAt) }
             .prefix(8).map { $0 }
     }
