@@ -80,15 +80,15 @@ enum Git {
         return (a, d)
     }
 
-    /// Creates `<repo>/.worktrees/<name>` on a new branch. Returns its path.
-    static func addWorktree(repo: String, name: String) -> Result<String, Error> {
+    /// Creates `<repo>/.worktrees/<name>` on a new branch (from `base`, else HEAD). Returns its path.
+    static func addWorktree(repo: String, name: String, base: String? = nil) -> Result<String, Error> {
         let safe = name.lowercased().replacingOccurrences(of: "[^a-z0-9._/-]+", with: "-", options: .regularExpression)
             .trimmingCharacters(in: CharacterSet(charactersIn: "-/"))
         let dirName = safe.replacingOccurrences(of: "/", with: "-")
         let path = (repo as NSString).appendingPathComponent(".worktrees/\(dirName)")
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        p.arguments = ["-C", repo, "worktree", "add", "-b", safe, path]
+        p.arguments = ["-C", repo, "worktree", "add", "-b", safe, path] + (base.map { [$0] } ?? [])
         let err = Pipe()
         p.standardError = err
         p.standardOutput = FileHandle.nullDevice

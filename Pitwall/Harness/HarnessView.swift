@@ -1225,6 +1225,7 @@ struct ChatPane: View {
                     .buttonStyle(.plain).help("Attach files, images or videos (or paste or drop them)")
                     .accessibilityLabel("Attach")
                     loadoutMenu(r, a).layoutPriority(1)
+                    EnvironmentPill(session: session, root: model.board.root)
                     Spacer()
                     if shell {
                         Text("⏎ run in \(((r?.cwd ?? "~") as NSString).lastPathComponent) · output goes to \(a?.name ?? "the agent")")

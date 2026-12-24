@@ -35,10 +35,17 @@ struct SidebarView: View {
             }
             OtherMacsSection()
             Divider().padding(.horizontal, 8)
-            Text("In this workspace")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 10)
+            HStack {
+                Text("IN THIS WORKSPACE")
+                    .font(.system(size: 10.5, weight: .semibold)).kerning(0.6)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if !model.sortedTiles.isEmpty {
+                    Text("\(model.sortedTiles.count)").font(.system(size: 11).monospacedDigit()).foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, -6)
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(model.sortedTiles) { t in
@@ -54,6 +61,7 @@ struct SidebarView: View {
                     }
                 }
             }
+            .modifier(NoScrollEdge())
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 10)
@@ -76,6 +84,17 @@ struct SidebarView: View {
         alert.addButton(withTitle: "Cancel")
         if alert.runModal() == .alertFirstButtonReturn, !field.stringValue.isEmpty {
             model.store.update(b.id) { $0.name = field.stringValue }
+        }
+    }
+}
+
+/// The sidebar is flat: no scroll-edge hairline under the first row (macOS 26).
+struct NoScrollEdge: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content.scrollEdgeEffectHidden(true, for: .all)
+        } else {
+            content
         }
     }
 }
@@ -170,26 +189,25 @@ struct TileRow: View {
     let action: () -> Void
     @State private var hover = false
 
+    /// Agents and terminals carry a live state; files and pages don't.
+    private var live: Bool { [.agent, .terminal, .remote, .run, .logs].contains(tile.kind) }
+
     var body: some View {
         HStack(spacing: 4) {
             Button(action: action) {
-                HStack(spacing: 10) {
-                    Circle().fill(Color(ns: Theme.color(for: tile.state))).frame(width: 8, height: 8)
+                HStack(spacing: 9) {
+                    leading.frame(width: 16, height: 16)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(tile.displayName).lineLimit(1)
-                        if tile.state == .waiting, let m = tile.statusMessage {
-                            Text(m).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
-                        } else if tile.worktreePath != nil {
-                            Label(tile.branch ?? "worktree", systemImage: "arrow.triangle.branch")
-                                .labelStyle(.titleAndIcon)
-                                .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                        Text(tile.displayName).lineLimit(1).truncationMode(.middle)
+                        if let sub = subtitle {
+                            sub.font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                         }
                     }
                     Spacer(minLength: 4)
-                    if tile.state != .idle {
-                        Text(tile.stateSince.elapsedShort)
+                    if let since = elapsed {
+                        Text(since)
                             .font(.system(size: 11).monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.tertiary)
                     }
                 }
                 .contentShape(Rectangle())
@@ -199,10 +217,66 @@ struct TileRow: View {
                 WorktreeButton(path: wt, visible: hover || focused)
             }
         }
-        .padding(.horizontal, 10).padding(.vertical, 6)
+        .padding(.horizontal, 8).padding(.vertical, 5)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .fill(tile.state == .waiting ? Color(ns: Theme.amber).opacity(0.14) : (focused ? Color.primary.opacity(0.06) : .clear)))
+            .fill(tile.state == .waiting ? Color(ns: Theme.amber).opacity(0.14)
+                  : focused ? Color.primary.opacity(0.07) : hover ? Color.primary.opacity(0.04) : .clear))
         .onHover { hover = $0 }
+        .help(help)
+    }
+
+    /// A state dot for things that run, a kind icon for everything else.
+    @ViewBuilder private var leading: some View {
+        if live {
+            Circle().fill(Color(ns: Theme.color(for: tile.state))).frame(width: 8, height: 8)
+        } else {
+            Image(systemName: Self.icon(tile.kind, target: tile.target))
+                .font(.system(size: 11.5)).foregroundStyle(.secondary)
+        }
+    }
+
+    private var subtitle: Text? {
+        if tile.state == .waiting, let m = tile.statusMessage { return Text(m) }
+        guard tile.worktreePath != nil else { return nil }
+        let b = tile.branch ?? ""
+        // A worktree on a detached HEAD reports a commit, not a branch.
+        if b.isEmpty { return Text(Image(systemName: "arrow.triangle.branch")) + Text(" worktree") }
+        if Self.looksLikeCommit(b) {
+            return Text(Image(systemName: "smallcircle.filled.circle")) + Text(" detached at ") + Text(b.prefix(7)).monospaced()
+        }
+        return Text(Image(systemName: "arrow.triangle.branch")) + Text(" " + b)
+    }
+
+    /// How long it's been in its state, while that still means something.
+    private var elapsed: String? {
+        guard live, tile.state != .idle else { return nil }
+        if tile.state == .done, Date().timeIntervalSince(tile.stateSince) > 12 * 3600 { return nil }
+        return tile.stateSince.elapsedShort
+    }
+
+    private var help: String {
+        var parts = [tile.displayName]
+        if let t = tile.target, !live { parts.append((t as NSString).abbreviatingWithTildeInPath) }
+        if let wt = tile.worktreePath { parts.append((wt as NSString).abbreviatingWithTildeInPath) }
+        return parts.joined(separator: "\n")
+    }
+
+    static func looksLikeCommit(_ s: String) -> Bool {
+        (7...40).contains(s.count) && s.allSatisfy { $0.isHexDigit && !$0.isUppercase }
+    }
+
+    static func icon(_ kind: TileKind, target: String?) -> String {
+        switch kind {
+        case .image: return "photo"
+        case .browser: return "globe"
+        case .diff, .compare: return "plus.forwardslash.minus"
+        case .pr: return "arrow.triangle.pull"
+        case .note:
+            let ext = ((target ?? "") as NSString).pathExtension.lowercased()
+            return ["html", "htm"].contains(ext) ? "doc.richtext" : "doc.text"
+        case .code: return "chevron.left.forwardslash.chevron.right"
+        default: return "doc"
+        }
     }
 }
 

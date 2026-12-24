@@ -46,6 +46,8 @@ struct EffortMeter: View {
 }
 
 /// Model and effort, together: the "how smart, how hard" choice.
+/// Models on the left (search, favourites, ⌘1–9), reasoning on the right,
+/// speed along the bottom.
 struct ModelPicker: View {
     let engine: ChatEngine
     let model: String?
@@ -59,203 +61,316 @@ struct ModelPicker: View {
     var speed: String? = nil
     var setSpeed: ((String) -> Void)? = nil
     let close: () -> Void
+    @State private var query = ""
     @State private var showOlder = false
+    /// Keyboard highlight in the model list (↑/↓, ⏎).
+    @State private var cursor: String?
+    @State private var hovered: String?
+    @FocusState private var searching: Bool
+    @AppStorage("favoriteModels", store: UserDefaults.pitwall) private var favoritesRaw = ""
     @ObservedObject private var codex = CodexModels.shared
 
-    var body: some View {
-        let current = engine.models.first { $0.id == model }
+    static let width: CGFloat = 560
+
+    private var favorites: [String] { favoritesRaw.split(separator: ",").map(String.init) }
+
+    private func toggleFavorite(_ id: String) {
+        var f = favorites
+        if let i = f.firstIndex(of: id) { f.remove(at: i) } else { f.append(id) }
+        favoritesRaw = f.joined(separator: ",")
+    }
+
+    private var current: ModelOption? {
+        engine.models.first { $0.id == model }
             ?? engine.models.first { m in resolved.map { $0.contains(m.id) || m.id == $0 } ?? false }
             ?? engine.models.first { $0.isDefault }
-        let efforts = engine.efforts(for: current?.id)
-        let effortID = effort ?? current?.defaultEffort
-        let main = engine.models.filter { !$0.isOlder }
-        let older = engine.models.filter(\.isOlder)
-        VStack(alignment: .leading, spacing: 0) {
-            section("Model")
-            VStack(spacing: 2) {
-                ForEach(main) { m in row(m, selected: m.id == current?.id) }
-                if !older.isEmpty {
-                    Button { withAnimation(.easeOut(duration: 0.15)) { showOlder.toggle() } } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: showOlder ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold))
-                            Text("More models").font(.system(size: 12))
-                            Text("\(older.count)").font(.system(size: 11)).foregroundStyle(.tertiary)
-                            Spacer()
+    }
+
+    /// Favourites first, then the rest in the engine's order; older ones only when asked or searched.
+    private var visible: [ModelOption] {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        let all = engine.models.filter { m in
+            q.isEmpty || m.label.localizedCaseInsensitiveContains(q) || m.id.localizedCaseInsensitiveContains(q)
+                || m.detail.localizedCaseInsensitiveContains(q)
+        }
+        let fav = favorites
+        let pinned = all.filter { fav.contains($0.id) }.sorted { (fav.firstIndex(of: $0.id) ?? 0) < (fav.firstIndex(of: $1.id) ?? 0) }
+        let rest = all.filter { !fav.contains($0.id) && (!$0.isOlder || showOlder || !q.isEmpty) }
+        return pinned + rest
+    }
+
+    var body: some View {
+        let current = current
+        let list = visible
+        let olderHidden = query.isEmpty && !showOlder ? engine.models.filter { $0.isOlder && !favorites.contains($0.id) }.count : 0
+        VStack(spacing: 0) {
+            HStack(alignment: .top, spacing: 0) {
+                modelColumn(list, current: current, olderHidden: olderHidden)
+                    .frame(maxWidth: .infinity)
+                Divider()
+                reasoningColumn(current)
+                    .frame(width: 206)
+            }
+            .frame(height: height(list.count + (olderHidden > 0 ? 1 : 0), efforts: engine.efforts(for: current?.id).count))
+            Divider()
+            footer(current)
+        }
+        .frame(width: Self.width)
+        .onAppear {
+            if engine.kind == .codex { CodexModels.shared.refresh() }
+            cursor = current?.id
+            searching = true
+        }
+    }
+
+    /// Tall enough for both columns without scrolling, up to a point.
+    private func height(_ rows: Int, efforts: Int) -> CGFloat {
+        let models = 44 + CGFloat(max(rows, 1)) * 33 + 16
+        let reasoning = 44 + CGFloat(efforts) * 31 + 16 + 44
+        return min(380, max(220, models, reasoning))
+    }
+
+    // MARK: Models
+
+    private func modelColumn(_ list: [ModelOption], current: ModelOption?, olderHidden: Int) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 7) {
+                Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(.tertiary)
+                TextField("Search \(engine.kind == .claude ? "Claude" : "Codex") models…", text: $query)
+                    .textFieldStyle(.plain).font(.system(size: 13))
+                    .focused($searching)
+                    .onChange(of: query) { _, _ in cursor = visible.first?.id }
+                    .onKeyPress(keys: [.upArrow, .downArrow], phases: .down) { press in
+                        let ids = visible.map(\.id)
+                        guard !ids.isEmpty else { return .ignored }
+                        let i = cursor.flatMap { ids.firstIndex(of: $0) } ?? -1
+                        let next = press.key == .downArrow ? min(ids.count - 1, i + 1) : max(0, i - 1)
+                        cursor = ids[next]
+                        return .handled
+                    }
+                    .onKeyPress(.return) {
+                        guard let id = cursor ?? visible.first?.id else { return .ignored }
+                        pick(id)
+                        return .handled
+                    }
+                    .onKeyPress(.escape) { close(); return .handled }
+                    .accessibilityLabel("Search models")
+            }
+            .padding(.horizontal, 12).frame(height: 38)
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(searching ? Color(ns: Theme.blue).opacity(0.8) : Color.primary.opacity(0.08))
+                    .frame(height: searching ? 1.5 : 1)
+            }
+            .padding(.horizontal, 8).padding(.top, 6)
+            ScrollViewReader { proxy in
+                FitOrScroll {
+                    VStack(spacing: 1) {
+                        ForEach(Array(list.enumerated()), id: \.element.id) { i, m in
+                            modelRow(m, index: i, selected: m.id == current?.id).id(m.id)
                         }
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 10).padding(.vertical, 6)
-                        .contentShape(Rectangle())
+                        if list.isEmpty {
+                            Text("No models match “\(query)”").font(.system(size: 12)).foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity).padding(.vertical, 24)
+                        }
+                        if olderHidden > 0 {
+                            Button { withAnimation(Motion.when(.easeOut(duration: 0.15))) { showOlder = true } } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                                    Text("More models").font(.system(size: 12))
+                                    Text("\(olderHidden)").font(.system(size: 11)).foregroundStyle(.tertiary)
+                                    Spacer()
+                                }
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 10).padding(.vertical, 7)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
-                    .buttonStyle(.plain)
-                    if showOlder { ForEach(older) { m in row(m, selected: m.id == current?.id) } }
+                    .padding(8)
+                }
+                .onChange(of: cursor) { _, id in
+                    guard let id else { return }
+                    withAnimation(Motion.when(.easeOut(duration: 0.12))) { proxy.scrollTo(id) }
                 }
             }
-            .padding(.horizontal, 6)
-            Divider().padding(.vertical, 8)
-            section("Effort")
-            VStack(alignment: .leading, spacing: 8) {
-                options(efforts, selected: effortID, set: setEffort)
-                Text(efforts.first { $0.id == effortID }?.detail ?? "The model's default amount of reasoning.")
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                if busy {
-                    Text("Changes apply from your next message.").font(.system(size: 11)).foregroundStyle(.tertiary)
-                }
-            }
-            .padding(.horizontal, 16).padding(.bottom, 14)
-            if let speeds = current?.speeds, let setSpeed {
-                Divider().padding(.bottom, 8)
-                section("Speed")
-                let all = [EngineOption(id: "default", label: "Standard", detail: "Normal speed and usage")] + speeds
-                let on = speed ?? "default"
-                VStack(alignment: .leading, spacing: 8) {
-                    options(all, selected: on, set: setSpeed)
-                    Text(all.first { $0.id == on }?.detail ?? "").font(.system(size: 11)).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.horizontal, 16).padding(.bottom, 14)
-            }
-        }
-        .padding(.top, 12)
-        .frame(width: 340)
-        .onAppear { if engine.kind == .codex { CodexModels.shared.refresh() } }
-    }
-
-    // Reserve room for the widest selected label in every equal-width segment.
-    static func fits(_ choices: [EngineOption], width: CGFloat) -> Bool {
-        let font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-        let widest = choices.map { ceil(($0.label as NSString).size(withAttributes: [.font: font]).width) }.max() ?? 0
-        return CGFloat(choices.count) * (widest + 14) + 2 <= width
-    }
-
-    @ViewBuilder private func options(_ choices: [EngineOption], selected: String?, set: @escaping (String) -> Void) -> some View {
-        if Self.fits(choices, width: 340 - 32) {
-            segmented(choices, selected: selected, set: set)
-        } else {
-            OptionMenu(choices: choices, selected: selected, set: set)
         }
     }
 
-    private struct OptionMenu: View {
-        let choices: [EngineOption]
-        let selected: String?
-        let set: (String) -> Void
-        @State private var open = false
-
-        var body: some View {
-            let label = choices.first { $0.id == selected }?.label ?? "Default"
-            Button { open.toggle() } label: {
-                HStack(spacing: 6) {
-                    if selected == "persistent" {
-                        Image(systemName: "infinity").foregroundStyle(Color.persistentEffort)
+    private func modelRow(_ m: ModelOption, index: Int, selected: Bool) -> some View {
+        let fav = favorites.contains(m.id)
+        let lit = cursor == m.id || hovered == m.id
+        return HStack(spacing: 8) {
+            Button { pick(m.id) } label: {
+                HStack(spacing: 8) {
+                    Text(m.label).font(.system(size: 13, weight: selected ? .semibold : .regular)).lineLimit(1)
+                    if selected {
+                        Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Color(ns: Theme.blue))
                     }
-                    Text(label)
-                        .font(.system(size: 12, weight: .medium))
-                    Spacer()
-                    Image(systemName: "chevron.up.chevron.down").font(.system(size: 10)).foregroundStyle(.secondary)
+                    if m.isDefault {
+                        Text("Default").font(.system(size: 9, weight: .semibold))
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(Capsule().fill(Color.primary.opacity(0.08)))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    if let p = m.price {
+                        (Text(String(repeating: "$", count: p)).foregroundColor(.secondary)
+                         + Text(String(repeating: "$", count: max(0, 3 - p))).foregroundColor(Color.secondary.opacity(0.35)))
+                            .font(.system(size: 11, weight: .medium, design: .rounded))
+                            .help(["", "Cheapest", "Mid-priced", "Most expensive"][min(3, max(0, p))])
+                    }
                 }
-                .padding(.horizontal, 10).frame(maxWidth: .infinity, minHeight: 28)
-                .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.07)))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(label)
-            .popover(isPresented: $open) {
-                ScrollView {
-                    VStack(spacing: 2) {
-                        ForEach(choices) { choice in
-                            let on = choice.id == selected
-                            Button {
-                                open = false
-                                set(choice.id)
-                            } label: {
-                                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                    Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
-                                        .opacity(on ? 1 : 0).frame(width: 14)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(choice.label).font(.system(size: 12, weight: .semibold))
-                                        if !choice.detail.isEmpty {
-                                            Text(choice.detail).font(.system(size: 11)).foregroundStyle(.secondary)
-                                                .fixedSize(horizontal: false, vertical: true)
-                                        }
-                                    }
-                                    Spacer(minLength: 0)
-                                }
-                                .padding(8).background(HoverFill(selected: on)).contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityAddTraits(on ? .isSelected : [])
-                        }
-                    }
-                    .padding(6)
-                }
-                .scrollBounceBehavior(.basedOnSize)
-                .frame(width: 308, height: min(360, CGFloat(choices.count) * 52 + 12))
+            .modifier(NumberKey(index: index))
+            Button { toggleFavorite(m.id) } label: {
+                Image(systemName: fav ? "star.fill" : "star").font(.system(size: 11))
+                    .foregroundStyle(fav ? Color(ns: Theme.amber) : Color.secondary)
+                    .frame(width: 18, height: 18).contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .opacity(fav || lit ? 1 : 0)
+            .help(fav ? "Remove from favourites" : "Add to favourites (shown first)")
+            .accessibilityLabel(fav ? "Unfavourite \(m.label)" : "Favourite \(m.label)")
+            Text(index < 9 ? "⌘\(index + 1)" : "").font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                .foregroundStyle(.tertiary)
+                .frame(width: 26, height: 18)
+                .background(RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(index < 9 ? 0.06 : 0)))
         }
-    }
-
-    private func segmented(_ options: [EngineOption], selected: String?, set: @escaping (String) -> Void) -> some View {
-        HStack(spacing: 2) {
-            ForEach(options) { o in
-                let on = o.id == selected
-                Button { set(o.id) } label: {
-                    Text(o.label).font(.system(size: 11, weight: on ? .semibold : .regular))
-                        .frame(maxWidth: .infinity).frame(height: 24)
-                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(on ? Color(ns: Theme.blue).opacity(0.9) : Color.clear))
-                        .foregroundStyle(on ? Color.white : Color.primary.opacity(0.8))
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(on ? .isSelected : [])
-            }
-        }
-        .padding(2)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.06)))
-    }
-
-    private func section(_ t: String) -> some View {
-        Text(t.uppercased()).font(.system(size: 10, weight: .semibold)).tracking(0.6).foregroundStyle(.tertiary)
-            .padding(.horizontal, 16).padding(.bottom, 6)
-    }
-
-    private func row(_ m: ModelOption, selected: Bool) -> some View {
-        Button { setModel(m.id); close() } label: {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: "checkmark").font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(Color(ns: Theme.blue)).opacity(selected ? 1 : 0)
-                    .frame(width: 12).padding(.top, 2)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(m.label).font(.system(size: 13, weight: .semibold))
-                        if m.isDefault {
-                            Text("Default").font(.system(size: 9, weight: .semibold))
-                                .padding(.horizontal, 5).padding(.vertical, 1)
-                                .background(Capsule().fill(Color.primary.opacity(0.08)))
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 4)
-                        if let p = m.price {
-                            (Text(String(repeating: "$", count: p)).foregroundColor(.secondary)
-                             + Text(String(repeating: "$", count: 3 - p)).foregroundColor(Color.secondary.opacity(0.35)))
-                                .font(.system(size: 11, weight: .medium, design: .rounded))
-                                .help(["", "Cheapest", "Mid-priced", "Most expensive"][p])
-                        }
-                    }
-                    if !m.detail.isEmpty {
-                        Text(m.detail).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-            .padding(.horizontal, 10).padding(.vertical, 7)
-            .background(HoverFill(selected: selected))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
+        .padding(.leading, 10).padding(.trailing, 6).frame(height: 32)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .fill(Color.primary.opacity(lit ? 0.08 : selected ? 0.05 : 0)))
+        .onHover { hovered = $0 ? m.id : (hovered == m.id ? nil : hovered) }
+        .help(m.detail)
+        .accessibilityElement(children: .combine)
         .accessibilityLabel("\(m.label). \(m.detail)")
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    /// ⌘1–⌘9 pick the first nine rows.
+    private struct NumberKey: ViewModifier {
+        let index: Int
+        func body(content: Content) -> some View {
+            if index < 9 {
+                content.keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
+            } else {
+                content
+            }
+        }
+    }
+
+    private func pick(_ id: String) {
+        setModel(id)
+        close()
+    }
+
+    // MARK: Reasoning
+
+    private func reasoningColumn(_ current: ModelOption?) -> some View {
+        let efforts = engine.efforts(for: current?.id)
+        let effortID = effort ?? current?.defaultEffort
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Reasoning").font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary)
+                Spacer()
+                Text(current?.label ?? "").font(.system(size: 11)).foregroundStyle(.tertiary).lineLimit(1)
+            }
+            .padding(.horizontal, 14).frame(height: 38)
+            .overlay(alignment: .bottom) { Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 1) }
+            .padding(.horizontal, 4).padding(.top, 6)
+            FitOrScroll {
+                VStack(spacing: 1) {
+                    ForEach(efforts) { e in
+                        let on = e.id == effortID
+                        Button { setEffort(e.id) } label: {
+                            HStack(spacing: 6) {
+                                if e.id == "persistent" {
+                                    Image(systemName: "infinity").font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(Color.persistentEffort)
+                                }
+                                Text(e.label).font(.system(size: 13, weight: on ? .semibold : .regular))
+                                    .foregroundStyle(e.id == "persistent" && on ? Color.persistentEffort : Color.primary)
+                                Spacer(minLength: 4)
+                                if e.id == current?.defaultEffort && !on {
+                                    Text("Default").font(.system(size: 11)).foregroundStyle(.tertiary)
+                                }
+                                if on {
+                                    Image(systemName: "checkmark").font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(Color(ns: Theme.blue))
+                                }
+                            }
+                            .padding(.horizontal, 10).frame(height: 30)
+                            .background(HoverFill(selected: on))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(e.detail)
+                        .accessibilityLabel("\(e.label). \(e.detail)")
+                        .accessibilityAddTraits(on ? .isSelected : [])
+                    }
+                }
+                .padding(8)
+            }
+            Spacer(minLength: 0)
+            Text(efforts.first { $0.id == effortID }?.detail ?? "The model's default amount of reasoning.")
+                .font(.system(size: 11)).foregroundStyle(.secondary)
+                .lineLimit(3).fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 14).padding(.bottom, 10)
+        }
+    }
+
+    // MARK: Footer
+
+    private func footer(_ current: ModelOption?) -> some View {
+        HStack(spacing: 10) {
+            if let speeds = current?.speeds, let setSpeed {
+                let all = [EngineOption(id: "default", label: "Standard", detail: "Normal speed and usage")] + speeds
+                let on = speed ?? "default"
+                HStack(spacing: 2) {
+                    ForEach(all) { o in
+                        let sel = o.id == on
+                        Button { setSpeed(o.id) } label: {
+                            HStack(spacing: 4) {
+                                if o.id != "default" { Image(systemName: "bolt.fill").font(.system(size: 10)) }
+                                Text(o.label).font(.system(size: 12, weight: sel ? .semibold : .regular))
+                            }
+                            .padding(.horizontal, 10).frame(height: 24)
+                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(sel ? Color.primary.opacity(0.12) : .clear))
+                            .foregroundStyle(sel ? Color.primary : Color.secondary)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(o.detail)
+                        .accessibilityAddTraits(sel ? .isSelected : [])
+                    }
+                }
+                .padding(2)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.05)))
+            }
+            let shown = engine.models.first { $0.id == (hovered ?? cursor) } ?? current
+            Text(shown?.detail ?? "Using \(engine.kind.label)'s default model. Pick one to keep it.").font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if busy {
+                Text("Applies from your next message").font(.system(size: 11)).foregroundStyle(.tertiary).fixedSize()
+            }
+        }
+        .padding(.horizontal, 12).frame(minHeight: 44)
+    }
+}
+
+/// Content as is when it fits, in a scroll view when it doesn't (and so
+/// offscreen renders, which can't draw scroll views, show it when it fits).
+struct FitOrScroll<Content: View>: View {
+    @ViewBuilder var content: () -> Content
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            content().fixedSize(horizontal: false, vertical: true)
+            ScrollView { content() }.scrollBounceBehavior(.basedOnSize)
+        }
+        .frame(maxHeight: .infinity, alignment: .top)
     }
 }
 

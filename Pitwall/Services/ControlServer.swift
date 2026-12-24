@@ -835,13 +835,19 @@ final class ControlServer {
                 guard parts.count == 2, let s = model.selectedSession else { return fail("ui render model|perms|addagent <path>") }
                 let r = s.record, a = s.agent
                 let view: AnyView
-                switch parts[0] {
+                // "model:<id>:<effort>" draws it with that pick.
+                let pick = parts[0].split(separator: ":").map(String.init)
+                switch pick[0] {
                 case "model":
-                    view = AnyView(ModelPicker(engine: s.engine, model: r?.model ?? a?.model, effort: r?.effort ?? a?.effort,
-                                               resolved: s.model, busy: false, setModel: { _ in }, setEffort: { _ in }, close: {}))
+                    view = AnyView(ModelPicker(engine: s.engine, model: pick.count > 1 ? pick[1] : r?.model ?? a?.model,
+                                               effort: pick.count > 2 ? pick[2] : r?.effort ?? a?.effort,
+                                               resolved: s.model, busy: pick.count > 2, setModel: { _ in }, setEffort: { _ in },
+                                               speed: nil, setSpeed: pick.count > 1 ? { _ in } : nil, close: {}))
                 case "agent":
                     guard let aid = a?.id else { return fail("no agent") }
                     view = AnyView(AgentPanel(model: model, agentID: aid))
+                case "env":
+                    view = AnyView(EnvironmentCard(session: s, root: model.board.root, close: {}))
                 case "perms":
                     view = AnyView(PermissionPicker(engine: s.engine, mode: r?.permissionMode ?? a?.permissionMode ?? s.engine.permissionModes[0].id,
                                                     set: { _ in }, close: {}))

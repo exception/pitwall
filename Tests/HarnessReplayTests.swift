@@ -346,10 +346,12 @@ extension HarnessReplayTests {
     }
 
     @MainActor func testLongEffortPickerAndTimer() {
-        let choices = ["Low", "Medium", "High", "Extra high", "Max", "Ultra", "Persistent"]
-            .map { EngineOption(id: $0, label: $0, detail: "") }
-        XCTAssertFalse(ModelPicker.fits(choices, width: 308))
-        XCTAssertTrue(ModelPicker.fits(Array(choices.prefix(3)), width: 308))
+        // Efforts are a vertical list now (any count fits); the sidebar and environment helpers:
+        XCTAssertTrue(TileRow.looksLikeCommit("e48df67"))
+        XCTAssertFalse(TileRow.looksLikeCommit("feature/sidebar"))
+        XCTAssertFalse(TileRow.looksLikeCommit("main"))
+        XCTAssertEqual(EnvironmentCard.baseLabel("origin/main"), "main (remote)")
+        XCTAssertEqual(EnvironmentCard.baseLabel("main"), "main")
         XCTAssertEqual(ChatPane.prettyModel("gpt-6.3-astra"), "GPT-6.3 Astra")
         XCTAssertEqual(ElapsedText.format(39200), "10h 53m 20s")
     }
