@@ -864,8 +864,7 @@ struct HarnessSidebar: View {
                     .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                 Spacer(minLength: 4)
                 Button("Archive All") {
-                    withAnimation(Motion.when(.snappy)) { _ = AppModel.archiveSuggested(boardID: model.boardID) }
-                    model.lastArchived = nil
+                    withAnimation(Motion.when(.snappy)) { model.archiveAllSuggested() }
                 }
                 .buttonStyle(.action(.secondary))
                 .controlSize(.small)
@@ -930,12 +929,12 @@ struct HarnessSidebar: View {
     }
 
     /// "Archived “…” · Undo", for a few seconds after archiving.
-    private func undoStrip(_ last: (id: String, title: String)) -> some View {
+    private func undoStrip(_ last: (id: String, title: String, ids: [String])) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "archivebox.fill").font(.system(size: 11)).foregroundStyle(.secondary)
-            Text("Archived “\(last.title)”").font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
+            Text(last.ids.count > 1 ? "Archived \(last.title)" : "Archived “\(last.title)”").font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
             Spacer(minLength: 4)
-            Button("Undo") { withAnimation(Motion.when(.snappy)) { model.unarchiveChat(last.id, open: true) } }
+            Button("Undo") { withAnimation(Motion.when(.snappy)) { model.undoArchive() } }
                 .buttonStyle(.plain).font(.system(size: 12, weight: .semibold)).foregroundStyle(Color(ns: Theme.blue))
         }
         .padding(.horizontal, 10).padding(.vertical, 8)

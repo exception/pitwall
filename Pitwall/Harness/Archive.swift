@@ -10,7 +10,7 @@ extension AppModel {
     func archiveChat(_ id: String, stop: Bool = false) -> Bool {
         guard Self.archiveChat(id, boardID: boardID, stop: stop) else { return false }
         toasts.removeAll { $0.chatSessionID == id }
-        if let r = harness.session(id) { lastArchived = (r.id, r.displayTitle) }
+        if let r = harness.session(id) { lastArchived = (r.id, r.displayTitle, [r.id]) }
         return true
     }
 
@@ -50,7 +50,7 @@ extension AppModel {
 
     func unarchiveChat(_ id: String, open: Bool = false) {
         Self.unarchiveChat(id, boardID: boardID)
-        if lastArchived?.id == id { lastArchived = nil }
+        if lastArchived?.ids.contains(id) == true { lastArchived = nil }
         if open { selectSession(id) }
     }
 
@@ -76,9 +76,26 @@ extension AppModel {
 
     /// Archives every chat on this workspace that looks finished. Returns how many.
     @discardableResult
-    static func archiveSuggested(boardID: String) -> Int {
-        let ids = ArchiveHints.shared.suggested(on: boardID)
-        return ids.filter { archiveChat($0, boardID: boardID) }.count
+    static func archiveSuggested(boardID: String) -> Int { archiveSuggestedIDs(boardID: boardID).count }
+
+    /// The chats it archived, for Undo.
+    static func archiveSuggestedIDs(boardID: String) -> [String] {
+        ArchiveHints.shared.suggested(on: boardID).filter { archiveChat($0, boardID: boardID) }
+    }
+
+    /// Archive All, with an Undo strip for the lot.
+    func archiveAllSuggested() {
+        let ids = Self.archiveSuggestedIDs(boardID: boardID)
+        guard !ids.isEmpty else { return }
+        lastArchived = ("all-" + ids[0], ids.count == 1 ? (harness.session(ids[0])?.displayTitle ?? "1 chat") : "\(ids.count) chats", ids)
+    }
+
+    /// Undo: back in the lists (and open, when it was a single chat).
+    func undoArchive() {
+        guard let last = lastArchived else { return }
+        lastArchived = nil
+        for id in last.ids { Self.unarchiveChat(id, boardID: boardID) }
+        if last.ids.count == 1 { selectSession(last.ids[0]) }
     }
 }
 

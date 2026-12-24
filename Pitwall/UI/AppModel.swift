@@ -146,7 +146,8 @@ final class AppModel: ObservableObject {
     /// An agent waiting for "Remove" to be confirmed.
     @Published var removingAgentID: String?
     /// The chat just archived, for the sidebar's Undo.
-    @Published var lastArchived: (id: String, title: String)?
+    /// What the Undo strip brings back: one chat, or every chat "Archive All" put away.
+    @Published var lastArchived: (id: String, title: String, ids: [String])?
     /// The loadout column beside a harness chat.
     @Published var loadoutOpen = UserDefaults.standard.object(forKey: "loadoutOpen") as? Bool ?? true {
         didSet { UserDefaults.standard.set(loadoutOpen, forKey: "loadoutOpen") }

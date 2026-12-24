@@ -201,6 +201,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             MenuAction("Close Tile", key: "w") { if let id = ctl.focusedTileID { ctl.closeTile(id) } },
             key(MenuAction("Close Tab", key: "w") { Windows.shared.active?.window?.performClose(nil) }, [.command, .shift]),
             key(MenuAction("Rename Tile…", key: "r") { if let id = ctl.focusedTileID { ctl.renameTile(id) } }, [.command, .shift]),
+            .separator(),
+            // As in Mail. A chat that's still working stays put (its row's Archive asks first).
+            key(MenuAction("Archive Chat", key: "a") {
+                guard model.board.currentMode == .harness, let s = model.selectedSession,
+                      model.archiveChat(s.id) else { NSSound.beep(); return }
+            }, [.command, .control]),
         ])
 
         menu("Edit", [

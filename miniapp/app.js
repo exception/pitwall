@@ -362,9 +362,8 @@
         <div class="body"><div class="title">${esc(c.title)}</div><div class="sub">${esc(a.name)}${c.folder ? " · " + esc(c.folder) : ""}</div></div>
         <span class="pill state"><span class="dot ${stateDot}${c.state === "working" ? " pulse" : ""}"></span>${STATE[c.state]}</span>
         ${c.cost >= 0.01 ? `<span class="pill">$${c.cost.toFixed(2)}</span>` : ""}
-        <button class="icon-btn" data-fav title="Favorite" style="color:${c.fav ? "var(--amber)" : "var(--text3)"}"><svg viewBox="0 0 24 24"${c.fav ? ' fill="currentColor"' : ""}><path d="M12 4l2.4 5 5.6.6-4.2 3.8 1.2 5.6L12 16.2 7 19l1.2-5.6L4 9.6 9.6 9z"/></svg></button>
         <button class="icon-btn" data-archive title="${c.archived ? "Unarchive" : "Archive"} chat" style="color:var(--text3)">${c.archived ? UNBOX : BOX}</button>
-        <button class="icon-btn" data-delete title="Delete chat" style="color:var(--text3)"><svg viewBox="0 0 24 24"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12M10.5 11v5M13.5 11v5"/></svg></button>
+        <button class="icon-btn" data-chatmenu title="More" style="color:${c.fav ? "var(--amber)" : "var(--text3)"}"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="6" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="18" cy="12" r="1.6"/></svg></button>
       </div>
       ${c.archived ? `<div class="archived-note">Archived ${ago(c.archived) === "now" ? "just now" : ago(c.archived) + " ago"}. Sending a message brings it back.</div>` : ""}
       <div class="stream" id="stream">${streamHTML()}</div>
@@ -770,6 +769,21 @@
     each(root, "[data-fav]", (fav) => fav.addEventListener("click", () => { haptic("light"); guard(API.favorite(ui.chat)).catch(() => {}); }));
     each(root, "[data-removews]", (b) => b.addEventListener("click", () => confirmRemoveWS(b.dataset.removews)));
     each(root, "[data-delete]", (b) => b.addEventListener("click", () => confirmDelete(ui.chat)));
+    // The chat's less frequent actions, so the header keeps room for its title.
+    each(root, "[data-chatmenu]", (b) => b.addEventListener("click", () => {
+      const c = S.chats.find((x) => x.id === ui.chat); if (!c) return;
+      haptic("light");
+      openSheet(`<h3>${esc(c.title)}</h3>
+        <div class="sheet-actions" style="flex-direction:column">
+          <button class="btn" id="cm-fav">${c.fav ? "Remove from favorites" : "Add to favorites"}</button>
+          <button class="btn danger" id="cm-del">Delete chat…</button>
+          <button class="btn" data-close>Cancel</button>
+        </div>`, (sh) => {
+        sh.querySelector("[data-close]").addEventListener("click", closeSheet);
+        sh.querySelector("#cm-fav").addEventListener("click", () => { closeSheet(); guard(API.favorite(c.id)).catch(() => {}); });
+        sh.querySelector("#cm-del").addEventListener("click", () => { closeSheet(); setTimeout(() => confirmDelete(c.id), 250); });
+      });
+    }));
     each(root, "[data-archive]", (b) => b.addEventListener("click", () => {
       const c = S.chats.find((x) => x.id === ui.chat); if (!c) return;
       c.archived ? unarchive(c.id) : archive(c.id);
