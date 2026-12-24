@@ -99,8 +99,15 @@ struct HarnessSessionRecord: Codable, Identifiable, Equatable {
     var draft: String?
     /// Starred: listed under Favorites in the sidebar.
     var favorite: Bool?
+    /// Put away: out of the lists, its engine stopped, everything kept to reopen.
+    /// (Deleting is the destructive one.)
+    var archivedAt: Date?
+    /// The user said a chat Pitwall thought was finished isn't. No suggestion
+    /// again until it's active after this.
+    var keepAt: Date?
 
     var displayTitle: String { (title?.isEmpty == false ? title : nil) ?? "New chat" }
+    var isArchived: Bool { archivedAt != nil }
 }
 
 extension HarnessData {
@@ -133,8 +140,16 @@ extension HarnessData {
         let l = (chatLinks ?? []).filter { !$0.involves(id) }
         chatLinks = l.isEmpty ? nil : l
     }
+    /// Every chat of an agent, archived ones too, most recent first.
     func sessions(of agentID: String) -> [HarnessSessionRecord] {
         sessions.filter { $0.agentID == agentID }.sorted { $0.lastActiveAt > $1.lastActiveAt }
+    }
+    /// The chats the lists show: not archived.
+    var activeSessions: [HarnessSessionRecord] { sessions.filter { !$0.isArchived } }
+    func activeSessions(of agentID: String) -> [HarnessSessionRecord] { sessions(of: agentID).filter { !$0.isArchived } }
+    /// Archived chats, most recently archived first.
+    var archivedSessions: [HarnessSessionRecord] {
+        sessions.filter(\.isArchived).sorted { ($0.archivedAt ?? .distantPast) > ($1.archivedAt ?? .distantPast) }
     }
 }
 

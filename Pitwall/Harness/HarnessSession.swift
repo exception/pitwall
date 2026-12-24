@@ -420,6 +420,8 @@ final class HarnessSession: ObservableObject, Identifiable {
             return
         }
         if record?.remoteChannel != channel { updateRecord { $0.remoteChannel = channel } }
+        // A message to an archived chat (typed, from the phone, an agent's result) brings it back.
+        if record?.isArchived == true { updateRecord { $0.archivedAt = nil } }
         // Finished `!` commands go first, as Claude Code sends them; running ones wait.
         shellRuns.removeAll { !$0.running }
         let t = (done.map(\.context) + (typed.isEmpty ? [] : [typed])).joined(separator: "\n\n")

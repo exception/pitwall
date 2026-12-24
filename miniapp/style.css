@@ -328,3 +328,27 @@ pre.cmd { margin: 8px 0 0; background: color-mix(in srgb, var(--canvas) 70%, tra
 .mac-row { cursor: default; }
 .mac-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--idle); flex: none; margin: 0 2px; }
 .mac-dot.on { background: var(--green); }
+
+/* Archive: rows slide left over their action; archived chats fold away at the bottom. */
+.swipe { position: relative; border-radius: 12px; overflow: hidden; }
+.swipe > .row { background: var(--canvas); will-change: transform; touch-action: pan-y; }
+.swipe-under { position: absolute; inset: 0; display: flex; align-items: center; justify-content: flex-end; gap: 6px; padding-right: 22px;
+  background: color-mix(in srgb, var(--blue) 70%, var(--canvas)); color: #fff; font-weight: 600; font-size: 14px; opacity: 0; transition: background .15s; }
+.swipe-under svg { width: 20px; height: 20px; }
+.swipe.armed .swipe-under { background: var(--blue); }
+.row.archived .title, .row.archived .sub { opacity: .6; }
+.row.archived .avatar { opacity: .5; }
+.done-hint { color: var(--text3); font-size: 12px; }
+.section.fold { width: calc(100% - 32px); justify-content: flex-start; }
+.section.fold .chev-ic { width: 14px; height: 14px; transform: rotate(-90deg); transition: transform .2s cubic-bezier(.2,.8,.2,1); }
+.section.fold.on .chev-ic { transform: none; }
+.finished { margin: 10px 12px 2px; padding: 10px 12px; display: flex; align-items: center; gap: 8px; background: var(--tile); border: 1px solid var(--hair); border-radius: 14px; }
+.finished .body { flex: 1; min-width: 0; font-size: 14px; }
+.finished .sub { color: var(--text3); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.archived-note { margin: 0 12px 4px; padding: 7px 12px; border-radius: 10px; background: var(--pill); color: var(--text2); font-size: 13px; }
+#undo { position: fixed; left: 12px; right: 12px; bottom: calc(74px + var(--safe-b)); display: flex; align-items: center; gap: 12px; padding: 11px 14px;
+  background: var(--tile); border: 1px solid var(--hair); border-radius: 14px; box-shadow: var(--shadow); z-index: 31;
+  transform: translateY(20px); opacity: 0; pointer-events: none; transition: all .25s cubic-bezier(.2,.8,.2,1); }
+#undo.on { transform: none; opacity: 1; pointer-events: auto; }
+#undo .t { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 14px; }
+#undo button { color: var(--blue); font-weight: 600; font-size: 14px; padding: 2px 4px; }

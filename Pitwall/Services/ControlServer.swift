@@ -560,6 +560,46 @@ final class ControlServer {
                 else { return fail("no such chat") }
                 model.toggleFavorite(id)
                 return ok(.bool(model.harness.session(id)?.favorite == true))
+            case "archive", "archivestop":
+                // Tests: the sidebar's Archive (the open chat, or an id); "archivestop" is
+                // Archive and Stop for a working chat. Prints the chat open afterwards, or fails if it's busy.
+                guard let id = text.isEmpty ? model.harness.selectedSessionID : text, model.harness.session(id) != nil
+                else { return fail("no such chat") }
+                guard model.archiveChat(id, stop: args["action"] == "archivestop") else { return fail("busy") }
+                return ok(.string(model.harness.selectedSessionID ?? ""))
+            case "unarchive":
+                guard model.harness.session(text) != nil else { return fail("no such chat") }
+                model.unarchiveChat(text)
+                return ok()
+            case "keepchat":
+                guard model.harness.session(text) != nil else { return fail("no such chat") }
+                model.keepChat(text)
+                return ok()
+            case "chatage":
+                // Tests: "<chat> <hours>" makes a chat look that long quiet.
+                let p = text.split(separator: " ").map(String.init)
+                guard p.count == 2, let hrs = Double(p[1]), model.harness.session(p[0]) != nil else { return fail("ui chatage <chat> <hours>") }
+                model.store.update(model.boardID) { b in
+                    if let i = b.harness?.sessions.firstIndex(where: { $0.id == p[0] }) {
+                        b.harness!.sessions[i].lastActiveAt = Date().addingTimeInterval(-hrs * 3600)
+                    }
+                }
+                return ok()
+            case "archivehints":
+                // Tests: refreshes the "looks finished" suggestions; prints "<chat> <reason>" for this workspace.
+                ArchiveHints.shared.refresh()
+                let h = ArchiveHints.shared.hints
+                return ok(.array(model.harness.sessions.compactMap { r in h[r.id].map { .string("\(r.id) \($0.reason)") } }))
+            case "archived":
+                // Tests: this workspace's archived chats; "open" unfolds the sidebar's Archived section.
+                if text == "open" && !(model.harness.collapsed ?? []).contains("archived.open") { model.toggleCollapsed("archived.open") }
+                return ok(.array(model.harness.archivedSessions.map { .string($0.id) }))
+            case "swipe":
+                // Tests: "<chat> <dx>" slides a sidebar row as two fingers on the trackpad would (negative is left).
+                let p = text.split(separator: " ").map(String.init)
+                guard p.count == 2, let dx = Double(p[1]) else { return fail("ui swipe <chat> <dx>") }
+                NotificationCenter.default.post(name: .pitwallTestSwipe, object: p[0], userInfo: ["dx": CGFloat(dx)])
+                return ok()
             case "shell":
                 // Tests: what "!<command>" + ⏎ in the open chat's composer does; "state"
                 // lists the commands not sent yet, "send" is Send now.
