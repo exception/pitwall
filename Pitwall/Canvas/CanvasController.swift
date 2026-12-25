@@ -430,7 +430,7 @@ final class CanvasController: NSObject {
     /// Starts a Claude Code agent on a task, optionally in a new worktree.
     @discardableResult
     func newAgent(task: String, repo: String?, worktree: Bool, agent: AgentKind, at: CGPoint? = nil, parent: String? = nil, name: String? = nil,
-                  images: [URL] = [], prompt: String? = nil) -> String {
+                  images: [URL] = [], prompt: String? = nil, model: String? = nil, effort: String? = nil) -> String {
         var cwd = repo ?? defaultCwd
         var branch: String?
         if worktree, let wt = makeWorktree(task: task, in: cwd) { cwd = wt.path; branch = wt.branch }
@@ -442,7 +442,7 @@ final class CanvasController: NSObject {
         t.name = name
         t.worktree = branch == nil ? nil : cwd
         t.branch = branch
-        t.command = agent.command(task: prompt ?? task, images: images)
+        t.command = agent.command(task: prompt ?? task, images: images, model: model, effort: effort)
         if !task.isEmpty || !images.isEmpty { t.state = .working; t.stateSince = Date() }
         if agent == .claude { hookedTiles.insert(t.id) }
         let id = addTile(t, at: at)
@@ -2063,11 +2063,13 @@ enum AgentKind: String, CaseIterable, Identifiable {
     /// The command line that starts this agent. Images (pasted into the
     /// dispatch bar) go to Codex as `--image`, and to Claude Code as paths
     /// in the prompt plus `--add-dir` so it can read them without asking.
-    func command(task: String, images: [URL] = []) -> String? {
+    func command(task: String, images: [URL] = [], model: String? = nil, effort: String? = nil) -> String? {
         switch self {
-        case .claude: return ClaudeIntegration.command(task: task, images: images)
+        case .claude: return ClaudeIntegration.command(task: task, images: images, model: model, effort: effort)
         case .codex:
             var cmd = "codex"
+            if let model, !model.isEmpty { cmd += " -m " + shellQuote(model) }
+            if let effort, !effort.isEmpty { cmd += " -c " + shellQuote("model_reasoning_effort=" + effort) }
             for i in images { cmd += " --image " + shellQuote(i.path) }
             if !task.isEmpty { cmd += (images.isEmpty ? " " : " -- ") + shellQuote(task) }
             return cmd

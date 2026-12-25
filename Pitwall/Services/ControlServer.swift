@@ -271,7 +271,8 @@ final class ControlServer {
                 let prompt = (args["task"] ?? "") + "\n\n(Started through Pitwall by the remote agent \"\(remote.name)\". To report back or ask it something, use the pitwall send_message tool with tile_id \(remote.id).)"
                 let id = ctl.creating(on: b.id, quiet: true) {
                     ctl.newAgent(task: args["task"] ?? "", repo: cwd, worktree: args["worktree"] == "1",
-                                 agent: agent, at: nil, parent: nil, prompt: agent == .shell ? nil : prompt)
+                                 agent: agent, at: nil, parent: nil, prompt: agent == .shell ? nil : prompt,
+                                 model: args["model"], effort: args["effort"])
                 }
                 RemoteMCP.shared.noteTalked(client: remote.id, tile: id)
                 return ok(.string(id))
@@ -283,14 +284,15 @@ final class ControlServer {
                 let prompt = (args["task"] ?? "") + "\n\n(Started by Pitwall harness agent \"\(who)\". When you finish, your final message is sent back to it automatically; to ask it something, use the pitwall send_message tool with tile_id \(chat.chat.id).)"
                 let id = onCallerBoard {
                     ctl.newAgent(task: args["task"] ?? "", repo: args["cwd"], worktree: args["worktree"] == "1",
-                                 agent: agent, at: nil, parent: nil, prompt: agent == .shell ? nil : prompt)
+                                 agent: agent, at: nil, parent: nil, prompt: agent == .shell ? nil : prompt,
+                                 model: args["model"], effort: args["effort"])
                 }
                 adopt(id)
                 return ok(.string(id))
             }
             let id = onCallerBoard {
                 ctl.newAgent(task: args["task"] ?? "", repo: args["cwd"], worktree: args["worktree"] == "1",
-                             agent: agent, at: near(from), parent: from)
+                             agent: agent, at: near(from), parent: from, model: args["model"], effort: args["effort"])
             }
             return ok(.string(id))
 

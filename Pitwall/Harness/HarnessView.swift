@@ -1130,6 +1130,12 @@ struct ChatPane: View {
     @State private var files: [URL]
     @State private var dropping = false
     @State private var pasteMonitor: Any?
+    /// The `/` menu: skills and commands, and Pitwall's own.
+    @StateObject private var slashCatalog = SlashCatalog()
+    @State private var slashIndex = 0
+    @State private var slashDismissed = false
+    /// Why a Pitwall command didn't run ("No model …"), shown in place of the key hints.
+    @State private var slashNote: String?
 
     init(model: AppModel, session: HarnessSession) {
         self.model = model
@@ -1387,6 +1393,10 @@ struct ChatPane: View {
                     }, thumb: 56)
                     .padding(.top, 4)
                 }
+                if showSlash {
+                    SlashMenu(commands: slashMatches, selected: min(slashIndex, slashMatches.count - 1), onPick: completeSlash)
+                        .padding(.bottom, 6)
+                }
                 ZStack(alignment: .topLeading) {
                     if draft.isEmpty {
                         Text("Message \(a?.name ?? "the agent")…").foregroundStyle(.tertiary).padding(.top, 1).allowsHitTesting(false)
@@ -1399,11 +1409,36 @@ struct ChatPane: View {
                         .onKeyPress(keys: [.return], phases: .down) { press in
                             if press.modifiers.contains(.shift) { draft += "\n"; return .handled }
                             if press.modifiers.contains(.command) { submit(interrupt: true); return .handled }
+                            // With the `/` menu open, ⏎ completes the highlighted command;
+                            // typed out in full, ⏎ sends (or runs) it.
+                            if showSlash, let c = selectedSlash, c.name.lowercased() != slashQuery?.lowercased() {
+                                completeSlash(c); return .handled
+                            }
                             return .ignored
                         }
-                        // ↑ / ↓: earlier prompts, while the composer is empty or shows one.
+                        .onKeyPress(.tab) {
+                            guard showSlash, let c = selectedSlash else { return .ignored }
+                            completeSlash(c); return .handled
+                        }
+                        .onKeyPress(.escape) {
+                            guard showSlash else { return .ignored }
+                            slashDismissed = true; return .handled
+                        }
+                        .onChange(of: draft) { _, text in
+                            slashIndex = 0
+                            slashNote = nil
+                            if !text.hasPrefix("/") { slashDismissed = false }
+                            if text == "/" { slashCatalog.refresh(repo: session.record?.cwd) }
+                        }
+                        // ↑ / ↓: the `/` menu when it's open, else earlier prompts while the composer is empty or shows one.
                         .onKeyPress(keys: [.upArrow, .downArrow], phases: .down) { press in
                             guard press.modifiers.isDisjoint(with: [.shift, .command, .option, .control]) else { return .ignored }
+                            if showSlash {
+                                let n = slashMatches.count
+                                let i = min(slashIndex, n - 1)
+                                slashIndex = press.key == .downArrow ? (i + 1) % n : (i - 1 + n) % n
+                                return .handled
+                            }
                             let entries = PromptHistory.entries(session.items)
                             let next = press.key == .upArrow ? history.up(draft: draft, entries: entries) : history.down(draft: draft, entries: entries)
                             guard let next else { return .ignored }
@@ -1427,6 +1462,8 @@ struct ChatPane: View {
                     if shell {
                         Text("⏎ run in \(((r?.cwd ?? "~") as NSString).lastPathComponent) · output goes to \(a?.name ?? "the agent")")
                             .font(.system(size: 11)).foregroundStyle(pink.opacity(0.8)).lineLimit(1)
+                    } else if let note = slashNote {
+                        Text(note).font(.system(size: 11)).foregroundStyle(Color(ns: Theme.amberText)).lineLimit(1)
                     } else {
                     let sent = session.items.contains { if case .user = $0.kind { return true }; return false }
                     Text((busy ? (session.engine.kind == .codex ? "⏎ queue    ⌘⏎ steer" : "⏎ queue    ⌘⏎ interrupt") : "⏎ send    ⇧⏎ new line")
@@ -1571,6 +1608,54 @@ struct ChatPane: View {
 
     private func submit() { submit(interrupt: false) }
 
+    // MARK: `/` commands
+
+    private var slashQuery: String? {
+        guard draft.hasPrefix("/"), !draft.contains(where: \.isWhitespace) else { return nil }
+        return String(draft.dropFirst())
+    }
+
+    private var slashMatches: [SlashCommand] {
+        slashQuery.map { SlashCommands.matches($0, in: HarnessSlash.commands(for: session, loaded: slashCatalog.commands)) } ?? []
+    }
+
+    private var showSlash: Bool { focused && !slashDismissed && !slashMatches.isEmpty }
+
+    private var selectedSlash: SlashCommand? {
+        let m = slashMatches
+        return m.isEmpty ? nil : m[min(slashIndex, m.count - 1)]
+    }
+
+    private func completeSlash(_ c: SlashCommand) {
+        // Pitwall's commands without an argument run right away.
+        if c.source == .app, c.argumentHint == nil, let act = HarnessSlash.action("/" + c.name, engine: session.engine, model: session.chosenModel) {
+            runSlash(act)
+            return
+        }
+        draft = "/" + c.name + " "
+        focused = true
+    }
+
+    private func runSlash(_ act: HarnessSlash.Action) {
+        if case .invalid(let why) = act { slashNote = why; return }
+        draft = ""
+        saveDraft()
+        history.reset()
+        switch act {
+        case .newChat: _ = model.newChat(agentID: session.record?.agentID)
+        case .fork:
+            if let last = session.items.last, let id = session.fork(at: last.id) { model.selectSession(id) }
+            else { slashNote = "Nothing to fork yet: wait for the turn to finish" }
+        case .archive:
+            withAnimation(Motion.when(.snappy)) {
+                if !model.archiveChat(session.id) { slashNote = "Still working: stop it first (⌘.), or archive from the sidebar" }
+            }
+        case .setModel(let m): session.setModel(m)
+        case .setEffort(let e): session.setEffort(e)
+        case .invalid: break
+        }
+    }
+
     private func submit(interrupt: Bool) {
         history.reset()
         if draft.hasPrefix("!") && files.isEmpty {
@@ -1583,6 +1668,10 @@ struct ChatPane: View {
         }
         let typed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !typed.isEmpty || !files.isEmpty else { return }
+        if files.isEmpty, let act = HarnessSlash.action(typed, engine: session.engine, model: session.chosenModel) {
+            runSlash(act)
+            return
+        }
         let t = Attachments.compose(typed, files)
         draft = ""
         files = []

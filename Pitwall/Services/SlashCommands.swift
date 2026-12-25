@@ -5,6 +5,8 @@ import Foundation
 struct SlashCommand: Identifiable, Hashable {
     enum Source: Hashable {
         case project, user, plugin(String), builtIn
+        /// Done by Pitwall itself (Harness chats: /new, /model…), never sent to the agent.
+        case app
 
         var label: String {
             switch self {
@@ -12,6 +14,7 @@ struct SlashCommand: Identifiable, Hashable {
             case .user: return "user"
             case .plugin(let p): return p
             case .builtIn: return "built-in"
+            case .app: return "Pitwall"
             }
         }
 
@@ -21,6 +24,7 @@ struct SlashCommand: Identifiable, Hashable {
             case .user: return 1
             case .plugin: return 2
             case .builtIn: return 3
+            case .app: return -1
             }
         }
     }

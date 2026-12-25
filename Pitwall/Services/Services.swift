@@ -300,8 +300,10 @@ enum ClaudeIntegration {
     }
 
     /// Shell command that starts Claude Code wired into Pitwall.
-    static func command(task: String?, images: [URL] = []) -> String {
+    static func command(task: String?, images: [URL] = [], model: String? = nil, effort: String? = nil) -> String {
         var cmd = "claude --settings \(shellQuote(settingsFile.path))"
+        if let model, !model.isEmpty { cmd += " --model " + shellQuote(model) }
+        if let effort, !effort.isEmpty { cmd += " --effort " + shellQuote(effort) }
         for dir in Set(images.map { $0.deletingLastPathComponent().path }).sorted() { cmd += " --add-dir " + shellQuote(dir) }
         cmd += " --mcp-config \(shellQuote(mcpFile.path))"
         let prompt = prompt(task: task ?? "", images: images)

@@ -37,14 +37,16 @@ final class MCPServer {
 
     private static let remoteInstructions = "Pitwall is a Mac app where the user runs AI coding agents (Claude Code, Codex) as terminal tiles on boards (one per project). You reach it remotely. Use list_boards and list_tiles to see what's going on, read_tile to read a terminal or agent, search_terminals to find output. Depending on what the user allowed: send_message gives an agent on the wall a message (it can reply; read replies with read_messages), and start_agent starts a new agent on a board (pass board; cwd is a path on the user's Mac). Paths are on the Mac, not on your machine."
 
-    private static let chatInstructions = "You are a Pitwall harness agent. Pitwall also has a canvas (the wall) of terminals and agents. To hand off a substantial, separable piece of work, call start_agent: it starts a Claude Code or Codex agent on the wall, in its own git worktree by default, and Pitwall sends you its result as a new message when it finishes a turn. Then end your turn instead of polling. Talk to agents you started with send_message, check them with list_links and read_tile. list_links also lists the other harness chats in this workspace (kind \"harness\"); message any of them with send_message and its id. Paired true means the user paired that chat with yours to work together. Harness chats aren't tiles, so list_tiles never shows them. Use open to show the user files or dev servers on the wall, and wait_for for CI, deploys or rollouts (end your turn; the result comes back as a message)."
+    private static let chatInstructions = "You are a Pitwall harness agent. Pitwall also has a canvas (the wall) of terminals and agents. To hand off a substantial, separable piece of work, call start_agent: it starts a Claude Code or Codex agent on the wall (whichever the user asks for, even if it isn't you: 'have Codex design it' means agent codex; pass model and effort too when named), in its own git worktree by default, and Pitwall sends you its result as a new message when it finishes a turn. Then end your turn instead of polling. Talk to agents you started with send_message, check them with list_links and read_tile. list_links also lists the other harness chats in this workspace (kind \"harness\"); message any of them with send_message and its id. Paired true means the user paired that chat with yours to work together. Harness chats aren't tiles, so list_tiles never shows them. Use open to show the user files or dev servers on the wall, and wait_for for CI, deploys or rollouts (end your turn; the result comes back as a message)."
 
     private lazy var tools: [Tool] = [
         Tool(name: "start_agent",
              description: "Start an agent on the Pitwall wall to do a task in parallel: Claude Code or Codex, in a fresh git worktree of the repo by default. It works on its own; when it finishes a turn (or fails), Pitwall sends you its status and the end of its output as a new message, so end your turn after starting it. Reply or give it more work with send_message. Returns the tile id.",
              schema: ["type": "object", "properties": [
                 "task": ["type": "string", "description": "The complete task: what to do, where, and what done looks like. The agent doesn't see this conversation."],
-                "agent": ["type": "string", "enum": ["claude", "codex"], "description": "Which agent (default claude)."],
+                "agent": ["type": "string", "enum": ["claude", "codex"], "description": "Which agent (default claude). When the user asks for Codex (or Claude) by name, use that one."],
+                "model": ["type": "string", "description": "Model for that agent, when the user names one: Claude Code takes fable, opus, sonnet, haiku or a full id; Codex a GPT model id. Leave out for its default."],
+                "effort": ["type": "string", "description": "Reasoning effort when the user asks for one: low, medium, high, xhigh or max."],
                 "cwd": ["type": "string", "description": "Repository or folder (absolute). Defaults to this chat's folder."],
                 "worktree": ["type": "boolean", "description": "Work in its own git worktree and branch (default true). Use false only for read-only tasks."],
                 "board": ["type": "string", "description": "Board id or name to start it on (remote agents: see list_boards). Its folder is the default cwd."],
@@ -54,6 +56,7 @@ final class MCPServer {
                                           "agent": a["agent"] as? String ?? "claude"]
             args["worktree"] = (a["worktree"] as? Bool ?? true) ? "1" : "0"
             if let b = a["board"] as? String, !b.isEmpty { args["board"] = b }
+            for k in ["model", "effort"] { if let v = a[k] as? String, !v.isEmpty { args[k] = v } }
             if Control.remoteID != nil, a["cwd"] == nil { args["cwd"] = "" }
             let id = try self.call("agent.new", args: args)
             if Control.remoteID != nil { return "Started wall agent in tile \(id). Check on it with read_tile; it can message you, and you read that with read_messages." }

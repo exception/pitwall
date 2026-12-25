@@ -57,6 +57,37 @@ final class HarnessReplayTests: XCTestCase {
 
     // MARK: Claude
 
+    func testHarnessSlashCommands() {
+        let c = ClaudeEngine(), x = CodexEngine()
+        XCTAssertEqual(HarnessSlash.action("/new", engine: c, model: nil), .newChat)
+        XCTAssertEqual(HarnessSlash.action("/clear", engine: c, model: nil), .newChat)
+        XCTAssertEqual(HarnessSlash.action("/model op", engine: c, model: nil), .setModel("opus"))
+        XCTAssertEqual(HarnessSlash.action("/model Sonnet", engine: c, model: nil), .setModel("sonnet"))
+        XCTAssertEqual(HarnessSlash.action("/effort extra high", engine: c, model: nil), .setEffort("xhigh"))
+        XCTAssertEqual(HarnessSlash.action("/effort xhigh", engine: x, model: nil), .setEffort("xhigh"))
+        if case .invalid = HarnessSlash.action("/model nope", engine: c, model: nil) {} else { XCTFail("bad model accepted") }
+        // Not Pitwall's: goes to the agent as typed.
+        XCTAssertNil(HarnessSlash.action("/compact", engine: c, model: nil))
+        XCTAssertNil(HarnessSlash.action("/pr-review 12", engine: c, model: nil))
+        XCTAssertNil(HarnessSlash.action("hello /new", engine: c, model: nil))
+        // Codex gets only Pitwall's commands; Claude adds compact and its skills.
+        let cs = session(c), xs = session(x)
+        let loaded = [SlashCommand(name: "pr-review", description: "Review a PR", source: .user)]
+        XCTAssertTrue(HarnessSlash.commands(for: cs, loaded: loaded).map(\.name).contains("pr-review"))
+        XCTAssertTrue(HarnessSlash.commands(for: cs, loaded: loaded).map(\.name).contains("compact"))
+        XCTAssertFalse(HarnessSlash.commands(for: xs, loaded: loaded).map(\.name).contains("pr-review"))
+    }
+
+    func testWallAgentModelAndEffort() {
+        let claude = AgentKind.claude.command(task: "t", model: "opus", effort: "high") ?? ""
+        XCTAssertTrue(claude.contains(" --model 'opus'") || claude.contains(" --model opus"), claude)
+        XCTAssertTrue(claude.contains("--effort"), claude)
+        let codex = AgentKind.codex.command(task: "t", model: "gpt-5.5", effort: "high") ?? ""
+        XCTAssertTrue(codex.hasPrefix("codex -m "), codex)
+        XCTAssertTrue(codex.contains("model_reasoning_effort=high"), codex)
+        XCTAssertEqual(AgentKind.codex.command(task: "t"), "codex t")
+    }
+
     func testClaudePermissionWaitsThenAnswers() throws {
         let s = session(ClaudeEngine())
         try replay("claude/04_permissions_allow_deny_always.jsonl", into: s) { $0["type"] as? String == "control_request" }
