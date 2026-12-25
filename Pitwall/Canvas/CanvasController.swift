@@ -430,10 +430,17 @@ final class CanvasController: NSObject {
     /// Starts an agent on a task, optionally in a new worktree.
     @discardableResult
     func newAgent(task: String, repo: String?, worktree: Bool, agent: AgentKind, at: CGPoint? = nil, parent: String? = nil, name: String? = nil,
-                  images: [URL] = [], prompt: String? = nil, model: String? = nil, effort: String? = nil) -> String {
+                  images: [URL] = [], prompt: String? = nil, model: String? = nil, effort: String? = nil) -> String? {
         var cwd = repo ?? defaultCwd
         var branch: String?
-        if worktree, let wt = makeWorktree(task: task, in: cwd) { cwd = wt.path; branch = wt.branch }
+        if worktree, Git.toplevel(cwd) != nil {
+            guard let wt = makeWorktree(task: task, in: cwd, options: targetBoard.options) else { return nil }
+            cwd = wt.path
+            branch = wt.branch
+        } else if worktree && targetBoard.options.codeWorktree == true {
+            self.model?.toast(.init(kind: .error, title: "Choose a Git repository", body: "This workspace requires a worktree for Code dispatches."))
+            return nil
+        }
         var t = Tile(kind: .agent, frame: .zero)
         t.cwd = cwd
         t.sessionID = t.id
@@ -443,7 +450,8 @@ final class CanvasController: NSObject {
         t.worktree = branch == nil ? nil : cwd
         t.branch = branch
         t.agentKind = agent
-        t.command = agent.command(task: prompt ?? task, images: images, model: model, effort: effort)
+        let defaults = EngineKind(rawValue: agent.rawValue).map { targetBoard.options.loadout($0, common: nil) }
+        t.command = agent.command(task: prompt ?? task, images: images, model: model ?? defaults?.model, effort: effort ?? defaults?.effort)
         if !task.isEmpty || !images.isEmpty { t.state = .working; t.stateSince = Date() }
         if agent == .claude { hookedTiles.insert(t.id) }
         let id = addTile(t, at: at)
@@ -454,14 +462,15 @@ final class CanvasController: NSObject {
     }
 
     /// A new `pw/<slug>-xxxx` worktree of the repo `dir` is in.
-    func makeWorktree(task: String, in dir: String) -> (path: String, branch: String)? {
+    func makeWorktree(task: String, in dir: String, options: WorkspaceOptions? = nil) -> (path: String, branch: String)? {
         guard let top = Git.toplevel(dir) else { return nil }
         let slug = ClaudeIntegration.name(fromTask: task).lowercased()
             .replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression)
             .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
         let words = slug.split(separator: "-").prefix(4).joined(separator: "-")
-        let name = "pw/" + String(words.prefix(28)) + "-" + String(UUID().uuidString.prefix(4)).lowercased()
-        switch Git.addWorktree(repo: top, name: name) {
+        let config = options ?? board.options
+        let name = (config.prefix ?? "pw/") + String(words.prefix(28)) + "-" + String(UUID().uuidString.prefix(4)).lowercased()
+        switch Git.addWorktree(repo: top, name: name, base: config.base) {
         case .success(let p): return (p, name)
         case .failure(let e):
             model?.toast(.init(kind: .error, title: "Couldn't create worktree", body: e.localizedDescription))
@@ -1062,7 +1071,7 @@ final class CanvasController: NSObject {
 
     /// Delivers a message from one tile's agent to a linked (or portaled) tile's agent.
     @discardableResult
-    func sendMessage(from: String, to: String, text: String, remoteName: String? = nil) -> Result<Delivery, PortalError> {
+    func sendMessage(from: String, to: String, text: String, remoteName: String? = nil, reportID: String? = nil) -> Result<Delivery, PortalError> {
         // To a remote agent (Codex elsewhere, through /mcp): agents it messaged or
         // started may answer; it picks the message up with read_messages.
         if let rc = RemoteMCP.shared.client(to) {
@@ -1092,8 +1101,9 @@ final class CanvasController: NSObject {
             }
             // A Codex question consumes the next user answer. A report from
             // another agent should wait for the turn, never answer for them.
-            if s.state == .waiting { s.queued.append(Self.format(msg)) }
-            else { s.send(Self.format(msg)) }
+            let formatted = Self.format(msg, reportID: reportID)
+            if s.state == .waiting || !s.openAsks.isEmpty { s.queued.append(formatted) }
+            else { s.send(formatted) }
             return .success(.delivered)
         }
         guard let (b, target) = store.findTile(to) else { return .failure(PortalError("No such tile")) }
@@ -1194,10 +1204,11 @@ final class CanvasController: NSObject {
         setState(id, .working, message: "Message from \(m.fromName)")
     }
 
-    static func format(_ m: AgentMessage) -> String {
+    static func format(_ m: AgentMessage, reportID: String? = nil) -> String {
+        let receipt = reportID.map { "; report " + $0 } ?? ""
         let kind = m.from.hasPrefix("h-") ? "chat" : "tile"
         let reply = m.noReply == true ? "" : "; reply with the pitwall send_message tool"
-        return "[Pitwall message from \"\(m.fromName)\" (\(kind) \(m.from))\(reply)] \(m.text)"
+        return "[Pitwall message from \"\(m.fromName)\" (\(kind) \(m.from))\(reply)\(receipt)] \(m.text)"
     }
 
     // MARK: Agent status
@@ -1488,8 +1499,8 @@ final class CanvasController: NSObject {
         Do not edit files yourself. When done, use the pitwall send_message tool to send concise, actionable findings to tile \(tileID).
         """
         let near = CGPoint(x: t.frame.maxX + 66, y: t.frame.minY)
-        let id = newAgent(task: task, repo: dir, worktree: false, agent: .claude,
-                          at: freeSpot(size: Self.defaultSize(.agent), near: near), name: "Review · " + t.displayName)
+        guard let id = newAgent(task: task, repo: dir, worktree: false, agent: .claude,
+                          at: freeSpot(size: Self.defaultSize(.agent), near: near), name: "Review  " + t.displayName) else { return }
         addLink(from: tileID, to: id, kind: .manual)
     }
 
@@ -1510,9 +1521,11 @@ final class CanvasController: NSObject {
         var ids: [String] = []
         for i in 0..<count {
             let at = CGPoint(x: origin.x + CGFloat(i) * (size.width + 44), y: origin.y)
-            ids.append(newAgent(task: task, repo: repo, worktree: true, agent: agent, at: at,
-                                name: "Attempt \(i + 1) · " + ClaudeIntegration.name(fromTask: task), images: images))
+            guard let id = newAgent(task: task, repo: repo, worktree: true, agent: agent, at: at,
+                                    name: "Attempt \(i + 1)  " + ClaudeIntegration.name(fromTask: task), images: images) else { break }
+            ids.append(id)
         }
+        guard ids.count > 1 else { return ids }
         var cmp = Tile(kind: .compare, frame: .zero)
         cmp.target = ids.joined(separator: ",")
         cmp.cwd = repo

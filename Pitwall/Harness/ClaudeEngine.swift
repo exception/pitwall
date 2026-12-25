@@ -140,6 +140,8 @@ final class ClaudeEngine: ChatEngine {
             if type != "user" { return }
         }
         switch type {
+        case "rate_limit_event":
+            if s.workflow.live, let windows = o["rate_limit_info"] as? [String: Any] { s.quota = QuotaWindow.parse(windows, claude: true) }
         case "system":
             switch o["subtype"] as? String {
             case "task_started":
@@ -355,8 +357,8 @@ final class ClaudeEngine: ChatEngine {
                               kind: .turnEnd(TurnSummary(seconds: secs, costUSD: nil, interrupted: interrupted, outputTokens: out))))
             s.liveText = ""
             // Still working while a subagent it started runs on.
-            s.setState(interrupted ? .idle : s.runningSubagents ? .working : .done)
             let failed = interrupted || o["is_error"] as? Bool == true
+            s.setState(interrupted ? .idle : failed ? .error : s.runningSubagents ? .working : .done)
             s.reportDelegatedTurn(o["result"] as? String ?? (failed ? "The turn stopped." : s.currentAnswer), failed: failed)
             if let text = o["result"] as? String, !text.isEmpty {
                 s.updateRecord { $0.preview = String(text.prefix(140)) }
@@ -467,7 +469,7 @@ final class ClaudeEngine: ChatEngine {
     /// only in memory, so replaying the log never resends it.)
     private func flushQueue(_ s: HarnessSession) {
         guard !s.queued.isEmpty else { return }
-        let text = s.queued.joined(separator: "\n\n")
+        let text = Attachments.combine(s.queued)
         s.queued.removeAll()
         s.deliver([userLine(text)])
     }

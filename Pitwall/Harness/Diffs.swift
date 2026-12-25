@@ -22,7 +22,8 @@ struct FileDiff: Equatable {
     static func unified(path: String, _ lines: [String]) -> FileDiff {
         var out: [Line] = []
         for l in lines {
-            if l.hasPrefix("+++") || l.hasPrefix("---") || l.hasPrefix("diff ") || l.hasPrefix("index ") { continue }
+            if l.hasPrefix("diff ") || l.hasPrefix("index ") { continue }
+            if out.isEmpty && (l.hasPrefix("+++ ") || l.hasPrefix("--- ")) { continue }
             if l.hasPrefix("\\") { continue } // "\ No newline at end of file"
             if l.hasPrefix("@@") { out.append(Line(kind: .hunk, text: l)); continue }
             switch l.first {

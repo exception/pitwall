@@ -106,10 +106,12 @@ final class ChatSessions {
                 if let err = spawn(chat, argv: argv, cwd: req.cwd, env: req.env ?? [:]) { failure = err; return }
                 created = true
             }
-            client.send(Wire.line(DaemonResponse(ok: true, session: chat.info(), created: created)))
+            let from = max(0, req.fromLine ?? 0)
+            client.send(Wire.line(DaemonResponse(ok: true, session: chat.info(), created: created,
+                                                 replayLines: max(0, chat.lines - from))))
             // Replay and registration happen together on `q`, so no line is
             // missed or sent twice.
-            let past = chat.replay(from: max(0, req.fromLine ?? 0))
+            let past = chat.replay(from: from)
             if !past.isEmpty { client.send(past) }
             if chat.alive { chat.clients.append(client) } else { client.close() }
         }

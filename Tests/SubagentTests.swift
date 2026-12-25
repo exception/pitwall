@@ -142,8 +142,10 @@ final class SubagentTests: XCTestCase {
         XCTAssertEqual(h.permissionMode(of: "q"), "untrusted", "chats nobody started keep their agent's mode")
 
         func set(_ id: String, _ m: String?) { h.sessions[h.sessions.firstIndex { $0.id == id }!].permissionMode = m }
-        set("p", "plan")
+        set("p", "default")
         XCTAssertEqual(h.permissionMode(of: kid), "untrusted", "it follows its parent both ways")
+        set("p", "plan")
+        XCTAssertEqual(h.permissionMode(of: kid), "read-only", "a child cannot write when its parent can only plan")
         set("p", nil); set(kid, "read-only")
         XCTAssertEqual(h.permissionMode(of: kid), "read-only", "its own choice wins")
         set("q", "on-request")

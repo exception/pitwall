@@ -98,7 +98,18 @@ final class AppModel: ObservableObject {
     static var current: AppModel? { Windows.shared.active?.model }
     weak var controller: CanvasController?
     /// The workspace this window shows.
-    @Published var boardID: String = Store.shared.currentBoardID
+    @Published var boardID: String = Store.shared.currentBoardID {
+        didSet { applyWorkspaceDefaults() }
+    }
+    var workspaceTab = 0
+    @Published var editingBoardID: String?
+    @Published var inspection: Inspection?
+    @Published var workflowChoice: String?
+    func applyWorkspaceDefaults() {
+        dispatchRepo = nil
+        dispatchWorktree = board.options.codeWorktree ?? Prefs.shared.worktreeByDefault
+        dispatchAgent = AgentKind(rawValue: board.options.provider?.rawValue ?? Prefs.shared.defaultAgent) ?? .claude
+    }
     /// Height of the window's tab bar when it shows (two or more tabs), so
     /// chrome that sits in the title bar row moves below it.
     @Published var tabInset: CGFloat = 0
@@ -151,7 +162,10 @@ final class AppModel: ObservableObject {
         return nil
     }
 
-    func showSettings(_ section: SettingsView.Section = .appearance) {
+    func showSettings(_ section: SettingsView.Section = .appearance, board: String? = nil, tab: Int = 0) {
+        workspaceTab = tab
+        if section != .workflows { workflowChoice = nil }
+        editingBoardID = board
         preparePanel()
         panel = section == .insights ? .insights : .settings(section)
     }
@@ -179,8 +193,8 @@ final class AppModel: ObservableObject {
     /// What the Undo strip brings back: one chat, or every chat "Archive All" put away.
     @Published var lastArchived: (id: String, title: String, ids: [String])?
     /// The loadout column beside a harness chat.
-    @Published var loadoutOpen = UserDefaults.standard.object(forKey: "loadoutOpen") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(loadoutOpen, forKey: "loadoutOpen") }
+    @Published var loadoutOpen = UserDefaults.pitwall.object(forKey: "loadoutOpen") as? Bool ?? true {
+        didSet { UserDefaults.pitwall.set(loadoutOpen, forKey: "loadoutOpen") }
     }
     /// The subagent or background command open in place of its chat.
     @Published var openSubagent: SubagentRef?
@@ -192,7 +206,11 @@ final class AppModel: ObservableObject {
     private var bag = Set<AnyCancellable>()
 
     init() {
-        Prefs.shared.$worktreeByDefault.removeDuplicates().dropFirst().assign(to: &$dispatchWorktree)
+        applyWorkspaceDefaults()
+        Prefs.shared.$worktreeByDefault.removeDuplicates().dropFirst().sink { [weak self] value in
+            guard let self, self.board.options.codeWorktree == nil else { return }
+            self.dispatchWorktree = value
+        }.store(in: &bag)
         store.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { self?.objectWillChange.send() }
         }.store(in: &bag)
@@ -263,14 +281,14 @@ final class AppModel: ObservableObject {
         if dispatchAgent == .shell {
             _ = ctl.newTerminal(cwd: dispatchRepo ?? board.root, command: task.isEmpty ? nil : task)
         } else if dispatchCount > 1 && !(task.isEmpty && images.isEmpty) {
-            ctl.fanOut(task: task, repo: dispatchRepo ?? board.root, agent: dispatchAgent, count: dispatchCount, images: images)
+            guard !ctl.fanOut(task: task, repo: dispatchRepo ?? board.root, agent: dispatchAgent, count: dispatchCount, images: images).isEmpty else { return }
         } else {
             // Only offer to change a default the user actually overrode.
             if !Prefs.shared.worktreeByDefault {
                 WorkflowInsights.shared.record(.dispatches)
                 if dispatchWorktree { WorkflowInsights.shared.record(.requestedWorktrees) }
             }
-            ctl.newAgent(task: task, repo: dispatchRepo ?? board.root, worktree: dispatchWorktree, agent: dispatchAgent, images: images)
+            guard ctl.newAgent(task: task, repo: dispatchRepo ?? board.root, worktree: dispatchWorktree, agent: dispatchAgent, images: images) != nil else { return }
         }
         dispatchText = ""
         if dispatchAgent != .shell { draft.images = [] }

@@ -159,15 +159,26 @@ final class Store: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: w)
     }
 
-    func saveNow() {
+    private var encoder: JSONEncoder {
         let enc = JSONEncoder()
         enc.dateEncodingStrategy = .iso8601
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        for b in boards {
-            if let d = try? enc.encode(b) {
-                try? d.write(to: PitwallPaths.boardsDir.appendingPathComponent("\(b.id).json"), options: .atomic)
-            }
-        }
+        return enc
+    }
+
+    /// Workflow launches and report delivery must wait for the board checkpoint.
+    @discardableResult
+    func checkpoint(_ id: String) -> Bool {
+        guard let b = board(id) else { return false }
+        do {
+            try encoder.encode(b).write(to: PitwallPaths.boardsDir.appendingPathComponent("\(b.id).json"), options: .atomic)
+            return true
+        } catch { return false }
+    }
+
+    func saveNow() {
+        let enc = encoder
+        for b in boards { checkpoint(b.id) }
         if let d = try? enc.encode(PortalsFile(portals: portals)) {
             try? d.write(to: PitwallPaths.portalsFile, options: .atomic)
         }

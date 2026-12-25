@@ -30,7 +30,7 @@ enum WorkflowMetric: String, Codable, CaseIterable {
     case chats, agents, worktrees, dispatches, requestedWorktrees, workspaceSwitches, modeSwitches, handoffs
     case claudeChats, codexChats, localChats, modelChanges, effortChanges, claudeChoices, opusHigh, sonnetHigh
     case approvals, denials, waitSeconds, longWaits, turns, turnSeconds, timedTurns, interrupted, errors
-    case commands, edits, reads, otherTools, failedTools, toolSeconds
+    case commands, edits, reads, otherTools, failedTools, toolSeconds, retries
     case outputTokens, costMicros
 
     var category: WorkflowCategory {
@@ -38,7 +38,7 @@ enum WorkflowMetric: String, Codable, CaseIterable {
         case .chats, .agents, .worktrees, .dispatches, .requestedWorktrees, .workspaceSwitches, .modeSwitches, .handoffs: .navigation
         case .claudeChats, .codexChats, .localChats, .modelChanges, .effortChanges, .claudeChoices, .opusHigh, .sonnetHigh: .models
         case .approvals, .denials, .waitSeconds, .longWaits, .turns, .turnSeconds, .timedTurns, .interrupted, .errors: .waits
-        case .commands, .edits, .reads, .otherTools, .failedTools, .toolSeconds: .tools
+        case .commands, .edits, .reads, .otherTools, .failedTools, .toolSeconds, .retries: .tools
         case .outputTokens, .costMicros: .usage
         }
     }
@@ -192,6 +192,7 @@ struct WorkflowFinding: Identifiable, Equatable, Codable {
 /// transitions and keep request timestamps in memory until the answer.
 struct WorkflowSessionMetrics {
     private var requests: [String: Date] = [:]
+    private var failedOperation: Int?
     private var previousCost: Double = 0
     var live = false
 
@@ -219,6 +220,9 @@ struct WorkflowSessionMetrics {
             requests[ask.requestID] = Date()
         case .tool(let tool) where tool.status != .running:
             insights.record(.family(tool.name))
+            let operation = (tool.name + "\n" + tool.summary).hashValue
+            if operation == failedOperation { insights.record(.retries) }
+            failedOperation = tool.status == .failed ? operation : nil
             if tool.status == .failed { insights.record(.failedTools) }
             insights.record(.toolSeconds, Int(max(0, -tool.startedAt.timeIntervalSinceNow).rounded()))
         default: break

@@ -209,13 +209,15 @@ final class CodexEngine: ChatEngine {
             if let d = params["delta"] as? String { streamed(d, thinking: false, s) }
         case "item/reasoning/summaryTextDelta", "item/reasoning/textDelta":
             if let d = params["delta"] as? String { streamed(d, thinking: true, s) }
+        case "account/rateLimits/updated":
+            if s.workflow.live, let windows = params["rateLimits"] as? [String: Any] { s.quota = QuotaWindow.parse(windows) }
         case "thread/tokenUsage/updated":
             guard let u = params["tokenUsage"] as? [String: Any] else { return }
             if let total = u["total"] as? [String: Any], let out = total["outputTokens"] as? Int {
                 totalOutput = out
                 s.turnTokens = max(0, out - outputAtTurnStart)
-                // Kept per thousand, for the token cap.
-                if let all = total["totalTokens"] as? Int, (s.record?.tokensUsed ?? 0) / 1000 != all / 1000 {
+                // Use the reported total for the cap and per-task usage.
+                if let all = total["totalTokens"] as? Int, s.record?.tokensUsed != all {
                     s.updateRecord { $0.tokensUsed = all }
                 }
             }
@@ -745,7 +747,7 @@ final class CodexEngine: ChatEngine {
     private func flushQueue(_ s: HarnessSession) {
         guard let tid = threadID, turnID == nil, !s.queued.isEmpty else { return }
         // Queued messages go together as one turn.
-        let text = s.queued.joined(separator: "\n\n")
+        let text = Attachments.combine(s.queued)
         s.queued.removeAll()
         s.deliver([turnStart(text, thread: tid, s)])
     }

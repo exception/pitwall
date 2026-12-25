@@ -17,6 +17,19 @@ struct SidebarView: View {
                 if !rail { workspaceMenu }
                 VStack(spacing: 1) {
                     inboxButton
+                    Button {
+                        model.workflowChoice = nil
+                        model.showSettings(.workflows)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "point.3.connected.trianglepath.dotted").frame(width: 20)
+                            Text("Workflows")
+                            Spacer()
+                            if let run = model.board.teamRun, !run.finished {
+                                Text(run.needsUser ? "Needs you" : "Running").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }.padding(.horizontal, 10).padding(.vertical, 6).background(HoverFill()).contentShape(Rectangle())
+                    }.buttonStyle(.plain)
                     InsightsButton(model: model)
                 }
                 if model.board.currentMode == .harness {
@@ -876,7 +889,8 @@ struct ToastView: View {
         }
         .padding(14)
         .frame(width: 300)
-        .pitwallGlass(cornerRadius: 18)
+        .background(Color(ns: Theme.tile), in: RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(Color.primary.opacity(0.12)))
         .transition(.move(edge: .trailing).combined(with: .opacity))
     }
 

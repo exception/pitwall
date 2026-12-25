@@ -35,6 +35,7 @@ struct WallMessage {
 struct WallMessageCard: View {
     let message: WallMessage
     @State private var open = false
+    @State private var stats: (Int, Int)?
 
     var body: some View {
         let tile = Store.shared.findTile(message.sourceID)?.tile
@@ -53,10 +54,7 @@ struct WallMessageCard: View {
                     .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
                 if let s = tile?.state ?? chat?.chat.state { WorkDot(state: s) }
                 Spacer(minLength: 0)
-                if let chat {
-                    Button("Open chat") { AppModel.current?.openChat(board: chat.board.id, session: chat.chat.id) }
-                        .buttonStyle(.action(.secondary))
-                } else if tile != nil {
+                if chat == nil && tile != nil {
                     Button("Show on wall") { AppModel.current?.showOnWall(message.sourceID) }.buttonStyle(.action(.secondary))
                 }
             }
@@ -65,6 +63,25 @@ struct WallMessageCard: View {
             if message.shown.count > 400 || message.shown.filter({ $0 == "\n" }).count > 5 {
                 Button(open ? "Less" : "More") { withAnimation(Motion.when(Motion.ease(0.22))) { open.toggle() } }
                     .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Color(ns: Theme.blue))
+            }
+            if let chat {
+                if let branch = chat.chat.delegation?.branch {
+                    HStack {
+                        Label(branch, systemImage: "arrow.triangle.branch").lineLimit(1).truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        if let stats { DiffCounts(added: stats.0, removed: stats.1).help("Current tracked changes against the default branch") }
+                    }
+                    .font(.caption).foregroundStyle(.secondary)
+                    .task(id: chat.chat.lastActiveAt) {
+                        guard let dir = chat.chat.cwd, chat.chat.state != .working else { return }
+                        let counts = await Task.detached(priority: .utility) { Git.diffStat(dir) }.value
+                        if !Task.isCancelled { stats = counts }
+                    }
+                }
+                HStack {
+                    Button("Review changes") { AppModel.current?.inspect(chat.chat.id) }
+                    Button("Open chat") { AppModel.current?.inspect(chat.chat.id, chat: true) }
+                }.buttonStyle(.action(.secondary))
             }
         }
         .padding(12)

@@ -256,6 +256,7 @@ final class ControlServer {
             if from?.hasPrefix("h-") == true, chat == nil { return fail("The calling chat no longer exists.") }
             if let n = Int(args["count"] ?? ""), n > 1 {
                 let ids = onCallerBoard { ctl.fanOut(task: args["task"] ?? "", repo: args["cwd"], agent: agent, count: min(n, 5)) }
+                guard !ids.isEmpty else { return fail("Could not create isolated worktrees.") }
                 return ok(.string(ids.joined(separator: ",")))
             }
             if let remote {
@@ -275,6 +276,7 @@ final class ControlServer {
                                  agent: agent, at: nil, parent: nil, prompt: agent == .shell ? nil : prompt,
                                  model: args["model"], effort: args["effort"])
                 }
+                guard let id else { return fail("Could not create an isolated worktree.") }
                 RemoteMCP.shared.noteTalked(client: remote.id, tile: id)
                 return ok(.string(id))
             }
@@ -286,7 +288,7 @@ final class ControlServer {
                 if let engine = EngineKind(rawValue: agent.rawValue) {
                     var worktree: (path: String, branch: String)?
                     if args["worktree"] == "1", Git.toplevel(cwd) != nil {
-                        guard let wt = ctl.makeWorktree(task: task, in: cwd) else { return fail("Could not create an isolated worktree.") }
+                        guard let wt = ctl.makeWorktree(task: task, in: cwd, options: chat.board.options) else { return fail("Could not create an isolated worktree.") }
                         worktree = wt
                     }
                     var childID: String?
@@ -308,6 +310,7 @@ final class ControlServer {
                 let id = onCallerBoard {
                     ctl.newAgent(task: task, repo: cwd, worktree: args["worktree"] == "1", agent: agent)
                 }
+                guard let id else { return fail("Could not create an isolated worktree.") }
                 adopt(id)
                 return ok(.string(id))
             }
@@ -315,6 +318,7 @@ final class ControlServer {
                 ctl.newAgent(task: args["task"] ?? "", repo: args["cwd"], worktree: args["worktree"] == "1",
                              agent: agent, at: near(from), parent: from, model: args["model"], effort: args["effort"])
             }
+            guard let id else { return fail("Could not create an isolated worktree.") }
             return ok(.string(id))
 
         case "tile.diff":
@@ -435,9 +439,16 @@ final class ControlServer {
                 model.inboxOpen = false
                 model.searchOpen = false
                 model.pickerPoint = nil
+            case "inspect":
+                guard ProcessInfo.processInfo.environment["PITWALL_HOME"]?.isEmpty == false else { return fail("isolated instances only") }
+                if text == "close" { model.inspection = nil }
+                else { model.inspect(text.isEmpty ? model.harness.selectedSessionID ?? "" : text) }
             case "settings":
                 guard ProcessInfo.processInfo.environment["PITWALL_HOME"]?.isEmpty == false else { return fail("isolated instances only") }
                 if text == "close" { model.panel = nil }
+                else if text == "workspace-agents" || text == "workspace-git" {
+                    model.showSettings(.workspace, tab: text == "workspace-agents" ? 1 : 2)
+                }
                 else if let tab = InsightsPanel.Tab(rawValue: text.capitalized) {
                     model.insightsTab = tab
                     model.showInsights()
@@ -770,7 +781,7 @@ final class ControlServer {
                 model.selectedSession?.lastError = HarnessSession.oldDaemonMessage
                 return ok()
             case "newchat":
-                // Tests: what the sidebar's New chat button does.
+                // Tests: allocate a session immediately for fixtures that need a chat ID.
                 return ok(.string(model.newChat() ?? ""))
             case "window":
                 // Tests: "window 1000x600" resizes the main window; prints its size.

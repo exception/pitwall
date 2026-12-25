@@ -15,7 +15,8 @@ final class Updater {
         #if DEBUG
         let start = false
         #else
-        let start = true
+        // A local preview must never replace itself or prompt for updates.
+        let start = ProcessInfo.processInfo.environment["PITWALL_HOME"]?.isEmpty != false
         #endif
         controller = SPUStandardUpdaterController(startingUpdater: start, updaterDelegate: nil, userDriverDelegate: nil)
         started = start

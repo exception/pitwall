@@ -56,7 +56,10 @@ struct Sourced<T> {
 
 extension HarnessSession {
     /// The workspace's harness defaults.
-    var workspaceLoadout: LoadoutFields? { Store.shared.board(boardID)?.harness?.defaults }
+    var workspaceLoadout: LoadoutFields? {
+        guard let board = Store.shared.board(boardID) else { return nil }
+        return board.options.loadout(engine.kind, common: board.harness?.defaults)
+    }
 
     /// What each level says, closest first. The older flat fields (model,
     /// effort, permissions, instructions) count as their level's.
@@ -65,7 +68,7 @@ extension HarnessSession {
         session.model = record?.model ?? session.model
         session.effort = record?.effort ?? session.effort
         session.permissionMode = record?.permissionMode ?? session.permissionMode
-            ?? Store.shared.board(boardID)?.harness?.inheritedPermissionMode(of: id)
+            ?? permissions.inherited
         var agent = self.agent?.loadout ?? LoadoutFields()
         agent.model = self.agent?.model ?? agent.model
         agent.effort = self.agent?.effort ?? agent.effort

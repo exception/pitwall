@@ -19,6 +19,7 @@ struct HarnessData: Codable, Equatable {
     var sessions: [HarnessSessionRecord] = []
     /// The session open in the chat pane.
     var selectedSessionID: String?
+    var firstDraft: FirstDraft?
     /// The workspace's loadout defaults for its agents.
     var defaults: LoadoutFields?
     /// Sidebar sections ("favorites", "recent", "agents") and chats whose
@@ -94,6 +95,20 @@ struct HarnessSessionRecord: Codable, Identifiable, Equatable {
     var forkedFrom: ForkPoint?
     /// A task started by another Harness chat in this workspace.
     var delegation: ChatDelegation?
+    /// Only the empty chat that created this worktree can discard it.
+    var managedWorktree: String?
+    var pendingReports: [PendingReport]?
+    var snoozedUntil: Date?
+    var reviewPending: Bool?
+    var stash: [String]?
+    var transfer: ConversationTransfer?
+    var comparisons: [String]?
+    /// Fixed for independent chats and read-only reviews. Ordinary delegations
+    /// resolve their limit from the current parent, including after a restart.
+    var permissionCeiling: AgentAccess?
+    var isSnoozed: Bool {
+        state != .waiting && state != .error && needsYou != true && (snoozedUntil ?? .distantPast) > Date()
+    }
     /// Moved to a terminal tile on the wall (its id).
     var movedToTile: String?
     /// The paired channel that sent the latest chat message.
@@ -140,11 +155,12 @@ extension HarnessData {
     /// Use the requested provider, even if the workspace also has a local
     /// agent. Per-task choices belong to the child, never the shared agent.
     mutating func delegate(from parent: String, engine: EngineKind, task: String,
-                           cwd: String, branch: String?, model: String?, effort: String?) -> String? {
+                           cwd: String, branch: String?, model: String?, effort: String?, ceiling: AgentAccess? = nil) -> String? {
         guard session(parent) != nil else { return nil }
         let agentID = agents.first { $0.engine == engine && $0.local == nil }?.id ?? addAgent(engine: engine)
         var child = HarnessSessionRecord(agentID: agentID, title: ClaudeIntegration.name(fromTask: task),
                                          cwd: cwd, model: model, effort: effort, state: .working)
+        child.permissionCeiling = ceiling
         child.delegation = ChatDelegation(parentID: parent, branch: branch)
         sessions.append(child)
         return child.id
@@ -160,7 +176,7 @@ extension HarnessData {
         let active = activeSessions
         let ids = Set(active.map(\.id))
         var nested: [String: [HarnessSessionRecord]] = [:]
-        for chat in active where chat.favorite != true && chat.needsYou != true && chat.state != .waiting {
+        for chat in active where !chat.isSnoozed && chat.favorite != true && chat.needsYou != true && chat.state != .waiting {
             if let parent = chat.delegation?.parentID, ids.contains(parent) {
                 nested[parent, default: []].append(chat)
             }
@@ -174,24 +190,60 @@ extension HarnessData {
         return chatsLinked(id, peer.id) ? "paired" : "workspace"
     }
 
-    /// The mode a chat takes from the chat that started it: an agent working on
-    /// auto starts agents that do too, whichever engine they run on. Nil when
-    /// this chat has a mode of its own or its parent isn't on auto.
-    func inheritedPermissionMode(of id: String) -> String? {
-        guard let r = session(id), r.permissionMode ?? r.loadout?.permissionMode == nil, let parent = r.delegation?.parentID,
-              let engine = agent(r.agentID)?.engine, let from = session(parent).flatMap({ agent($0.agentID)?.engine }),
-              let mode = permissionMode(of: parent), from.autoModes.contains(mode) else { return nil }
-        return from == engine ? mode : engine.autoMode
+    struct Permissions {
+        var mode: String?
+        var ceiling: AgentAccess?
+        var inherited: String?
     }
 
-    /// The permission mode a chat works in, without opening it.
-    func permissionMode(of id: String) -> String? {
-        // A chat can't be its own ancestor, but a damaged file could say so.
-        func ancestors(_ id: String, _ n: Int) -> Int { n > 20 ? n : session(id)?.delegation.map { ancestors($0.parentID, n + 1) } ?? n }
-        guard let r = session(id), ancestors(id, 0) <= 20 else { return nil }
-        let a = agent(r.agentID)
-        return r.permissionMode ?? r.loadout?.permissionMode ?? inheritedPermissionMode(of: id)
-            ?? a?.permissionMode ?? a?.loadout?.permissionMode ?? defaults?.permissionMode
+    /// Resolve from the root down so a grandchild can only inherit the access its
+    /// parent actually has. The same calculation serves open and unopened chats.
+    func permissions(of id: String, options: WorkspaceOptions) -> Permissions {
+        var chain: [(HarnessSessionRecord, EngineKind)] = []
+        var seen = Set<String>()
+        var next: String? = id
+        while let key = next, let record = session(key), let engine = agent(record.agentID)?.engine {
+            guard seen.insert(key).inserted else {
+                let mode = chain.first?.1 == .claude ? "plan" : "read-only"
+                return Permissions(mode: mode, ceiling: .read)
+            }
+            chain.append((record, engine))
+            next = record.delegation?.parentID
+        }
+
+        var result = Permissions()
+        var parentEngine: EngineKind?
+        for (record, engine) in chain.reversed() {
+            let explicit = record.permissionMode ?? record.loadout?.permissionMode
+            var ceiling = record.permissionCeiling
+            var inherited: String?
+            if record.delegation != nil {
+                // Early previews saved the parent's initial access here. Keep
+                // hard read-only restrictions, ignore stale Ask/Auto snapshots.
+                if ceiling != .read {
+                    ceiling = parentEngine == nil ? .ask : AgentAccess(result.mode)
+                }
+                if explicit == nil, let parentEngine, let mode = result.mode, parentEngine.autoModes.contains(mode) {
+                    inherited = parentEngine == engine ? mode : engine.autoMode
+                }
+            }
+            let a = agent(record.agentID)
+            let agentMode = a?.permissionMode ?? a?.loadout?.permissionMode
+            let workspaceMode = options.loadout(engine, common: defaults).permissionMode
+            let requested = explicit ?? inherited ?? agentMode ?? workspaceMode
+            let mode = AgentAccess.bounded(requested, by: ceiling, for: engine)
+            result = Permissions(mode: mode, ceiling: ceiling, inherited: mode == inherited ? inherited : nil)
+            parentEngine = engine
+        }
+        return result
+    }
+
+    func inheritedPermissionMode(of id: String, options: WorkspaceOptions = .init()) -> String? {
+        permissions(of: id, options: options).inherited
+    }
+
+    func permissionMode(of id: String, options: WorkspaceOptions = .init()) -> String? {
+        permissions(of: id, options: options).mode
     }
 
     func agent(_ id: String) -> HarnessAgent? { agents.first { $0.id == id } }

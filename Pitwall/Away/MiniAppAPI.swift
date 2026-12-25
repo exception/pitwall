@@ -46,7 +46,7 @@ enum MiniAppAPI {
                 let defaultEffort: String? = e.models.first { $0.id == model }?.defaultEffort
                 let effort: String? = live?.chosenEffort ?? r.effort ?? a.effort ?? defaultEffort
                 c["effort"] = effort ?? ""
-                let perm: String? = live?.chosenPermissionMode ?? h?.permissionMode(of: r.id) ?? e.permissionModes.first?.id
+                let perm: String? = live?.chosenPermissionMode ?? h?.permissionMode(of: r.id, options: b.options) ?? e.permissionModes.first?.id
                 c["perm"] = perm ?? ""
                 let cost: Double = live?.costUSD ?? r.costUSD ?? 0
                 c["cost"] = cost

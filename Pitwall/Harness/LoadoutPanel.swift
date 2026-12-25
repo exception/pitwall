@@ -191,9 +191,9 @@ struct LoadoutPanel: View {
         return HStack(spacing: 6) {
             PickerPill {
                 Image(systemName: "lock.shield").font(.system(size: 10))
-                Text(permissionLabel(p?.value))
+                Text(permissionLabel(session.chosenPermissionMode))
             } content: { close in
-                PermissionPicker(engine: engine, mode: p?.value ?? engine.permissionModes[0].id, set: { setField(\.permissionMode, $0) }, close: close)
+                PermissionPicker(engine: engine, mode: session.chosenPermissionMode ?? engine.permissionModes[0].id, ceiling: session.permissionCeiling, set: { setField(\.permissionMode, $0) }, close: close)
             }
             from(p?.from)
         }
@@ -216,7 +216,22 @@ struct LoadoutPanel: View {
             }
             session.objectWillChange.send()
         case .workspace:
-            session.editLoadout(.workspace, restart: false) { $0[keyPath: field] = v }
+            if field == \LoadoutFields.speed {
+                session.editLoadout(.workspace, restart: false) { $0.speed = v }
+                return
+            }
+            let previous = model.store.board(session.boardID)
+            model.store.update(session.boardID) { board in
+                var options = board.options
+                var f = (engine.kind == .claude ? options.claude : options.codex) ?? LoadoutFields()
+                f[keyPath: field] = v
+                if engine.kind == .claude { options.claude = f } else { options.codex = f }
+                board.workspace = options
+            }
+            if field == \LoadoutFields.permissionMode, let previous {
+                HarnessSessions.shared.permissionsChanged(from: previous)
+            }
+            session.objectWillChange.send()
         case .pitwall: break
         }
     }

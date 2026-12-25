@@ -9,15 +9,18 @@ import Darwin
 struct EnvironmentPill: View {
     @ObservedObject var session: HarnessSession
     let root: String?
+    var compact = false
 
     var body: some View {
         let cwd = session.record?.cwd
         let wt = cwd.flatMap { EnvironmentCard.ownWorktree($0) }
         PickerPill {
             Image(systemName: wt != nil ? "arrow.triangle.branch" : "folder").font(.system(size: 10))
-            Text(wt.map { _ in cwd.flatMap(Git.branch) ?? "worktree" } ?? ((cwd ?? "~") as NSString).lastPathComponent)
+            if !compact {
+                Text(wt.map { _ in cwd.flatMap(Git.branch) ?? "worktree" } ?? ((cwd ?? "~") as NSString).lastPathComponent)
                 .lineLimit(1).truncationMode(.middle)
-                .frame(maxWidth: 140, alignment: .leading).fixedSize(horizontal: true, vertical: false)
+                    .frame(maxWidth: 140, alignment: .leading).fixedSize(horizontal: true, vertical: false)
+            }
         } content: { close in
             EnvironmentCard(session: session, root: root, close: close)
         }
@@ -121,6 +124,7 @@ struct EnvironmentCard: View {
         .frame(width: 300)
         .task {
             let dir = cwd
+            base = Store.shared.board(session.boardID)?.options.base
             branches = await Task.detached { Self.bases(dir) }.value
             var probe = MachineStats()
             _ = probe.sample(disk: dir)
@@ -189,10 +193,11 @@ struct EnvironmentCard: View {
     // MARK: Folder
 
     private func useFolder() {
-        guard ownWorktree, let root else { return }
+        guard ownWorktree, movable, let root else { return }
         let old = cwd
-        session.updateRecord { $0.cwd = root }
-        if let repo { DispatchQueue.global().async { Git.removeWorktree(repo: repo, path: old) } }
+        let discard = session.record?.managedWorktree == old
+        session.updateRecord { $0.cwd = root; $0.managedWorktree = nil }
+        if discard, let repo { DispatchQueue.global().async { Git.removeWorktree(repo: repo, path: old) } }
     }
 
     /// A worktree of the chat's own, on a new branch from the chosen base.
@@ -200,17 +205,22 @@ struct EnvironmentCard: View {
         guard let repo, movable else { return }
         busy = true
         error = nil
-        let old = ownWorktree ? cwd : nil
+        let old = ownWorktree && session.record?.managedWorktree == cwd ? cwd : nil
         let from = base ?? branches.first
-        let name = "pw/chat-" + session.id.replacingOccurrences(of: "h-", with: "") + "-" + String(UUID().uuidString.prefix(4)).lowercased()
+        let name = (Store.shared.board(session.boardID)?.options.prefix ?? "pw/") + "chat-" + session.id.replacingOccurrences(of: "h-", with: "") + "-" + String(UUID().uuidString.prefix(4)).lowercased()
         Task.detached {
             if let from, from.contains("/") { Git.run(["fetch", "--quiet", String(from.split(separator: "/")[0])], in: repo, timeout: 20) }
             let r = Git.addWorktree(repo: repo, name: name, base: from)
-            if case .success = r, let old { Git.removeWorktree(repo: repo, path: old) }
             await MainActor.run {
                 busy = false
                 switch r {
-                case .success(let path): session.updateRecord { $0.cwd = path }
+                case .success(let path):
+                    guard movable else {
+                        DispatchQueue.global().async { Git.removeWorktree(repo: repo, path: path) }
+                        return
+                    }
+                    session.updateRecord { $0.cwd = path; $0.managedWorktree = path }
+                    if let old { DispatchQueue.global().async { Git.removeWorktree(repo: repo, path: old) } }
                 case .failure(let e): error = e.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
                 }
             }
@@ -219,7 +229,7 @@ struct EnvironmentCard: View {
 
     /// A worktree Pitwall made for a chat (`.worktrees/pw-chat-…`); its top folder.
     static func ownWorktree(_ dir: String) -> String? {
-        guard dir.contains("/.worktrees/pw-chat-") else { return nil }
+        guard dir.contains("/.worktrees/"), (dir as NSString).lastPathComponent.range(of: #"chat-[a-f0-9]{4,8}(?:-[a-f0-9]{4})?$"#, options: .regularExpression) != nil else { return nil }
         return dir
     }
 

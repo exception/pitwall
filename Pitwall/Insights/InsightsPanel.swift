@@ -74,7 +74,7 @@ private struct RecordingRow: View {
 
 struct InsightsPanel: View {
     enum Tab: String, CaseIterable {
-        case suggestions = "Suggestions", activity = "Activity", schedule = "Schedule"
+        case suggestions = "Suggestions", activity = "Activity", usage = "Usage", schedule = "Schedule"
     }
 
     @ObservedObject var model: AppModel
@@ -129,8 +129,18 @@ struct InsightsPanel: View {
                             .font(.callout).foregroundStyle(.secondary)
                     }
                     switch model.insightsTab {
-                    case .suggestions: suggestions
+                    case .suggestions:
+                        let totals = service.totals()
+                        if totals[.edits, default: 0] >= 6 && totals[.commands, default: 0] >= 6 {
+                            Card {
+                                Text("Automate build and review").font(.headline)
+                                Text("This week you made \(totals[.edits, default: 0]) edits and ran \(totals[.commands, default: 0]) commands. Try a reviewer and a test step after implementation.").foregroundStyle(.secondary)
+                                Button("Open workflows") { model.showSettings(.workflows) }
+                            }
+                        }
+                        suggestions
                     case .activity: WorkflowActivity()
+                    case .usage: AgentUsage(model: model)
                     case .schedule: ReviewSchedule()
                     }
                 }
@@ -363,6 +373,7 @@ private struct WorkflowActivity: View {
                     metric("Effort changes", counts[.effortChanges] ?? 0)
                 }
                 if service.options.categories.contains(.waits) {
+                    metric("Time waiting for approvals", duration(counts[.waitSeconds] ?? 0))
                     metric("Approval decisions", counts[.approvals] ?? 0)
                     metric("Denied requests", counts[.denials] ?? 0)
                     if let n = counts[.approvals], n > 0 {
@@ -381,6 +392,7 @@ private struct WorkflowActivity: View {
                     metric("Reads and searches", counts[.reads] ?? 0)
                     metric("Other tools", counts[.otherTools] ?? 0)
                     metric("Tool failures", counts[.failedTools] ?? 0)
+                    metric("Immediate retries", counts[.retries] ?? 0)
                 }
                 if let n = counts[.outputTokens] { metric("Reported output tokens", n.formatted()) }
                 if let n = counts[.costMicros] { metric("Estimated Claude cost", (Double(n) / 1e6).formatted(.currency(code: "USD"))) }

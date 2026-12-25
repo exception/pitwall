@@ -18,6 +18,7 @@ enum HarnessSlash {
                   argumentHint: "<name>", source: .app),
             .init(name: effort, description: "Set reasoning: " + e.efforts(for: s.chosenModel).map(\.id).joined(separator: ", "),
                   argumentHint: "<level>", source: .app),
+            .init(name: "workflow", description: "Open a saved team or create a workflow", source: .app),
             .init(name: archive, description: "Put this chat away (it keeps everything)", source: .app),
         ]
         guard e.kind == .claude else { return out }
@@ -30,7 +31,7 @@ enum HarnessSlash {
 
     /// What a Pitwall command does, for typed text like "/model opus".
     enum Action: Equatable {
-        case newChat, fork, archive
+        case newChat, fork, archive, workflow(String)
         case setModel(String), setEffort(String)
         /// Known command, bad argument: say why.
         case invalid(String)
@@ -47,6 +48,7 @@ enum HarnessSlash {
         case new, clear: return .newChat
         case fork: return .fork
         case archive: return .archive
+        case "workflow": return .workflow(arg)
         case model:
             guard !arg.isEmpty else { return .invalid("Which model? " + engine.models.map(\.id).joined(separator: ", ")) }
             if let m = engine.models.first(where: { $0.id.lowercased() == arg || $0.label.lowercased() == arg })

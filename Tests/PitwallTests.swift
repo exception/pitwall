@@ -61,6 +61,13 @@ final class PitwallTests: XCTestCase {
         let pr = PRInfo.parse(Data(json.utf8))!
         XCTAssertEqual(pr.checks.map(\.name), ["CI / test", "CI / lint", "vercel"])
         XCTAssertEqual(pr.checks.filter(\.failed).first?.runID, "123")
+        XCTAssertEqual(pr.tileStatus.state, .error)
+        XCTAssertTrue(pr.tileStatus.message.contains("1 check failing"))
+        XCTAssertTrue(pr.tileStatus.message.contains("CI / test"))
+        var merged = pr
+        merged.state = "MERGED"
+        XCTAssertEqual(merged.tileStatus.state, .done)
+        XCTAssertEqual(merged.tileStatus.message, "Merged")
         XCTAssertTrue(pr.checks[1].pending)
         XCTAssertFalse(pr.checks[2].pending || pr.checks[2].failed)
         XCTAssertEqual(pr.comments.map(\.author), ["ann", "bob"])

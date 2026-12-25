@@ -61,6 +61,8 @@ struct DaemonResponse: Codable {
     var sessions: [SessionInfo]?
     var session: SessionInfo?
     var created: Bool?
+    /// Number of logged chat lines before the live stream. Older daemons omit it.
+    var replayLines: Int?
     var text: String?
 }
 

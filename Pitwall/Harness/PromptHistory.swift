@@ -14,8 +14,10 @@ struct PromptHistory {
     static func entries(_ items: [ChatItem]) -> [String] {
         var out: [String] = []
         for item in items where item.parent == nil {
-            guard case .user(let raw) = item.kind, WallMessage(raw) == nil else { continue }
-            let text = Attachments.split(raw).text
+            guard case .user(let raw) = item.kind else { continue }
+            let visible = ConversationTransfer.visiblePrompt(raw)
+            guard WallMessage(visible) == nil else { continue }
+            let text = Attachments.split(visible).text
             let entry: String
             if let sh = ShellBlock.parse(text) {
                 entry = sh.text.isEmpty ? sh.blocks.last.map { "! " + $0.command } ?? "" : sh.text

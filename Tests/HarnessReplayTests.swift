@@ -290,7 +290,7 @@ final class HarnessReplayTests: XCTestCase {
         s.setModel("haiku")   // replaces the note it just left
         s.setEffort("low")
         let notes = s.items.compactMap { if case .divider(let t) = $0.kind { return t }; return nil }
-        XCTAssertEqual(notes, ["Model set to Haiku · from next turn", "Effort set to low · from next turn"])
+        XCTAssertEqual(notes, ["Model set to Haiku (from next turn)", "Effort set to low (from next turn)"])
         s.setEffort("low")    // no change, no note
         XCTAssertEqual(s.items.filter { if case .divider = $0.kind { return true }; return false }.count, 2)
     }

@@ -62,7 +62,7 @@ struct InboxView: View {
             ? h.selectedSessionID : nil
         for r in h.activeSessions {
             let agent = h.agent(r.agentID)?.name
-            let title = agent.map { "\($0) · \(r.displayTitle)" } ?? r.displayTitle
+            let title = agent.map { "\($0)  \(r.displayTitle)" } ?? r.displayTitle
             let target = Target.chat(board: b.id, session: r.id)
             let live = HarnessSessions.shared.existing(r.id)
             let asks = live?.items.compactMap { i -> PermissionAsk? in if case .ask(let a) = i.kind, a.answer == nil { return a }; return nil } ?? []
@@ -73,7 +73,7 @@ struct InboxView: View {
                 }
                 continue
             }
-            guard r.id != open else { continue }
+            guard !r.isSnoozed, r.id != open else { continue }
             switch r.state {
             case .waiting: out.append(Item(id: "cw-" + r.id, kind: .waiting, title: title, since: r.lastActiveAt, message: r.preview, board: b, target: target))
             case .error: out.append(Item(id: "ce-" + r.id, kind: .error, title: title, since: r.lastActiveAt, message: r.preview, board: b, target: target))

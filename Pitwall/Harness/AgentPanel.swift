@@ -2,9 +2,15 @@ import SwiftUI
 
 extension AppModel {
     func updateAgent(_ id: String, _ change: @escaping (inout HarnessAgent) -> Void) {
+        let previous = board
         store.update(boardID) { b in
             guard let i = b.harness?.agents.firstIndex(where: { $0.id == id }) else { return }
             change(&b.harness!.agents[i])
+        }
+        let old = previous.harness?.agent(id)
+        let new = board.harness?.agent(id)
+        if old?.permissionMode != new?.permissionMode || old?.loadout?.permissionMode != new?.loadout?.permissionMode {
+            HarnessSessions.shared.permissionsChanged(from: previous)
         }
     }
 }

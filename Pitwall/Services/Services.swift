@@ -82,6 +82,7 @@ enum Git {
 
     /// Creates `<repo>/.worktrees/<name>` on a new branch (from `base`, else HEAD). Returns its path.
     static func addWorktree(repo: String, name: String, base: String? = nil) -> Result<String, Error> {
+        if let base, !WorkspaceOptions.validRef(base) { return .failure(WorkspaceIssue.invalidBranch) }
         let safe = name.lowercased().replacingOccurrences(of: "[^a-z0-9._/-]+", with: "-", options: .regularExpression)
             .trimmingCharacters(in: CharacterSet(charactersIn: "-/"))
         let dirName = safe.replacingOccurrences(of: "/", with: "-")
@@ -107,7 +108,7 @@ enum Git {
     }
 
     static func removeWorktree(repo: String, path: String) {
-        run(["worktree", "remove", "--force", path], in: repo)
+        run(["worktree", "remove", path], in: repo)
     }
 }
 

@@ -146,7 +146,7 @@ final class LoadoutTests: XCTestCase {
         session.editLoadout(.session, restart: true, note: ("skill-spec", "spec on")) { $0.skills = ["spec": true] }
         session.editLoadout(.session, restart: true, note: ("mcp-sentry", "sentry on")) { $0.integrations = ["sentry": true] }
         let dividers = session.items.compactMap { i -> String? in if case .divider(let t) = i.kind { return t }; return nil }
-        XCTAssertEqual(dividers, ["spec on · sentry on"])
+        XCTAssertEqual(dividers, ["spec on  sentry on"])
     }
 
     func testDelegationUsesOnlyTheCurrentTurnsOwnAnswer() {

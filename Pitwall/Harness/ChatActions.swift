@@ -92,6 +92,7 @@ extension HarnessSession {
         r.model = model ?? rec.model
         r.effort = rec.effort
         r.permissionMode = rec.permissionMode
+        r.permissionCeiling = permissionCeiling
         Store.shared.update(boardID) { b in
             b.harness?.sessions.append(r)
             b.harness?.selectedSessionID = r.id

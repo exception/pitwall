@@ -57,12 +57,19 @@ extension CanvasController {
             let dir = target.root ?? NSHomeDirectory()
             var cwd = dir
             var branch: String?
-            if worktree, Git.toplevel(dir) != nil, let wt = makeWorktree(task: task, in: dir) { cwd = wt.path; branch = wt.branch }
+            if worktree, Git.toplevel(dir) != nil {
+                guard let wt = makeWorktree(task: task, in: dir, options: target.options) else {
+                    return .failure(PortalError("couldn't create an isolated worktree"))
+                }
+                cwd = wt.path
+                branch = wt.branch
+            }
             let prompt = agent == .claude
                 ? Portals.agentPrompt(source: source, sourceBoard: sourceBoard, target: target, cwd: cwd, branch: branch, task: task) : task
             let id = creating(on: target.id, quiet: true) {
                 newAgent(task: task, repo: cwd, worktree: false, agent: agent, at: at, prompt: prompt)
             }
+            guard let id else { return .failure(PortalError("couldn't create the agent")) }
             if let branch { store.updateTile(id) { $0.branch = branch; $0.worktree = cwd } }
             let p = Portal(a: PortalEnd(boardID: sourceBoard.id, tileID: source.id), b: PortalEnd(boardID: target.id, tileID: id),
                            openedBy: by.rawValue, task: task)

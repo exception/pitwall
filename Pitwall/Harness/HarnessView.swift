@@ -26,13 +26,12 @@ extension AppModel {
     }
 
     /// A workspace opened in Harness mode for the first time gets an agent.
-
-
     func ensureHarness() {
         guard board.harness?.agents.isEmpty ?? true else { return }
         store.update(boardID) { b in
             var h = b.harness ?? HarnessData()
-            h.agents.append(HarnessAgent(name: "Claude", engine: .claude, colorIndex: 1))
+            let engine = b.options.provider ?? .claude
+            h.agents.append(HarnessAgent(name: engine == .claude ? "Claude" : "Codex", engine: engine, colorIndex: 1))
             b.harness = h
         }
     }
@@ -70,12 +69,31 @@ extension AppModel {
     }
 
     @discardableResult
-    func newChat(agentID: String? = nil) -> String? {
+    func newChat(agentID: String? = nil, first: FirstDraft? = nil) -> String? {
         if settingsSection != nil { panel = nil }
         ensureHarness()
-        guard let agent = agentID.flatMap({ harness.agent($0) }) ?? harness.agents.first else { return nil }
-        let r = HarnessSessionRecord(agentID: agent.id, cwd: board.root ?? Self.scratchFolder(agent))
+        var preferred = agentID
+        if preferred == nil, let engine = board.options.provider {
+            preferred = harness.agents.first { $0.engine == engine && $0.local == nil }?.id ?? addAgent(engine: engine)
+        }
+        guard let agent = preferred.flatMap({ harness.agent($0) }) ?? harness.agents.first else { return nil }
+        let cwd = board.root ?? Self.scratchFolder(agent)
+        var r = HarnessSessionRecord(agentID: agent.id, cwd: cwd)
+        if let first {
+            guard !first.isEmpty, harness.session(first.id) == nil else { return nil }
+            r.id = first.id
+            r.loadout = first.overrides.isEmpty ? nil : first.overrides
+        }
+        if first?.worktree ?? board.options.chatWorktree ?? false {
+            guard board.root != nil, let wt = controller?.makeWorktree(task: "chat " + String(r.id.dropFirst(2)), in: cwd) else {
+                toast(.init(kind: .error, title: "Couldn’t create a worktree", body: "Check this workspace’s folder and base branch."))
+                return nil
+            }
+            r.cwd = wt.path
+            r.managedWorktree = wt.path
+        }
         store.update(boardID) { b in
+            if first != nil { b.harness?.firstDraft = nil }
             b.harness?.sessions.append(r)
             b.harness?.selectedSessionID = r.id
         }
@@ -105,13 +123,15 @@ extension AppModel {
         let isKey = controller?.canvas.window?.isKeyWindow ?? true
         let looking = NSApp.isActive && isKey && s.boardID == boardID && board.currentMode == .harness
             && harness.selectedSessionID == s.id
-        if looking { return }
+        let inline = s.boardID == boardID && board.currentMode == .harness && settingsSection == nil &&
+            harness.selectedSessionID.map { harness.descendants($0).contains(where: { $0.id == s.id }) } == true
+        if looking || (inline && isKey && NSApp.isActive) { return }
         // Open on screen (the app just isn't frontmost): the card is already there.
         let onScreen = settingsSection == nil && s.boardID == boardID && board.currentMode == .harness && harness.selectedSessionID == s.id
         let title = [s.agent?.name, s.record?.displayTitle].compactMap { $0 }.joined(separator: "  ")
         let body = s.openAsks.first.map { "Wants to use \($0.tool): \($0.summary)" } ?? "Needs your input"
         let prefs = Prefs.shared
-        if prefs.toasts && !onScreen {
+        if prefs.toasts && !onScreen && !inline {
             toasts.removeAll { $0.chatSessionID == s.id }
             toast(.init(kind: .attention, title: title, body: body, tileID: nil, chatBoardID: s.boardID, chatSessionID: s.id))
         }
@@ -204,7 +224,7 @@ extension AppModel {
     /// The same without a window (the Mini App).
     static func deleteChat(_ id: String, boardID: String) {
         let store = Store.shared
-        guard let rec = store.board(boardID)?.harness?.session(id) else { return }
+        guard let previous = store.board(boardID), let rec = previous.harness?.session(id) else { return }
         HarnessSessions.shared.existing(id)?.shutDown()
         HarnessSessions.shared.forget(id)
         store.update(boardID) { b in
@@ -217,6 +237,7 @@ extension AppModel {
             }
             b.harness = h
         }
+        HarnessSessions.shared.permissionsChanged(from: previous)
         DispatchQueue.global().async {
             Sessions.kill(id)
             let fm = FileManager.default
@@ -238,21 +259,72 @@ extension AppModel {
 struct HarnessView: View {
     @ObservedObject var model: AppModel
 
+    @AppStorage("reviewFraction", store: UserDefaults.pitwall) private var fraction = 0.5
+    @GestureState private var drag: CGFloat = 0
+
+    private func reviewWidth(_ width: CGFloat, delta: CGFloat) -> CGFloat {
+        min(width - 335, max(310, width * fraction - delta))
+    }
+
+    private func handle(_ width: CGFloat) -> some View {
+        Divider()
+            .overlay {
+                Color.clear.frame(width: 9).contentShape(Rectangle())
+                    .onHover { if $0 { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() } }
+                    .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                        .updating($drag) { event, offset, _ in offset = event.translation.width }
+                        .onEnded { event in fraction = reviewWidth(width, delta: event.translation.width) / width })
+                    .onTapGesture(count: 2) { fraction = 0.5 }
+                    .accessibilityLabel("Review width")
+                    .accessibilityAdjustableAction { direction in
+                        fraction = reviewWidth(width, delta: direction == .increment ? -30 : 30) / width
+                    }
+            }.zIndex(1)
+    }
+
     var body: some View {
-        HStack(spacing: 0) {
-            if let s = model.selectedSession {
-                if let sub = model.openSubagent, sub.chat == s.id {
-                    SubagentPane(model: model, session: s, id: sub.id).id(sub.id)
+        GeometryReader { area in
+            HStack(spacing: 0) {
+                if let s = model.selectedSession {
+                    if let sub = model.openSubagent, sub.chat == s.id {
+                        SubagentPane(model: model, session: s, id: sub.id).id(sub.id)
+                    } else {
+                        // Keep the composer mounted while changing panels. An AppKit split
+                        // can silently collapse a newly inserted pane in a small window.
+                        GeometryReader { proxy in
+                            let width = proxy.size.width
+                            let view = model.inspection.flatMap { $0.owner == s.id && model.panel == nil ? $0 : nil }
+                            let target = view.flatMap { HarnessSessions.shared.session($0.target, boardID: s.boardID) }
+                            let compact = width < 660
+                            let cover = compact && target != nil
+                            let panelWidth = compact ? width : reviewWidth(width, delta: drag)
+                            let chatWidth = max(0, width - (target == nil || compact ? 0 : panelWidth + 1))
+                            let height = proxy.size.height
+                            HStack(spacing: 0) {
+                                ChatPane(model: model, session: s, width: chatWidth, compactLoadout: area.size.width < 720).id(s.id)
+                                    .frame(width: chatWidth, height: height)
+                                    .frame(width: cover ? 0 : chatWidth).clipped()
+                                    .disabled(cover).accessibilityHidden(cover)
+                                if let target, let view {
+                                    if !compact { handle(width).frame(width: 1, height: height) }
+                                    ReviewPanel(model: model, session: target, owner: s, chat: view.chat)
+                                        .id(view).frame(width: panelWidth, height: height).clipped()
+                                }
+                            }
+                            .frame(width: width, height: height, alignment: .topLeading)
+                            .onChange(of: cover) { _, covered in
+                                if !covered { model.harnessFocusToken += 1 }
+                            }
+                        }
+                    }
+                    if area.size.width >= 720 && model.loadoutOpen && model.panel != .insights && model.inspection?.owner != s.id {
+                        Divider().opacity(0.6)
+                        LoadoutPanel(model: model, session: s).id(s.id)
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                    }
                 } else {
-                    ChatPane(model: model, session: s).id(s.id)
+                    HarnessEmpty(model: model).id(model.boardID)
                 }
-                if model.loadoutOpen && model.panel != .insights {
-                    Divider().opacity(0.6)
-                    LoadoutPanel(model: model, session: s).id(s.id)
-                        .transition(.move(edge: .trailing).combined(with: .opacity))
-                }
-            } else {
-                HarnessEmpty(model: model)
             }
         }
         .animation(Motion.when(Motion.ease(0.3)), value: model.loadoutOpen)
@@ -369,21 +441,23 @@ struct HarnessSidebar: View {
             $0.kind == .agent && $0.delegatedBy.map(chatIDs.contains) == true
         }, by: { $0.delegatedBy! })
         let waitingTiles = active.flatMap { started[$0.id] ?? [] }.filter { $0.state == .waiting }
-        let favorites = active.filter { $0.favorite == true && !needIDs.contains($0.id) }.sorted { $0.lastActiveAt > $1.lastActiveAt }
+        let favorites = active.filter { !$0.isSnoozed && $0.favorite == true && !needIDs.contains($0.id) }.sorted { $0.lastActiveAt > $1.lastActiveAt }
         // Across agents, minus what's already listed above. With one agent its
         // own list is already the recent one.
         let nested = h.sidebarChildren
         let nestedIDs = Set(nested.values.joined().map(\.id))
+        let sections = ChatSection.groups(active, excluding: nestedIDs.union(needIDs).union(favorites.map(\.id)), smart: model.board.options.smartSections ?? true)
+        let grouped = Set(sections.flatMap { $0.chats.map(\.id) })
         let recent = h.agents.count > 1
-            ? Array(active.filter { $0.favorite != true && !needIDs.contains($0.id) && !nestedIDs.contains($0.id) }
+            ? Array(active.filter { $0.favorite != true && !needIDs.contains($0.id) && !nestedIDs.contains($0.id) && !grouped.contains($0.id) }
                 .sorted { $0.lastActiveAt > $1.lastActiveAt }.prefix(4))
             : []
         // Each chat shows once: Needs you, then Favorites, then Recent, then its agent.
-        let above = nestedIDs.union(needIDs).union(favorites.map(\.id)).union(recent.map(\.id))
+        let above = grouped.union(nestedIDs).union(needIDs).union(favorites.map(\.id)).union(recent.map(\.id))
         let finished = active.filter { hints.hints[$0.id] != nil }
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 1) {
-                action("square.and.pencil", "New chat", key: "⌘N") { model.newChat() }
+                action("square.and.pencil", "New chat", key: "⌘N") { model.beginChat() }
                 Button { addingAgent.toggle() } label: {
                     HStack(spacing: 10) {
                         Image(systemName: "person.badge.plus").frame(width: 20)
@@ -397,12 +471,12 @@ struct HarnessSidebar: View {
                 .popover(isPresented: $addingAgent, arrowEdge: .trailing) {
                     AddAgentPicker(add: { e in
                         let id = model.addAgent(engine: e)
-                        model.newChat(agentID: id)
+                        model.beginChat(agentID: id)
                         // Straight to naming it, once this popover has gone.
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { model.editingAgentID = id }
                     }, templateFolder: model.board.root, addTemplate: { t in
                         let id = model.addAgent(from: t)
-                        model.newChat(agentID: id)
+                        model.beginChat(agentID: id)
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { model.editingAgentID = id }
                     }, close: { addingAgent = false })
                 }
@@ -420,6 +494,13 @@ struct HarnessSidebar: View {
                         section("favorites", "Favorites", count: favorites.count, collapsed: collapsed)
                         if !collapsed.contains("favorites") {
                             ForEach(favorites) { r in chat(r, agent: h.agent(r.agentID), avatar: true, started: started, nested: nested, collapsed: collapsed) }
+                        }
+                        Spacer().frame(height: 10)
+                    }
+                    ForEach(sections) { group in
+                        section(group.id, group.label, count: group.chats.count, collapsed: collapsed)
+                        if !collapsed.contains(group.id) {
+                            ForEach(group.chats) { r in chat(r, agent: h.agent(r.agentID), avatar: true, started: started, nested: nested, collapsed: collapsed) }
                         }
                         Spacer().frame(height: 10)
                     }
@@ -446,7 +527,7 @@ struct HarnessSidebar: View {
                                 .accessibilityLabel("Agent \(a.name)")
                                 .contextMenu {
                                     Button("Edit \(a.name)…") { model.editingAgentID = a.id }
-                                    Button("New chat with \(a.name)") { model.newChat(agentID: a.id) }
+                                    Button("New chat with \(a.name)") { model.beginChat(agentID: a.id) }
                                     Divider()
                                     Button("Move up") { model.moveAgent(a.id, by: -1) }.disabled(h.agents.first?.id == a.id)
                                     Button("Move down") { model.moveAgent(a.id, by: 1) }.disabled(h.agents.last?.id == a.id)
@@ -457,7 +538,7 @@ struct HarnessSidebar: View {
                                     AgentPanel(model: model, agentID: a.id)
                                 }
                                 Spacer()
-                                Button { model.newChat(agentID: a.id) } label: { Image(systemName: "plus") }
+                                Button { model.beginChat(agentID: a.id) } label: { Image(systemName: "plus") }
                                     .buttonStyle(.plain).foregroundStyle(.secondary)
                                     .help("New chat with \(a.name)")
                             }
@@ -773,7 +854,20 @@ struct HarnessSidebar: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(r.displayTitle), \(r.state.label)\(fav ? ", favorite" : "")\(paired.isEmpty ? "" : ", paired")\(children > 0 ? ", \(children) agents" : "")")
         .contextMenu {
+            if model.harness.selectedSessionID != nil {
+                Button("Review changes") { model.inspect(r.id) }
+                if r.id != model.harness.selectedSessionID { Button("Open beside chat") { model.inspect(r.id, chat: true) } }
+            }
             Button(fav ? "Remove from Favorites" : "Add to Favorites") { model.toggleFavorite(r.id) }
+            if r.isSnoozed {
+                Button("Wake now") { model.snooze(r.id, until: nil) }
+            } else if r.state != .waiting && r.state != .error {
+                Menu("Snooze") {
+                    Button("For an hour") { model.snooze(r.id, until: Date().addingTimeInterval(3600)) }
+                    Button("Until tomorrow at 9 AM") { model.snooze(r.id, until: Calendar.current.date(byAdding: .hour, value: 9, to: Calendar.current.startOfDay(for: Date().addingTimeInterval(86400)))) }
+                }
+            }
+            if r.reviewPending == true { Button("Mark reviewed") { model.setReviewed(r.id) } }
             let others = model.harness.activeSessions.filter { $0.id != r.id }.sorted { $0.lastActiveAt > $1.lastActiveAt }
             if !others.isEmpty {
                 Menu("Pair with Chat") {
@@ -1063,21 +1157,24 @@ struct DeleteChatAlert: ViewModifier {
     }
 }
 
-struct HarnessEmpty: View {
-    @ObservedObject var model: AppModel
-    var body: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "bubble.left.and.text.bubble.right").font(.system(size: 34)).foregroundStyle(.tertiary)
-            Text("Start a chat with an agent").font(.system(size: 17, weight: .semibold))
-            Text("It works in \(model.board.root.map { ($0 as NSString).lastPathComponent } ?? "a scratch folder"), keeps running when you close Pitwall, and asks here before it does anything risky.")
-                .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: 380)
-            Button("New chat") { model.newChat() }.keyboardShortcut("n").controlSize(.large).buttonStyle(.borderedProminent)
+// MARK: Chat
+
+/// Wait until AppKit installs the shared field editor before clearing the
+/// automatic select-all. Focus restored by mouse or with a selection is left alone.
+func restoreDraftCaret(model: AppModel, text: String, sessionID: String? = nil) {
+    guard !text.isEmpty else { return }
+    let board = model.boardID
+    DispatchQueue.main.async {
+        guard model.boardID == board, model.board.currentMode == .harness,
+              model.settingsSection == nil, model.harness.selectedSessionID == sessionID,
+              let editor = model.controller?.canvas.window?.firstResponder as? NSTextView,
+              editor.isFieldEditor, editor.string == text else { return }
+        let length = text.utf16.count
+        if editor.selectedRange() == NSRange(location: 0, length: length) {
+            editor.setSelectedRange(NSRange(location: length, length: 0))
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
-
-// MARK: Chat
 
 struct ChatPane: View {
     @ObservedObject var model: AppModel
@@ -1091,8 +1188,14 @@ struct ChatPane: View {
     @State private var atBottom = true
     /// Files to send with the next message (copies in the chat's folder).
     @State private var files: [URL]
-    @State private var dropping = false
-    @State private var pasteMonitor: Any?
+    @StateObject private var voice = VoiceDraft()
+    let composerWidth: CGFloat
+    let compactLoadout: Bool
+    @State private var showCompactLoadout = false
+    private func dictate() {
+        let before = draft
+        voice.start { text in draft = before + (before.isEmpty ? "" : " ") + text }
+    }
     /// The `/` menu: skills and commands, and Pitwall's own.
     @StateObject private var slashCatalog = SlashCatalog()
     @State private var slashIndex = 0
@@ -1100,9 +1203,11 @@ struct ChatPane: View {
     /// Why a Pitwall command didn't run ("No model …"), shown in place of the key hints.
     @State private var slashNote: String?
 
-    init(model: AppModel, session: HarnessSession) {
+    init(model: AppModel, session: HarnessSession, width: CGFloat, compactLoadout: Bool = false) {
+        self.compactLoadout = compactLoadout
         self.model = model
         self.session = session
+        composerWidth = width
         _floor = State(initialValue: session.items.count)
         _draft = State(initialValue: session.record?.draft ?? "")
         _files = State(initialValue: session.pendingFiles)
@@ -1114,29 +1219,6 @@ struct ChatPane: View {
         withAnimation(Motion.when(.snappy)) { files += new }
         session.pendingFiles = files
         focused = true
-    }
-
-    private func chooseFiles() {
-        let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = true
-        panel.prompt = "Attach"
-        guard panel.runModal() == .OK else { return }
-        attach(panel.urls.compactMap { Attachments.importFile($0, chat: session.id) })
-    }
-
-    /// ⌘V with an image or files on the pasteboard attaches them; text pastes as usual.
-    private func installPasteMonitor() {
-        guard pasteMonitor == nil else { return }
-        pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
-            guard focused, model.settingsSection == nil, e.window === model.controller?.canvas.window,
-                  e.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
-                  e.charactersIgnoringModifiers == "v",
-                  let urls = Attachments.fromPasteboard(.general, chat: session.id) else { return e }
-            attach(urls)
-            return nil
-        }
     }
 
     /// Keeps the unsent text with the chat, so it's there when you come back.
@@ -1159,15 +1241,7 @@ struct ChatPane: View {
     private func restoreInsertionPoint() {
         guard restoringDraft else { return }
         restoringDraft = false
-        DispatchQueue.main.async {
-            guard focused, model.harness.selectedSessionID == session.id,
-                  let editor = model.controller?.canvas.window?.firstResponder as? NSTextView,
-                  editor.isFieldEditor, editor.string == draft else { return }
-            let length = editor.string.utf16.count
-            if editor.selectedRange() == NSRange(location: 0, length: length) {
-                editor.setSelectedRange(NSRange(location: length, length: 0))
-            }
-        }
+        restoreDraftCaret(model: model, text: draft, sessionID: session.id)
     }
 
     var body: some View {
@@ -1179,32 +1253,58 @@ struct ChatPane: View {
             if let record, record.isArchived { ArchivedBanner(model: model, record: record) }
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 14) {
-                        // Subagents' steps nest under the call that started them.
-                        ForEach(session.items.filter { $0.parent == nil }) { item in
-                            ChatItemView(item: item, session: session)
-                                .contextMenu { MessageMenu(item: item, session: session) }
-                                .arrive(item.id, in: session, eligible: item.arrives && (session.position(of: item.id) ?? 0) >= floor)
-                                .id(item.id)
+                    if session.loaded {
+                        LazyVStack(alignment: .leading, spacing: 14) {
+                            if let transfer = record?.transfer {
+                                DisclosureGroup("Continued from “\(transfer.title)”") {
+                                    Text(transfer.context).textSelection(.enabled).font(.callout)
+                                    Button("Open original") { model.selectSession(transfer.source) }
+                                        .disabled(model.harness.session(transfer.source) == nil)
+                                }.foregroundStyle(.secondary)
+                            }
+                            // Subagents' steps nest under the call that started them.
+                            ForEach(session.items.filter { $0.parent == nil }) { item in
+                                ChatItemView(item: item, session: session, annotated: { _, copy in attach([copy]) })
+                                    .contextMenu {
+                                        if case .assistant(let text) = item.kind {
+                                            Button("Quote in reply") {
+                                                var quote = text
+                                                if let view = model.controller?.canvas.window?.firstResponder as? NSTextView,
+                                                   view.selectedRange().length > 0 {
+                                                    let selected = (view.string as NSString).substring(with: view.selectedRange())
+                                                    if text.contains(selected) { quote = selected }
+                                                }
+                                                draft += (draft.isEmpty ? "" : "\n") + "> " + quote.replacingOccurrences(of: "\n", with: "\n> ") + "\n"
+                                                focused = true
+                                            }
+                                        }
+                                        MessageMenu(item: item, session: session)
+                                    }
+                                    .arrive(item.id, in: session, eligible: item.arrives && (session.position(of: item.id) ?? 0) >= floor)
+                                    .id(item.id)
+                            }
+                            ForEach(session.shellRuns) { run in
+                                ShellRunCard(run: run, session: session, agentName: agent?.name ?? "the agent").id(run.id)
+                            }
+                            if !session.liveText.isEmpty {
+                                (session.liveThinking ? AnyView(ThinkingView(text: session.liveText, live: true)) : AnyView(MessageText(text: session.liveText, streaming: true)))
+                                    .id("live")
+                            }
+                            Color.clear.frame(height: 8).id("bottom")
                         }
-                        ForEach(session.shellRuns) { run in
-                            ShellRunCard(run: run, session: session, agentName: agent?.name ?? "the agent").id(run.id)
-                        }
-                        if !session.liveText.isEmpty {
-                            (session.liveThinking ? AnyView(ThinkingView(text: session.liveText, live: true)) : AnyView(MessageText(text: session.liveText, streaming: true)))
-                                .id("live")
-                        }
-                        Color.clear.frame(height: 8).id("bottom")
+                        .padding(.horizontal, 28).padding(.vertical, 20)
+                        .frame(maxWidth: 820)
+                        .frame(maxWidth: .infinity)
                     }
-                    .padding(.horizontal, 28).padding(.vertical, 20)
-                    .frame(maxWidth: 820)
-                    .frame(maxWidth: .infinity)
-                    // Shown once the history is in, already at the bottom.
-                    .opacity(session.loaded ? 1 : 0)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay {
+                    if !session.loaded { ChatLoadingView(engine: session.engine.kind, progress: session.replayProgress) }
                 }
                 .onChange(of: session.loaded) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
                 .modifier(StickToBottom(stuck: $atBottom) { proxy.scrollTo("bottom", anchor: .bottom) })
                 .onChange(of: session.items.count) { _, _ in
+                    guard session.loaded else { return }
                     // Sending something pins the chat again.
                     if case .user? = session.items.last?.kind { atBottom = true }
                     if atBottom { proxy.scrollTo("bottom", anchor: .bottom) }
@@ -1214,7 +1314,7 @@ struct ChatPane: View {
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
                 .onChange(of: session.liveText.count / 40) { _, _ in
-                    if atBottom { proxy.scrollTo("bottom", anchor: .bottom) }
+                    if session.loaded && atBottom { proxy.scrollTo("bottom", anchor: .bottom) }
                 }
                 .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
                 .onChange(of: session.revealTool, initial: true) { _, target in
@@ -1224,7 +1324,7 @@ struct ChatPane: View {
                     DispatchQueue.main.async { proxy.scrollTo(target, anchor: .center) }
                 }
                 .overlay(alignment: .bottom) {
-                    if !atBottom {
+                    if session.loaded && !atBottom {
                         Button {
                             atBottom = true
                             withAnimation(Motion.when(Motion.ease(0.28))) { proxy.scrollTo("bottom", anchor: .bottom) }
@@ -1242,43 +1342,18 @@ struct ChatPane: View {
                 }
                 .animation(Motion.when(Motion.ease(0.18)), value: atBottom)
             }
+            .transcriptLinks(session)
             composer(record, agent)
         }
         .onAppear(perform: focusComposer)
         .onChange(of: focused) { _, active in if active { restoreInsertionPoint() } }
         .onChange(of: model.harnessFocusToken) { _, _ in focusComposer() }
         .onDisappear {
+            voice.stop(cancel: true)
             saveDraft()
             session.pendingFiles = files
-            if let m = pasteMonitor { NSEvent.removeMonitor(m); pasteMonitor = nil }
         }
-        .onAppear(perform: installPasteMonitor)
-        .onDrop(of: [.fileURL, .image], isTargeted: $dropping) { providers in
-            for p in providers {
-                if p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                    _ = p.loadObject(ofClass: URL.self) { url, _ in
-                        guard let url, let copy = Attachments.importFile(url, chat: session.id) else { return }
-                        DispatchQueue.main.async { attach([copy]) }
-                    }
-                } else {
-                    _ = p.loadObject(ofClass: NSImage.self) { img, _ in
-                        guard let img = img as? NSImage, let copy = Attachments.importImage(img, chat: session.id) else { return }
-                        DispatchQueue.main.async { attach([copy]) }
-                    }
-                }
-            }
-            return true
-        }
-        .overlay {
-            if dropping {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(Color(ns: Theme.blue), style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
-                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color(ns: Theme.blue).opacity(0.06)))
-                    .overlay(Label("Drop to attach", systemImage: "paperclip").font(.system(size: 14, weight: .semibold)).foregroundStyle(Color(ns: Theme.blue)))
-                    .padding(10)
-                    .allowsHitTesting(false)
-            }
-        }
+        .modifier(ComposerAttachments(model: model, chat: session.id, focused: $focused, attach: attach))
         // Saved a moment after typing stops too, so quitting doesn't lose it.
         .task(id: draft) {
             try? await Task.sleep(for: .milliseconds(800))
@@ -1299,7 +1374,7 @@ struct ChatPane: View {
                     .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             }
             Spacer(minLength: 0)
-            if let id = r?.delegation?.parentID, let parent = model.harness.session(id) {
+            if composerWidth >= 610, let id = r?.delegation?.parentID, let parent = model.harness.session(id) {
                 Button { model.selectSession(id) } label: {
                     Label("Reports to \(parent.displayTitle)", systemImage: "arrow.turn.up.left")
                         .font(.system(size: 11.5)).lineLimit(1).frame(maxWidth: 190, alignment: .trailing)
@@ -1308,11 +1383,11 @@ struct ChatPane: View {
                 .help("Open \(parent.displayTitle). This chat sends its final replies there.")
             }
             chip {
-                Circle().fill(Color(ns: Theme.color(for: session.state))).frame(width: 7, height: 7)
-                Text(session.running || session.state != .idle ? session.state.label : "Asleep")
+                if session.loaded { Circle().fill(Color(ns: Theme.color(for: session.state))).frame(width: 7, height: 7) }
+                Text(session.loaded ? (session.running || session.state != .idle ? session.state.label : "Asleep") : "Opening")
             }
-            if let c = session.costUSD, c >= 0.005 { chip { Text(String(format: "$%.2f", c)).monospacedDigit() } }
-            if let p = session.contextPct {
+            if composerWidth >= 560, let c = session.costUSD, c >= 0.005 { chip { Text(String(format: "$%.2f", c)).monospacedDigit() } }
+            if composerWidth >= 510, let p = session.contextPct {
                 chip {
                     ContextRing(pct: p).frame(width: 12, height: 12)
                     Text("\(p)%").monospacedDigit()
@@ -1324,7 +1399,7 @@ struct ChatPane: View {
                     Label("On the wall", systemImage: "rectangle.on.rectangle").font(.system(size: 11.5))
                 }
                 .buttonStyle(.plain).foregroundStyle(.secondary).help("This conversation is running in a terminal on the wall")
-            } else if session.canMoveToWall {
+            } else if session.canMoveToWall && composerWidth >= 470 {
                 if session.canContinueOnPhone {
                     Button { session.moveToWall(remote: true) } label: {
                         Image(systemName: "iphone").font(.system(size: 13)).foregroundStyle(.secondary).frame(width: 28, height: 24)
@@ -1338,10 +1413,13 @@ struct ChatPane: View {
                 }
                 .buttonStyle(.plain).help("Continue this conversation in a terminal on the wall")
             }
-            let showingLoadout = model.loadoutOpen && model.panel != .insights
+            ConversationActions(model: model, session: session, draft: $draft)
+            let showingLoadout = compactLoadout ? showCompactLoadout : model.loadoutOpen && model.panel != .insights && model.inspection?.owner != session.id
             Button {
                 if model.panel == .insights { model.panel = nil }
-                model.loadoutOpen = !showingLoadout
+                model.inspection = nil
+                if compactLoadout { showCompactLoadout.toggle() }
+                else { model.loadoutOpen = !showingLoadout }
             } label: {
                 Image(systemName: "sidebar.right").font(.system(size: 13))
                     .foregroundStyle(showingLoadout ? Color.primary : Color.secondary)
@@ -1350,6 +1428,9 @@ struct ChatPane: View {
             }
             .buttonStyle(.plain).help(showingLoadout ? "Hide loadout" : "Show loadout")
             .accessibilityLabel("Loadout")
+            .popover(isPresented: $showCompactLoadout, arrowEdge: .bottom) {
+                LoadoutPanel(model: model, session: session).frame(height: 430)
+            }
         }
         .padding(.leading, 20).padding(.trailing, 16)
         .frame(height: 56)
@@ -1364,27 +1445,30 @@ struct ChatPane: View {
     }
 
     private func composer(_ r: HarnessSessionRecord?, _ a: HarnessAgent?) -> some View {
-        let busy = session.state == .working || session.state == .waiting
+        let busy = session.loaded && (session.state == .working || session.state == .waiting)
         // `!` at the start runs a shell command instead of messaging the agent.
         let shell = draft.hasPrefix("!") && files.isEmpty
         let pink = Color(ns: Theme.shell)
         return VStack(spacing: 4) {
-            if let act = session.activity {
+            if session.loaded { ChildRequests(model: model, parent: session.id) }
+            if session.loaded, let act = session.activity {
                 ActivityBar(activity: act, tint: AgentAvatar.color(a), tokens: session.turnTokens,
                             persistent: session.turnEffort == "persistent", connectors: session.connectors,
                             jump: { session.revealTool = $0 })
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-            if let err = session.lastError {
+            if session.loaded, let err = session.lastError {
                 errorTab(err).zIndex(0)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             if !session.queued.isEmpty {
                 QueueTray(session: session, edit: { i in
                     // Back into the composer to change it.
-                    let t = session.queued[i]
+                    let parts = Attachments.split(session.queued[i])
+                    let t = Attachments.presentation(parts).text
                     session.dropQueued(i)
-                    draft = draft.isEmpty ? t : t + "\n" + draft
+                    attach(parts.files.map { URL(fileURLWithPath: $0) })
+                    if !t.isEmpty { draft = draft.isEmpty ? t : t + "\n" + draft }
                     focused = true
                 })
                 .zIndex(0)
@@ -1395,9 +1479,14 @@ struct ChatPane: View {
                     AttachmentStrip(files: files.map(\.path), removable: { i in
                         withAnimation(Motion.when(.snappy)) { _ = files.remove(at: i) }
                         session.pendingFiles = files
-                    }, thumb: 56)
+                    }, thumb: 56, chat: session.id, annotated: { source, copy in
+                        if let i = files.firstIndex(of: source) { files[i] = copy; session.pendingFiles = files }
+                        focused = true
+                    })
                     .padding(.top, 4)
                 }
+                if focused { ComposerMentions(session: session, board: model.board, draft: $draft) }
+                if let issue = voice.issue { Text(issue).foregroundStyle(.secondary).font(.caption) }
                 if showSlash {
                     SlashMenu(commands: slashMatches, selected: min(slashIndex, slashMatches.count - 1), onPick: completeSlash)
                         .padding(.bottom, 6)
@@ -1452,21 +1541,42 @@ struct ChatPane: View {
                         }
                         .foregroundStyle(shell ? pink : Color.primary)
                         .accessibilityLabel(shell ? "Shell command" : "Message")
+                        .onKeyPress(keys: [.space], phases: [.down, .up]) { key in
+                            guard key.modifiers.contains(.option) || (key.phase == .up && voice.active) else { return .ignored }
+                            if key.phase == .down { dictate() } else { voice.stop() }
+                            return .handled
+                        }
                 }
                 .font(.system(size: shell ? 13.5 : 14, design: shell ? .monospaced : .default))
+                if composerWidth < 610 {
+                    HStack(spacing: 6) {
+                        loadoutMenu(r, a)
+                        Spacer(minLength: 0)
+                    }
+                }
                 HStack(spacing: 8) {
-                    Button(action: chooseFiles) {
+                    Button(action: { Attachments.chooseFiles(chat: session.id, attach: attach) }) {
                         Image(systemName: "paperclip").font(.system(size: 13)).foregroundStyle(.secondary)
                             .frame(width: 26, height: 24).contentShape(Rectangle())
                     }
                     .buttonStyle(.plain).help("Attach files, images or videos (or paste or drop them)")
                     .accessibilityLabel("Attach")
-                    loadoutMenu(r, a).layoutPriority(1)
-                    EnvironmentPill(session: session, root: model.board.root)
-                    Spacer()
+                    PromptExtras(session: session, draft: $draft, files: $files)
+                    if !shell {
+                        Button {
+                            if voice.active { voice.stop() } else { dictate() }
+                        } label: {
+                            Image(systemName: voice.active ? "stop.circle.fill" : "mic").foregroundStyle(voice.active ? Color.red : Color.secondary)
+                        }.buttonStyle(.plain).help("Dictate on this Mac  Hold ⌥Space")
+                    }
+                    if composerWidth >= 610 { loadoutMenu(r, a).layoutPriority(1) }
+                    EnvironmentPill(session: session, root: model.board.root, compact: composerWidth < 410)
+                    Spacer(minLength: 0)
                     if shell {
                         Text("⏎ run in \(((r?.cwd ?? "~") as NSString).lastPathComponent)  output goes to \(a?.name ?? "the agent")")
                             .font(.system(size: 11)).foregroundStyle(pink.opacity(0.8)).lineLimit(1)
+                    } else if !session.loaded {
+                        Spacer(minLength: 0)
                     } else if let note = slashNote {
                         Text(note).font(.system(size: 11)).foregroundStyle(Color(ns: Theme.amberText)).lineLimit(1)
                     } else {
@@ -1493,7 +1603,7 @@ struct ChatPane: View {
                             .frame(width: 26, height: 26)
                             .background(Circle().fill(draft.isEmpty && files.isEmpty ? Color.secondary.opacity(0.4) : shell ? pink : Color(ns: Theme.blue)))
                     }
-                    .buttonStyle(.plain).disabled(draft.isEmpty && files.isEmpty).accessibilityLabel(shell ? "Run" : "Send")
+                    .buttonStyle(.plain).disabled(!session.loaded || (draft.isEmpty && files.isEmpty)).accessibilityLabel(shell ? "Run" : "Send")
                 }
             }
             .padding(14)
@@ -1505,7 +1615,7 @@ struct ChatPane: View {
             .shadow(color: .black.opacity(0.06), radius: 10, y: 3)
             .zIndex(1)
         }
-        .padding(.horizontal, 28).padding(.bottom, 18).padding(.top, 6)
+        .padding(.horizontal, composerWidth < 450 ? 12 : 28).padding(.bottom, 18).padding(.top, 6)
         .animation(.spring(duration: 0.3, bounce: 0.15), value: session.activity == nil)
         .animation(Motion.when(.spring(duration: 0.35, bounce: 0.18)), value: session.lastError)
         .animation(Motion.when(.spring(duration: 0.3, bounce: 0.12)), value: session.queued)
@@ -1568,16 +1678,20 @@ struct ChatPane: View {
             PickerPill {
                 ModelPickerLabel(engine: e.kind, name: modelLabel, effort: selectedEffort)
             } content: { close in
-                ModelPicker(engine: e, model: model, effort: effort, resolved: session.model, busy: busy,
-                            setModel: { session.setModel($0) }, setEffort: { session.setEffort($0) },
-                            speed: session.chosenSpeed, setSpeed: { session.setSpeed($0) }, close: close)
+                VStack(spacing: 0) {
+                    ModelPicker(engine: e, model: model, effort: effort, resolved: session.model, busy: busy,
+                                setModel: { session.setModel($0) }, setEffort: { session.setEffort($0) },
+                                speed: session.chosenSpeed, setSpeed: { session.setSpeed($0) }, close: close)
+                    Divider()
+                    TransferButton(model: self.model, session: session, draft: draft, close: close)
+                }.fixedSize(horizontal: true, vertical: false)
             }
             .accessibilityLabel("\(e.kind.label) model \(modelLabel)" + (selectedEffort.map { ", effort \($0.label)" } ?? ""))
             PickerPill {
                 Image(systemName: "lock.shield").font(.system(size: 10))
                 Text(e.permissionModes.first { $0.id == perm }?.label ?? perm)
             } content: { close in
-                PermissionPicker(engine: e, mode: perm, set: { session.setPermissionMode($0) }, close: close)
+                PermissionPicker(engine: e, mode: perm, ceiling: session.permissionCeiling, set: { session.setPermissionMode($0) }, close: close)
             }
             .accessibilityLabel("Permissions")
         })
@@ -1645,7 +1759,10 @@ struct ChatPane: View {
         saveDraft()
         history.reset()
         switch act {
-        case .newChat: _ = model.newChat(agentID: session.record?.agentID)
+        case .workflow(let name):
+            model.workflowChoice = name.isEmpty ? nil : name
+            model.showSettings(.workflows)
+        case .newChat: model.beginChat(agentID: session.record?.agentID)
         case .fork:
             if let last = session.items.last, let id = session.fork(at: last.id) { model.selectSession(id) }
             else { slashNote = "Nothing to fork yet: wait for the turn to finish" }
@@ -1660,6 +1777,8 @@ struct ChatPane: View {
     }
 
     private func submit(interrupt: Bool) {
+        guard session.loaded else { return }
+        voice.stop(cancel: true)
         history.reset()
         if draft.hasPrefix("!") && files.isEmpty {
             let cmd = draft.dropFirst().trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1673,6 +1792,15 @@ struct ChatPane: View {
         guard !typed.isEmpty || !files.isEmpty else { return }
         if files.isEmpty, let act = HarnessSlash.action(typed, engine: session.engine, model: session.chosenModel) {
             runSlash(act)
+            return
+        }
+        if let (provider, request) = ComposerMentions.destination(typed) {
+            guard let cwd = session.record?.cwd, let wt = model.controller?.makeWorktree(task: request, in: cwd) else {
+                slashNote = "Choose a Git repository for delegation"
+                return
+            }
+            guard model.startRelated(to: session, provider: provider, cwd: wt.path, task: Attachments.compose(request, files), context: false) != nil else { return }
+            draft = ""; files = []; session.pendingFiles = []; saveDraft()
             return
         }
         let t = Attachments.compose(typed, files)
@@ -1696,6 +1824,7 @@ struct ContextRing: View {
 }
 
 struct MessageText: View {
+    @Environment(\.chatDirectory) private var directory
     let text: String
     /// Still arriving: a blinking caret follows the text.
     var streaming = false
@@ -1704,9 +1833,9 @@ struct MessageText: View {
             ForEach(Array(Self.blocks(text).enumerated()), id: \.offset) { i, block in
                 switch block {
                 case .prose(let p):
-                    Self.prose(Self.render(p))
+                    Self.prose(Self.render(p, directory: directory))
                 case .heading(let level, let t):
-                    Text(Self.render(t))
+                    Text(Self.render(t, directory: directory))
                         .font(.system(size: level == 1 ? 20 : level == 2 ? 17 : level == 3 ? 15 : 14, weight: level <= 2 ? .bold : .semibold))
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1716,7 +1845,7 @@ struct MessageText: View {
                         ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                             HStack(alignment: .firstTextBaseline, spacing: 7) {
                                 Self.marker(item)
-                                Self.prose(Self.render(item.text))
+                                Self.prose(Self.render(item.text, directory: directory))
                             }
                             .padding(.leading, CGFloat(item.indent) * 18)
                         }
@@ -1724,7 +1853,7 @@ struct MessageText: View {
                 case .quote(let q):
                     HStack(alignment: .top, spacing: 10) {
                         RoundedRectangle(cornerRadius: 1.5).fill(Color.primary.opacity(0.18)).frame(width: 3)
-                        Self.prose(Self.render(q)).foregroundStyle(.secondary)
+                        Self.prose(Self.render(q, directory: directory)).foregroundStyle(.secondary)
                     }
                     .fixedSize(horizontal: false, vertical: true)
                 case .rule:
@@ -1904,14 +2033,26 @@ struct MessageText: View {
         return row.split(separator: "|", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
     }
 
-    static func render(_ s: String) -> AttributedString {
-        (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)
+    static func render(_ s: String, directory: URL? = nil) -> AttributedString {
+        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        guard var text = try? AttributedString(markdown: s, options: options) else { return AttributedString(s) }
+        // Convert local paths before Text handles the click. A bare path (even
+        // an absolute one) is not a file URL and gives Launch Services error -50.
+        for (link, range) in text.runs[\.link] {
+            guard let link, link.scheme == nil, link.host == nil, !link.path.isEmpty else { continue }
+            let path = (link.path as NSString).expandingTildeInPath
+            guard path.hasPrefix("/") || directory != nil else { continue }
+            let file = URL(fileURLWithPath: path, isDirectory: false, relativeTo: directory)
+            text[range].link = file.absoluteURL.standardizedFileURL
+        }
+        return text
     }
 }
 
 /// A markdown table: a header row, hairlines between rows, and a sideways
 /// scroll when it's wider than the chat.
 struct MarkdownTable: View {
+    @Environment(\.chatDirectory) private var directory
     let header: [String]
     let rows: [[String]]
 
@@ -1921,13 +2062,13 @@ struct MarkdownTable: View {
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 7) {
                 GridRow {
                     ForEach(0..<cols, id: \.self) { c in
-                        Text(MessageText.render(c < header.count ? header[c] : "")).fontWeight(.semibold)
+                        Text(MessageText.render(c < header.count ? header[c] : "", directory: directory)).fontWeight(.semibold)
                     }
                 }
                 ForEach(Array(rows.enumerated()), id: \.offset) { _, r in
                     Divider().gridCellUnsizedAxes(.horizontal)
                     GridRow {
-                        ForEach(0..<cols, id: \.self) { c in Text(MessageText.render(c < r.count ? r[c] : "")) }
+                        ForEach(0..<cols, id: \.self) { c in Text(MessageText.render(c < r.count ? r[c] : "", directory: directory)) }
                     }
                 }
             }
@@ -1964,9 +2105,45 @@ struct ThinkingView: View {
     }
 }
 
+/// The agent sees pixel locations. In the transcript the pin numbers
+/// already identify each target, so keep the comments easy to scan.
+private struct UserMessageBody: View {
+    let text: String
+    let files: [String]
+    @State private var display: (text: String, notes: [Attachments.FeedbackGroup])?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if let display, !display.notes.isEmpty {
+                if !display.text.isEmpty { Text(verbatim: display.text) }
+                ForEach(display.notes) { group in
+                    if files.count > 1 {
+                        Text("Attachment \(group.id)").font(.caption).foregroundStyle(.secondary)
+                    }
+                    ForEach(Array(group.comments.enumerated()), id: \.element.id) { index, note in
+                        HStack(alignment: .top, spacing: 6) {
+                            CommentNumber(number: index + 1, diameter: 18)
+                            Text(verbatim: note.text)
+                        }
+                    }
+                }
+            } else {
+                Text(verbatim: text)
+            }
+        }
+        .task(id: text) {
+            display = nil
+            guard !files.isEmpty, text.contains("Feedback on attachment ") else { return }
+            let content = await Task.detached { [text, files] in Attachments.presentation((text, files)) }.value
+            if !Task.isCancelled { display = content }
+        }
+    }
+}
+
 struct ChatItemView: View {
     let item: ChatItem
     @ObservedObject var session: HarnessSession
+    var annotated: ((URL, URL) -> Void)?
 
     var body: some View {
         switch item.kind {
@@ -1979,13 +2156,13 @@ struct ChatItemView: View {
                 if !p.text.isEmpty { ChatItemView(item: ChatItem(id: item.id + "-text", kind: .user(p.text)), session: session) }
             }
         case .user(let t):
-            let parts = Attachments.split(t)
+            let parts = Attachments.split(ConversationTransfer.visiblePrompt(t))
             HStack {
                 Spacer(minLength: 80)
                 VStack(alignment: .trailing, spacing: 6) {
-                    if !parts.files.isEmpty { AttachmentStrip(files: parts.files, thumb: 120) }
+                    if !parts.files.isEmpty { AttachmentStrip(files: parts.files, thumb: 120, chat: session.id, annotated: annotated) }
                     if !parts.text.isEmpty {
-                        Text(parts.text).font(.system(size: 14)).textSelection(.enabled)
+                        UserMessageBody(text: parts.text, files: parts.files).font(.system(size: 14)).textSelection(.enabled)
                             .padding(.horizontal, 14).padding(.vertical, 9)
                             .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color(ns: Theme.blue).opacity(0.14)))
                     }

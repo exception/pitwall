@@ -3,6 +3,7 @@ import SwiftUI
 /// A subagent the agent started: what it's for, what it's doing now, and
 /// (opened) every step it took. Opens itself when a step needs your OK.
 struct SubagentRow: View {
+    @Environment(\.chatDirectory) private var directory
     let id: String
     let call: ToolCall
     @ObservedObject var session: HarnessSession
@@ -118,7 +119,7 @@ struct SubagentRow: View {
         case .tool(let c):
             ToolRow(call: c, ask: session.ask(forTool: step.id), session: session)
         case .assistant(let t):
-            Text(MessageText.render(t)).font(.system(size: 13)).foregroundStyle(.secondary)
+            Text(MessageText.render(t, directory: directory)).font(.system(size: 13)).foregroundStyle(.secondary)
                 .lineLimit(12).textSelection(.enabled)
         default:
             EmptyView()

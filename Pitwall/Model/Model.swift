@@ -259,6 +259,10 @@ struct Board: Codable, Identifiable, Equatable {
     var mode: WorkspaceMode?
     /// The workspace's harness agents and their sessions.
     var harness: HarnessData?
+    var workspace: WorkspaceOptions?
+    var teams: [TeamWorkflow]?
+    var teamRun: TeamRun?
+    var options: WorkspaceOptions { workspace ?? WorkspaceOptions() }
 
     var currentMode: WorkspaceMode { mode ?? .code }
 

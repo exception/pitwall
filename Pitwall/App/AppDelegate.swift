@@ -65,6 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         Mesh.shared.start()
         MiniApp.shared.sync()
         Scheduler.shared.start()
+        TeamRunner.shared.start()
         WorkflowInsights.shared.start()
         // Codex's current models (new ones, and each model's efforts and speeds).
         CodexModels.shared.refresh()   // quietly nothing if Codex isn't installed
@@ -190,7 +191,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         menu("File", [
             MenuAction("New Agent…", key: "n") { [weak self] in
                 self?.main?.showWindow(nil)
-                if model.board.currentMode == .harness { model.newChat() } else { model.focusDispatch() }
+                if model.board.currentMode == .harness { model.beginChat() } else { model.focusDispatch() }
             },
             MenuAction("New Terminal", key: "t") { _ = ctl.newTerminal() },
             key(MenuAction("New Note", key: "n") { ctl.newNote() }, [.command, .shift]),

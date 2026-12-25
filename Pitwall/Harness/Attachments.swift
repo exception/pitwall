@@ -81,7 +81,47 @@ enum Attachments {
     static func compose(_ text: String, _ files: [URL]) -> String {
         guard !files.isEmpty else { return text }
         let list = files.map { "- " + $0.path }.joined(separator: "\n")
-        return (text.isEmpty ? "" : text + "\n\n") + header + "\n" + list
+        // The coordinates refer to the full-size PNG. Both providers receive
+        // the same readable comments and the corresponding numbered image.
+        let feedback = feedbackGroups(files).map(\.prompt)
+        return ([text] + feedback + [header + "\n" + list]).filter { !$0.isEmpty }.joined(separator: "\n\n")
+    }
+
+    struct FeedbackGroup: Identifiable {
+        let id: Int
+        let comments: [ImageComment]
+        let prompt: String
+    }
+
+    private static func feedbackGroups(_ files: [URL]) -> [FeedbackGroup] {
+        files.enumerated().compactMap { index, file in
+            guard let data = ImageFeedback.read(file),
+                  let prompt = data.prompt(attachment: index + 1, filename: file.lastPathComponent) else { return nil }
+            return FeedbackGroup(id: index + 1, comments: data.document.comments, prompt: prompt)
+        }
+    }
+
+    /// Only elide a generated block when the local notes reproduce it exactly.
+    /// Transcripts remain readable if a file moves or the metadata is lost.
+    static func presentation(_ parts: (text: String, files: [String])) -> (text: String, notes: [FeedbackGroup]) {
+        guard parts.text.contains("Feedback on attachment ") else { return (parts.text, []) }
+        let groups = feedbackGroups(parts.files.map { URL(fileURLWithPath: $0) })
+        guard !groups.isEmpty else { return (parts.text, []) }
+        let suffix = groups.map(\.prompt).joined(separator: "\n\n")
+        if parts.text == suffix { return ("", groups) }
+        guard parts.text.hasSuffix("\n\n" + suffix) else { return (parts.text, []) }
+        return (String(parts.text.dropLast(suffix.count + 2)), groups)
+    }
+
+    /// Queued turns have a single trailing file list. Otherwise an image in
+    /// any message except the last becomes just a path in the combined text.
+    static func combine(_ messages: [String]) -> String {
+        guard messages.count > 1 else { return messages.first ?? "" }
+        let parts = messages.map(split)
+        let files = parts.flatMap(\.files).map { URL(fileURLWithPath: $0) }
+        guard !files.isEmpty else { return messages.joined(separator: "\n\n") }
+        let text = parts.map { presentation($0).text }.filter { !$0.isEmpty }.joined(separator: "\n\n")
+        return compose(text, files)
     }
 
     /// Splits a message into its text and attached paths.
@@ -127,17 +167,78 @@ enum Attachments {
 
 // MARK: Views
 
+extension EnvironmentValues {
+    @Entry var chatDirectory: URL?
+}
+
+extension View {
+    func transcriptLinks(_ session: HarnessSession) -> some View {
+        let cwd = session.record?.cwd ?? Store.shared.board(session.boardID)?.root
+        let directory = cwd.flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0, isDirectory: true) : nil }
+        return environment(\.chatDirectory, directory).modifier(TranscriptFileLinks())
+    }
+}
+
+/// SwiftUI normally sends every Markdown link to Launch Services. Preview local
+/// images in the same window as the conversation and report stale files here.
+private struct TranscriptFileLinks: ViewModifier {
+    @State private var preview: URL?
+    @State private var missing: URL?
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.openURL, OpenURLAction { url in
+                guard url.isFileURL else { return url.scheme == nil ? .discarded : .systemAction }
+                guard url.host?.isEmpty != false || url.host == "localhost" else { return .discarded }
+                let file = url.standardizedFileURL
+                guard FileManager.default.fileExists(atPath: file.path) else {
+                    missing = file
+                    return .handled
+                }
+                if Attachments.isImage(file.path) {
+                    preview = file
+                    return .handled
+                }
+                // A relative Markdown link must never silently execute a script.
+                if FileManager.default.isExecutableFile(atPath: file.path) || ["app", "command", "pkg"].contains(file.pathExtension.lowercased()) {
+                    NSWorkspace.shared.activateFileViewerSelecting([file])
+                    return .handled
+                }
+                return .systemAction(file)
+            })
+            .quickLookPreview($preview)
+            .alert("File unavailable", isPresented: Binding(get: { missing != nil }, set: { if !$0 { missing = nil } }),
+                   presenting: missing) { _ in
+                Button("OK", role: .cancel) {}
+            } message: { url in
+                Text("Pitwall couldn’t find \(url.path). The file may have moved or been deleted.")
+            }
+    }
+}
+
 /// Attachments in a sent message (or waiting in the composer): image
 /// thumbnails, and chips for other files. Click to open.
 struct AttachmentStrip: View {
     let files: [String]
     var removable: ((Int) -> Void)?
     var thumb: CGFloat = 72
+    var chat: String?
+    var annotated: ((URL, URL) -> Void)?
+    @State private var editing: URL?
 
     var body: some View {
         FlowRow(spacing: 6) {
             ForEach(Array(files.enumerated()), id: \.offset) { i, f in
                 item(f)
+                    .overlay(alignment: .bottomLeading) {
+                        if editable(f) {
+                            Button { editing = URL(fileURLWithPath: f) } label: {
+                                ImageFeedbackBadge(url: URL(fileURLWithPath: f))
+                            }.buttonStyle(.plain).padding(3)
+                                .help(removable == nil ? "Comment on a copy for your reply" : "Comment on image or draw")
+                                .accessibilityLabel("Comment on " + Self.displayName(f))
+                        }
+                    }
                     .overlay(alignment: .topTrailing) {
                         if let removable {
                             Button { removable(i) } label: {
@@ -149,14 +250,24 @@ struct AttachmentStrip: View {
                     }
             }
         }
+        .annotateImage($editing, chat: chat ?? "") { url, copy in annotated?(url, copy) }
+    }
+
+    private func editable(_ path: String) -> Bool {
+        chat != nil && annotated != nil && Attachments.isImage(path)
     }
 
     @ViewBuilder private func item(_ f: String) -> some View {
         let name = Self.displayName(f)
-        Button { NSWorkspace.shared.open(URL(fileURLWithPath: f)) } label: {
-            if Attachments.isImage(f), let img = NSImage(contentsOfFile: f) {
-                Image(nsImage: img).resizable().aspectRatio(contentMode: .fill)
+        let url = URL(fileURLWithPath: f)
+        Button {
+            if removable != nil && editable(f) { editing = url }
+            else { NSWorkspace.shared.open(url) }
+        } label: {
+            if Attachments.isImage(f) {
+                AttachmentThumbnail(url: url)
                     .frame(width: thumb, height: thumb)
+                    .contentShape(Rectangle())
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.1)))
             } else {
@@ -171,7 +282,11 @@ struct AttachmentStrip: View {
             }
         }
         .buttonStyle(.plain)
-        .help(name)
+        .help(removable != nil && editable(f) ? "Comment on " + name : name)
+        .contextMenu {
+            if editable(f) { Button("Comment or draw on a copy…") { editing = url } }
+            Button("Open original") { NSWorkspace.shared.open(url) }
+        }
     }
 
     /// The file's name without the copy's prefix.
@@ -179,6 +294,47 @@ struct AttachmentStrip: View {
         let n = (path as NSString).lastPathComponent
         if path.contains("/attachments/"), n.count > 7, n[n.index(n.startIndex, offsetBy: 6)] == "-" { return String(n.dropFirst(7)) }
         return n
+    }
+}
+
+private struct ImageFeedbackBadge: View {
+    let url: URL
+    @State private var count = 0
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: count == 0 ? "bubble.left" : "bubble.left.fill")
+            if count > 0 { Text(String(count)) }
+        }
+        .font(.system(size: 11, weight: .semibold)).foregroundStyle(.white)
+        .padding(.horizontal, 6).frame(minWidth: 23, minHeight: 23)
+        .background(Capsule().fill(count > 0 ? Color.blue : Color.black.opacity(0.72)))
+        .task(id: url) {
+            count = 0
+            guard url.lastPathComponent.hasSuffix("-Annotated.png") else { return }
+            let total = await Task.detached { [url] in ImageFeedback.read(url)?.document.comments.count ?? 0 }.value
+            if !Task.isCancelled { count = total }
+        }
+    }
+}
+
+private struct AttachmentThumbnail: View {
+    let url: URL
+    @State private var thumbnail: CGImage?
+
+    var body: some View {
+        Group {
+            if let thumbnail {
+                Image(decorative: thumbnail, scale: 2).resizable().scaledToFill()
+            } else {
+                Image(systemName: "photo").foregroundStyle(.secondary)
+            }
+        }
+        .task(id: url) {
+            thumbnail = nil
+            let image = await ReadImagePreview.load(url)
+            if !Task.isCancelled { thumbnail = image }
+        }
     }
 }
 
@@ -276,6 +432,76 @@ struct ReadImagePreview: View {
             guard !Task.isCancelled else { return }
             thumbnail = image
             unavailable = image == nil
+        }
+    }
+}
+
+extension Attachments {
+    static func chooseFiles(chat: String, attach: ([URL]) -> Void) {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.prompt = "Attach"
+        guard panel.runModal() == .OK else { return }
+        attach(panel.urls.compactMap { Attachments.importFile($0, chat: chat) })
+    }
+}
+
+/// Both the first message and follow-ups support dropping files and pasting screenshots.
+struct ComposerAttachments: ViewModifier {
+    let model: AppModel
+    let chat: String
+    @FocusState.Binding var focused: Bool
+    let attach: ([URL]) -> Void
+    @State private var dropping = false
+    @State private var pasteMonitor: Any?
+
+    /// ⌘V with an image or files on the pasteboard attaches them; text pastes as usual.
+    private func installPasteMonitor() {
+        guard pasteMonitor == nil else { return }
+        pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
+            guard focused, model.board.currentMode == .harness, model.settingsSection == nil,
+                  e.window === model.controller?.canvas.window,
+                  e.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+                  e.charactersIgnoringModifiers == "v",
+                  let urls = Attachments.fromPasteboard(.general, chat: chat) else { return e }
+            attach(urls)
+            return nil
+        }
+    }
+
+    func body(content: Content) -> some View {
+        content
+        .onDisappear {
+            if let m = pasteMonitor { NSEvent.removeMonitor(m); pasteMonitor = nil }
+        }
+        .onAppear(perform: installPasteMonitor)
+        .onDrop(of: [.fileURL, .image], isTargeted: $dropping) { providers in
+            for p in providers {
+                if p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                    _ = p.loadObject(ofClass: URL.self) { url, _ in
+                        guard let url, let copy = Attachments.importFile(url, chat: chat) else { return }
+                        DispatchQueue.main.async { attach([copy]) }
+                    }
+                } else {
+                    _ = p.loadObject(ofClass: NSImage.self) { img, _ in
+                        guard let img = img as? NSImage, let copy = Attachments.importImage(img, chat: chat) else { return }
+                        DispatchQueue.main.async { attach([copy]) }
+                    }
+                }
+            }
+            return true
+        }
+        .overlay {
+            if dropping {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color(ns: Theme.blue), style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color(ns: Theme.blue).opacity(0.06)))
+                    .overlay(Label("Drop to attach", systemImage: "paperclip").font(.system(size: 14, weight: .semibold)).foregroundStyle(Color(ns: Theme.blue)))
+                    .padding(10)
+                    .allowsHitTesting(false)
+            }
         }
     }
 }

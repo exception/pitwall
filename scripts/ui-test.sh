@@ -178,7 +178,7 @@ scenario_handoff() {
 }
 
 scenario_watch() {
-  echo "watch: commands and PRs turn red on failure and report to the agent"
+  echo "watch: command failures report to the agent and the PR tile follows GitHub"
   reset; start_app
   local ok=$($H watch --cwd $PWD -- 'echo all good'); local bad=$($H watch --cwd $PWD -- 'echo boom; exit 3')
   local live=$($H watch --cwd $PWD -- 'sleep 1; echo "src/a.ts(3,1): error TS2322: Type string is not number"; sleep 60')
@@ -197,7 +197,7 @@ scenario_watch() {
   local P=$($H pr https://github.com/cli/cli/pull/15052 --cwd $PWD); sleep 8
   shot watch
   check "PR tile loaded from gh" '[[ $(tile_field $P name) == "#15052"* ]]'
-  check "PR with failing checks is error" '[[ $(tile_field $P state) == error && $(tile_field $P message) == *failing* ]]'
+  check "merged PR shows its final state" '[[ $(tile_field $P state) == done && $(tile_field $P message) == Merged ]]'
   stop_app
 }
 
@@ -383,6 +383,126 @@ scenario_portal() {
 
 wait_chat() { local n=0; until $H ui chatstate 2>/dev/null | grep -q "^$1"; do (( ++n > $2 * 4 )) && return 1; sleep 0.25; done; }
 
+scenario_workspace() {
+  echo "workspace: persisted settings, dedicated chat worktrees and split review"
+  reset
+  local repo=$PITWALL_HOME/Project
+  mkdir -p "$repo"
+  git -C "$repo" init -q -b main
+  git -C "$repo" -c user.name=Tester -c user.email=example@example.org commit --allow-empty -qm Base
+  git -C "$repo" checkout -qb other
+  git -C "$repo" -c user.name=Tester -c user.email=example@example.org commit --allow-empty -qm Other
+  start_app
+  local bid=$($H board new Project --root "$repo")
+  $H ui mode harness >/dev/null; sleep 1
+  stop_app
+  local data="$PITWALL_HOME/boards/$bid.json"
+  python3 - "$data" <<'SETTINGS'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+board = json.loads(p.read_text())
+board["workspace"] = dict(monogram="PR", provider="codex", chatWorktree=True, prefix="team/",
+                          base="main", codex=dict(permissionMode="read-only", effort="high"),
+                          setup="touch should-never-run-on-open", test="git diff --check")
+p.write_text(json.dumps(board))
+SETTINGS
+  start_app
+  local chat=$($H ui newchat)
+  sleep 1
+  local dir=$(python3 - "$data" "$chat" <<'CHAT'
+import json, pathlib, sys
+h = json.loads(pathlib.Path(sys.argv[1]).read_text())["harness"]
+r = next(r for r in h["sessions"] if r["id"] == sys.argv[2])
+assert next(a for a in h["agents"] if a["id"] == r["agentID"])["engine"] == "codex"
+assert r["managedWorktree"] == r["cwd"]
+print(r["cwd"])
+CHAT
+)
+  check "new chat uses the workspace provider and its own worktree" '[[ -n "$dir" && -d "$dir" && "$dir" != "$repo" ]]'
+  if [[ -n "$dir" && -d "$dir" && "$dir" != "$repo" ]]; then
+    check "worktree starts on the selected base" '[[ $(git -C "$dir" rev-parse HEAD) == $(git -C "$repo" rev-parse main) ]]'
+    check "worktree honors the branch prefix" '[[ $(git -C "$dir" branch --show-current) == team/* ]]'
+    check "setup never runs on open" '[[ ! -e "$repo/should-never-run-on-open" && ! -e "$dir/should-never-run-on-open" ]]'
+    echo 'let count = 1' > "$dir/Change.swift"
+    $H ui window 1000x690 >/dev/null
+    $H ui keys "Draft" >/dev/null; sleep 1.1
+    $H ui inspect >/dev/null; sleep 2; shot workspace-review
+    $H ui inspect close >/dev/null; sleep 0.6
+    $H ui keys "A" >/dev/null; sleep 1.1
+    check "review keeps focus and the draft" '[[ $($H ui chatdraft) == DraftA ]]'
+    check "review leaves the index clean" 'git -C "$dir" diff --cached --quiet'
+    for page in workspace workspace-agents workspace-git workflows usage; do
+      $H ui settings "$page" >/dev/null; sleep 0.7; shot "$page"
+    done
+    $H ui settings close >/dev/null
+  fi
+  stop_app
+}
+
+scenario_composer() {
+  echo "composer: first message survives reopening and goes out once"
+  reset
+  local FAKE=$PWD/$OUT/first-bin
+  mkdir -p "$FAKE"
+  cat > "$FAKE/claude" <<'FIRST'
+#!/usr/bin/python3
+import json, sys
+for line in sys.stdin:
+    if json.loads(line).get("type") == "user":
+        print(json.dumps({"type":"assistant","uuid":"one","message":{"content":[{"type":"text","text":"Received the image."}]}}), flush=True)
+        print(json.dumps({"type":"result","subtype":"success","result":"Done."}), flush=True)
+FIRST
+  chmod +x "$FAKE/claude"
+  export PITWALL_CLAUDE_BIN=$FAKE/claude PITWALL_CODEX_BIN=/usr/bin/false
+  start_app
+  local bid=$($H board new Sketch --root "$PITWALL_HOME")
+  $H ui mode harness >/dev/null; sleep 1
+  $H ui keys "Check this image" >/dev/null; sleep 1.2
+  $H ui snapshot "$PWD/$OUT/composer.png" >/dev/null
+  stop_app
+  local data="$PITWALL_HOME/boards/$bid.json"
+  local cid=$(python3 - "$data" "$OUT/composer.png" <<'DRAFT'
+import json, pathlib, shutil, sys
+p = pathlib.Path(sys.argv[1])
+board = json.loads(p.read_text())
+h = board["harness"]
+assert not h["sessions"] and h["firstDraft"]["text"] == "Check this image"
+d = h["firstDraft"]
+image = p.parent.parent / "attachments" / d["id"] / "123abc-Preview.png"
+image.parent.mkdir(parents=True, exist_ok=True)
+shutil.copyfile(sys.argv[2], image)
+d["files"] = [image.as_uri()]
+p.write_text(json.dumps(board))
+print(d["id"])
+DRAFT
+)
+  check "draft persisted before allocating a chat" '[[ -n "$cid" ]]'
+  if [[ -n "$cid" ]]; then
+    start_app
+    $H ui window 760x520 >/dev/null
+    $H ui mode code >/dev/null; sleep 0.5
+    $H ui mode harness >/dev/null; sleep 0.5
+    $H ui keys " now" >/dev/null; sleep 0.6
+    $H ui snapshot "$PWD/$OUT/composer-restored.png" >/dev/null
+    $H ui keys $'\r' >/dev/null
+    check "Return sends the restored draft" 'wait_chat done 8'
+    sleep 1
+    $H ui snapshot "$PWD/$OUT/composer-sent.png" >/dev/null
+    stop_app
+    python3 - "$data" "$PITWALL_HOME/chats/$cid.log" <<'CHECK' || FAILED=1
+import json, pathlib, sys
+h = json.loads(pathlib.Path(sys.argv[1]).read_text())["harness"]
+assert not h.get("firstDraft") and len(h["sessions"]) == 1
+lines = pathlib.Path(sys.argv[2]).read_text().splitlines()
+user = [line for line in lines if line.startswith("i\t") and "Check this image now" in line]
+assert len(user) == 1 and "Preview.png" in user[0], "Expected one message with the draft and its attachment"
+assert any(block.get("type") == "image" for block in json.loads(user[0][2:])["message"]["content"])
+print("  ✓ One message with the draft, appended text and attachment")
+CHECK
+  fi
+  unset PITWALL_CLAUDE_BIN PITWALL_CODEX_BIN
+}
+
 scenario_drafts() {
   echo "drafts: returning to the composer preserves text on the next keystroke"
   reset; start_app
@@ -451,6 +571,17 @@ write("sub-codex.jsonl", [
     note("item/started", "kid", item={**ls, "id": "x2", "command": "/bin/zsh -lc 'python3 replay.py --fees'"}),
     ("send", {"method": "turn/interrupt", "id": 3}), ("recv", {"id": 3, "result": {}}),
     note("turn/completed", "kid", turn={"id": "k1", "status": "interrupted"})])
+write("strict-codex.jsonl", [
+    ("send", {"method": "thread/start", "id": 1}), ("recv", {"id": 1, "result": {"thread": {"id": "strict"}}}),
+    ("send", {"method": "turn/start", "id": 2}), ("recv", {"id": 2, "result": {}}),
+    note("turn/started", "strict", turn={"id": "asking"}),
+    ("recv", {"id": 19, "method": "item/commandExecution/requestApproval",
+              "params": {"threadId": "strict", "itemId": "cmd", "command": "ls"}}),
+    ("send", {"method": "turn/interrupt", "id": 3}), ("recv", {"id": 3, "result": {}}),
+    note("turn/completed", "strict", turn={"id": "asking", "status": "interrupted"}),
+    ("send", {"method": "turn/start", "id": 4}), ("recv", {"id": 4, "result": {}}),
+    note("turn/started", "strict", turn={"id": "auto"}),
+    note("turn/completed", "strict", turn={"id": "auto", "status": "completed"})])
 PY
   export PITWALL_CLAUDE_BIN=$FAKE/claude PITWALL_CODEX_BIN=$FAKE/codex
   start_app
@@ -478,6 +609,30 @@ PY
   local CHILD=$(as_chat $ID start_agent '{"agent":"codex","task":"Review changes","worktree":false}' | grep -o 'h-[0-9a-f]\{8\}' | head -1)
   sleep 2
   check "an agent on auto starts agents on auto, across engines" 'grep "thread.*/start" $PITWALL_HOME/chats/$CHILD.log | grep "\"approvalPolicy\":\"on-request\"" | grep -q "\"approvalsReviewer\":\"auto_review\""'
+
+  # A child already waiting for approval must pick up its parent's later change.
+  $H ui perm default >/dev/null
+  cp "$FAKE/strict-codex.jsonl" "$FAKE/sub-codex.jsonl"
+  local STRICT=$(as_chat $ID start_agent '{"agent":"codex","task":"Check an existing approval","worktree":false}' | grep -o 'h-[0-9a-f]\{8\}' | head -1)
+  $H ui chat "--open $STRICT" >/dev/null
+  check "Codex starts under Ask and reaches an approval" 'wait_chat waiting 10 && [[ $($H ui perm) == untrusted ]]'
+  $H ui chat "--open $ID" >/dev/null
+  $H ui perm auto >/dev/null
+  $H ui chat "--open $STRICT" >/dev/null
+  check "switching the parent to Auto resumes a waiting child" 'wait_chat done 10 && [[ $($H ui perm) == auto_review ]]'
+  python3 - "$PITWALL_HOME/chats/$STRICT.log" <<'POLICY' || FAILED=1
+import json, sys
+sent = [json.loads(line[2:]) for line in open(sys.argv[1]) if line.startswith("i\t")]
+turns = [m["params"] for m in sent if m.get("method") == "turn/start"]
+assert sum(m.get("method") == "turn/interrupt" for m in sent) == 1
+assert len(turns) == 2 and turns[0]["approvalPolicy"] == "untrusted"
+assert turns[1]["approvalPolicy"] == "on-request" and turns[1]["approvalsReviewer"] == "auto_review"
+print("  ✓ The child restarts its turn once under Auto")
+POLICY
+  $H ui chat "--open $ID" >/dev/null
+  $H ui perm default >/dev/null
+  $H ui chat "--open $STRICT" >/dev/null
+  check "switching the parent back restores Ask" '[[ $($H ui perm) == untrusted ]]'
   unset PITWALL_CLAUDE_BIN PITWALL_CODEX_BIN
   stop_app
 }
@@ -1149,7 +1304,7 @@ scenario_remote() {
   stop_app
 }
 
-if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal drafts subagents harness archive away miniapp phone tabs mesh remote); fi
+if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal workspace composer drafts subagents harness archive away miniapp phone tabs mesh remote); fi
 for s in $scenarios; do scenario_$s; done
 reset
 echo; [[ $FAILED == 0 ]] && echo "All UI scenarios passed. Screenshots: $OUT/" || { echo "Some UI scenarios FAILED. See $OUT/"; exit 1; }

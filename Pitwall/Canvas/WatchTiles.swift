@@ -362,16 +362,7 @@ extension CanvasController {
             $0.branch = pr.headRefName
             $0.autoName = "#\(pr.number) " + pr.title
         }
-        let failing = pr.checks.filter(\.failed)
-        let (state, msg): (AgentState, String) = {
-            if pr.state == "MERGED" { return (.done, "Merged") }
-            if pr.state == "CLOSED" { return (.idle, "Closed") }
-            if !failing.isEmpty { return (.error, "\(failing.count) check\(failing.count == 1 ? "" : "s") failing: " + failing.map(\.name).prefix(3).joined(separator: ", ")) }
-            if pr.checks.contains(where: \.pending) { return (.working, "Checks running") }
-            if pr.reviewDecision == "CHANGES_REQUESTED" { return (.waiting, "Changes requested") }
-            if pr.reviewDecision == "APPROVED" { return (.done, "Approved · checks passed") }
-            return (.done, pr.checks.isEmpty ? "Open" : "Checks passed")
-        }()
+        let (state, msg) = pr.tileStatus
         let wasFailing = t.state == .error
         setState(id, state, message: msg)
         if state == .error && !wasFailing {
@@ -520,6 +511,20 @@ struct PRInfo: Equatable {
     var deletions: Int
     var checks: [Check]
     var comments: [Comment]
+
+    var tileStatus: (state: AgentState, message: String) {
+        if state == "MERGED" { return (.done, "Merged") }
+        if state == "CLOSED" { return (.idle, "Closed") }
+        let failing = checks.filter(\.failed)
+        if !failing.isEmpty {
+            let names = failing.map(\.name).prefix(3).joined(separator: ", ")
+            return (.error, "\(failing.count) check\(failing.count == 1 ? "" : "s") failing  " + names)
+        }
+        if checks.contains(where: \.pending) { return (.working, "Checks running") }
+        if reviewDecision == "CHANGES_REQUESTED" { return (.waiting, "Changes requested") }
+        if reviewDecision == "APPROVED" { return (.done, "Approved  Checks passed") }
+        return (.done, checks.isEmpty ? "Open" : "Checks passed")
+    }
 
     static let fields = "number,title,url,state,isDraft,headRefName,reviewDecision,mergeable,additions,deletions,statusCheckRollup,comments,reviews"
 

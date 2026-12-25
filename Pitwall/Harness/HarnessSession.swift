@@ -243,6 +243,11 @@ final class HarnessSession: ObservableObject, Identifiable {
     let engine: ChatEngine
     private var link: ChatLink?
     private var lines = 0
+    private var replayTotal = 0
+    @Published private(set) var replayProgress: Double?
+    private(set) var pid: Int32 = 0
+    private(set) var quotaTime = Date.distantPast
+    var quota: [QuotaWindow] = [] { didSet { quotaTime = Date() } }
     private let delegated: Bool
     private var connecting = false
     private var outbox: [Data] = []
@@ -272,7 +277,14 @@ final class HarnessSession: ObservableObject, Identifiable {
     var chosenModel: String? { resolved(\.model)?.value }
     var chosenEffort: String? { resolved(\.effort)?.value }
     var chosenSpeed: String? { resolved(\.speed)?.value }
-    var chosenPermissionMode: String? { resolved(\.permissionMode)?.value }
+    var permissions: HarnessData.Permissions {
+        guard let board = Store.shared.board(boardID) else { return .init() }
+        return board.harness?.permissions(of: id, options: board.options) ?? .init()
+    }
+    var chosenPermissionMode: String? { permissions.mode }
+    var permissionCeiling: AgentAccess? { permissions.ceiling }
+    var access: AgentAccess { AgentAccess(chosenPermissionMode) }
+    var sendingReports: Set<String> = []
 
     /// A loadout change that needs the engine restarted waits for the turn to end.
     private var restartPending = false
@@ -349,7 +361,12 @@ final class HarnessSession: ObservableObject, Identifiable {
 
     private func handle(_ e: ChatLink.Event) {
         switch e {
-        case .attached(let alive, let created):
+        case .attached(let alive, let created, let pid, let count):
+            if !loaded, let count, count > 0 {
+                replayTotal = lines + count
+                replayProgress = Double(lines) / Double(replayTotal)
+            }
+            self.pid = pid
             connecting = false
             running = alive
             if created {
@@ -358,13 +375,25 @@ final class HarnessSession: ObservableObject, Identifiable {
             if alive { wantsStart = false; flushOutbox() } else if !outbox.isEmpty || wantsStart { start() }
         case .caughtUp:
             workflow.live = true
+            if !loaded && state == .waiting { notifyIfWaiting() }
+            if replayChangedState {
+                replayChangedState = false
+                persistState(state, review: false)
+            }
             loaded = true
+            replayProgress = nil
+            deliverReports()
         case .line(let tag, let json):
-            if tag != "e" { lines += 1 }
+            if tag != "e" {
+                lines += 1
+                if !loaded, replayTotal > 0, lines.isMultiple(of: max(16, replayTotal / 100)) {
+                    replayProgress = min(1, Double(lines) / Double(replayTotal))
+                }
+            }
             // The history replayed on opening is already there: it doesn't animate in.
             let before = items.count
             defer { if !loaded { for it in items.dropFirst(before) { arrived.insert(it.id) } } }
-            guard let obj = try? JSONSerialization.jsonObject(with: json) as? [String: Any] else { return }
+            guard let obj = json else { return }
             if tag == "m" {
                 if obj["start"] != nil { running = true; lastError = nil }
                 if let code = obj["exit"] as? Int { engineExited(code: code, stderr: obj["stderr"] as? String) }
@@ -443,18 +472,24 @@ final class HarnessSession: ObservableObject, Identifiable {
     /// A replay can include a turn that ended while Pitwall was closed.
     /// Checkpoint by daemon log line so it is delivered only once.
     func reportDelegatedTurn(_ answer: String?, failed: Bool) {
+        TeamRunner.shared.report(self, answer: answer, failed: failed)
         guard delegated, let r = record, let d = r.delegation, lines > d.reportedThrough,
               let parent = Store.shared.board(boardID)?.harness?.session(d.parentID),
-              let ctl = Windows.shared.controller(forBoard: boardID) else { return }
+              !parent.isArchived else { return }
         let through = lines
-        updateRecord { $0.delegation?.reportedThrough = through }
         var message = "Harness agent \"\(r.displayTitle)\" (chat \(id)) \(failed ? "stopped with an error" : "finished its turn")."
         if let branch = d.branch { message += " Its work is on branch \(branch)\(r.cwd.map { " in \($0)" } ?? "")." }
         let text = answer?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         message += text.isEmpty ? " It left no final message." : " Its result:\n\n" + String(text.suffix(4000))
-        if case .failure(let err) = ctl.sendMessage(from: id, to: parent.id, text: message) {
-            ctl.model?.toast(.init(kind: .error, title: "Couldn't report back", body: err.message, chatBoardID: boardID, chatSessionID: id))
+        let report = PendingReport(id: "\(id)-\(through)", child: id, message: message)
+        Store.shared.update(boardID) { board in
+            board.harness?.stage(report, through: through, parent: parent.id)
         }
+        guard Store.shared.checkpoint(boardID) else {
+            lastError = "Couldn’t save this report. Check the available disk space."
+            return
+        }
+        HarnessSessions.shared.session(parent.id, boardID: boardID)?.deliverReports()
     }
 
     // MARK: User actions
@@ -492,12 +527,14 @@ final class HarnessSession: ObservableObject, Identifiable {
             updateRecord { $0.movedToTile = nil }
             append(ChatItem(id: "back-\(moved)", kind: .divider("Picked back up from the wall")))
         }
-        let out = engine.message(t, session: self)
+        let prompt = record?.transfer?.prompt(t) ?? t
+        let out = engine.message(prompt, session: self)
         // An engine may hold the message until it's ready; it still has to be running.
         if out.isEmpty { if outputSink == nil && (link == nil || !running) { wantsStart = true; start() } } else { deliver(out) }
         if record?.title == nil {
             if channel == nil, record != nil { recordChatStart() }
-            let words = Attachments.split(typed).text
+            let display = Attachments.presentation(Attachments.split(typed))
+            let words = display.text.isEmpty ? display.notes.first?.comments.first?.text ?? "" : display.text
             let title = !words.isEmpty ? ClaudeIntegration.name(fromTask: words) : done.first.map { "! " + $0.command } ?? "Attachment"
             updateRecord { $0.title = title }
         }
@@ -519,12 +556,13 @@ final class HarnessSession: ObservableObject, Identifiable {
     /// A queued message, sent into the running turn instead of after it.
     func sendQueuedNow(_ i: Int) {
         guard queued.indices.contains(i) else { return }
+        guard state != .waiting || !queued[i].contains("; report ") else { return }
         let text = queued.remove(at: i)
         interruptAndSend(text)
     }
 
     func dropQueued(_ i: Int) {
-        if queued.indices.contains(i) { queued.remove(at: i) }
+        if queued.indices.contains(i) { acknowledgeReports(in: queued.remove(at: i)) }
     }
 
     func answer(_ requestID: String, _ answer: PermissionAsk.Answer) {
@@ -564,40 +602,22 @@ final class HarnessSession: ObservableObject, Identifiable {
         editLoadout(.session, restart: false, note: ("speed", "Speed set to " + label.lowercased())) { $0.speed = v }
     }
 
-    func setPermissionMode(_ m: String) {
+    func setPermissionMode(_ requested: String) {
+        guard let m = AgentAccess.bounded(requested, by: permissionCeiling, for: engine.kind) else { return }
         let changed = m != chosenPermissionMode
-        let before = childModes()
+        let before = Store.shared.board(boardID)
         updateRecord { $0.permissionMode = m }
         applyPermissionMode(m, note: changed)
-        // The agents this chat started follow it, unless they have a mode of their own.
-        for (id, old) in before {
-            guard let child = HarnessSessions.shared.existing(id) else { continue }
-            let new = child.chosenPermissionMode ?? child.engine.permissionModes[0].id
-            if new != old { child.applyPermissionMode(new, note: true) }
-        }
+        if let before { HarnessSessions.shared.permissionsChanged(from: before, excluding: id) }
     }
 
-    private func applyPermissionMode(_ m: String, note: Bool) {
+    fileprivate func applyPermissionMode(_ m: String, note: Bool) {
         let lines = running ? engine.setPermissionMode(m, session: self) : []
         if note {
             noteLoadout("perms", "Permissions set to " + (engine.permissionModes.first { $0.id == m }?.label ?? m),
                         now: engine.permissionsApplyNow)
         }
         deliver(lines)
-    }
-
-    /// The mode of every open chat under this one.
-    private func childModes() -> [String: String] {
-        guard let h = Store.shared.board(boardID)?.harness else { return [:] }
-        var out: [String: String] = [:], queue = [id]
-        while let next = queue.popLast() {
-            for c in h.children(of: next) where out[c.id] == nil && c.id != id {
-                let live = HarnessSessions.shared.existing(c.id)
-                out[c.id] = live.map { $0.chosenPermissionMode ?? $0.engine.permissionModes[0].id } ?? ""
-                queue.append(c.id)
-            }
-        }
-        return out
     }
 
     /// The turn was cut short to go on in another one: its end isn't a result.
@@ -618,7 +638,7 @@ final class HarnessSession: ObservableObject, Identifiable {
     func noteLoadout(_ field: String, _ text: String, now: Bool = false) {
         guard !items.isEmpty else { return }
         let busy = state == .working || state == .waiting
-        let line = text + (busy && !now ? " · from next turn" : "")
+        let line = text + (busy && !now ? " (from next turn)" : "")
         if let last = items.last, last.id.hasPrefix("lo-\(field)-") {
             update(last.id) { $0.kind = .divider(line) }
         } else {
@@ -629,7 +649,7 @@ final class HarnessSession: ObservableObject, Identifiable {
     /// Changes noted in the trailing loadout divider, by what changed.
     private var loadoutNotes: [(key: String, text: String)] = []
 
-    /// One quiet divider for a run of loadout changes ("sentry on · animate off").
+    /// One quiet divider for a run of loadout changes.
     /// A later change to the same thing replaces its note.
     func noteChange(_ key: String, _ text: String, afterTurn: Bool) {
         guard !items.isEmpty else { return }
@@ -638,7 +658,7 @@ final class HarnessSession: ObservableObject, Identifiable {
         loadoutNotes.removeAll { $0.key == key }
         loadoutNotes.append((key, text))
         let busy = state == .working || state == .waiting
-        let line = loadoutNotes.map(\.text).joined(separator: " · ") + (busy ? (afterTurn ? " · after this turn" : " · from next turn") : "")
+        let line = loadoutNotes.map(\.text).joined(separator: "  ") + (busy ? (afterTurn ? " (after this turn)" : " (from next turn)") : "")
         if id.hasPrefix("lo-set-") { update(id) { $0.kind = .divider(line) } }
         else { append(ChatItem(id: "lo-set-\(items.count)", kind: .divider(line))) }
     }
@@ -702,6 +722,10 @@ final class HarnessSession: ObservableObject, Identifiable {
     }
 
     func append(_ item: ChatItem) {
+        if case .user(let text) = item.kind, text.hasPrefix(ConversationTransfer.start), record?.transfer?.sent == false {
+            updateRecord { $0.transfer?.sent = true }
+        }
+        if case .user(let text) = item.kind, text.contains("; report ") { acknowledgeReports(in: text) }
         if workflow.live, index[item.id].map(runningTool(at:)) ?? true { workflow.received(item.kind) }
         track(item)
         if let i = index[item.id] { items[i] = item; noteSubagents(items[i], at: i); return }
@@ -847,21 +871,32 @@ final class HarnessSession: ObservableObject, Identifiable {
         items.compactMap { i -> PermissionAsk? in if case .ask(let a) = i.kind, a.answer == nil { return a }; return nil }
     }
 
+    private var currentTurnEditedFiles: Bool {
+        for item in items.reversed() {
+            if case .user = item.kind { break }
+            if case .tool(let call) = item.kind, call.status == .done, call.diffs?.isEmpty == false { return true }
+        }
+        return false
+    }
+
+    private var replayChangedState = false
+
+    private func notifyIfWaiting() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let self, self.state == .waiting else { return }
+            NotificationCenter.default.post(name: HarnessSession.needsYou, object: self)
+        }
+    }
+
     func setState(_ s: AgentState) {
         guard s != state else { return }
         if workflow.live && s == .error { WorkflowInsights.shared.record(.errors) }
         if s != .working && s != .waiting { workflow.endRequests() }
         HarnessSessions.shared.objectWillChange.send()
-        if s == .done && (state == .working || state == .waiting) {
+        if loaded && s == .done && (state == .working || state == .waiting) {
             NotificationCenter.default.post(name: HarnessSession.finished, object: self)
         }
-        if s == .waiting {
-            // Replays pass through waiting; only a wait that lasts is news.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                guard let self, self.state == .waiting else { return }
-                NotificationCenter.default.post(name: HarnessSession.needsYou, object: self)
-            }
-        }
+        if loaded && s == .waiting { notifyIfWaiting() }
         state = s
         if s != .working && s != .waiting {
             clearConnectors()
@@ -869,9 +904,21 @@ final class HarnessSession: ObservableObject, Identifiable {
             turnStartedAt = nil
             if restartPending { restartAfterTurn() }
         }
+        // Publishing intermediate states would take finished chats through
+        // Working and Needs you for old provider requests as history loads.
+        if !loaded && link != nil {
+            replayChangedState = true
+            return
+        }
+        persistState(s, review: workflow.live && s == .done && (delegated || currentTurnEditedFiles))
+    }
+
+    private func persistState(_ s: AgentState, review: Bool) {
         let needs = s == .waiting
         updateRecord { r in
             r.state = s
+            if s == .waiting || s == .error { r.snoozedUntil = nil }
+            if review { r.reviewPending = true }
             r.needsYou = needs
             r.lastActiveAt = Date()
         }
@@ -896,11 +943,27 @@ final class HarnessSessions: ObservableObject {
     /// A session already open, without opening it.
     func existing(_ id: String) -> HarnessSession? { live[id] }
 
+    /// A parent, agent or workspace edit can affect multiple generations and
+    /// providers. Notify running engines without baking inheritance into the child.
+    func permissionsChanged(from old: Board, excluding id: String? = nil) {
+        guard let previous = old.harness, let current = Store.shared.board(old.id)?.harness else { return }
+        for chat in live.values where chat.boardID == old.id && chat.id != id {
+            guard previous.session(chat.id) != nil, current.session(chat.id) != nil else { continue }
+            let before = previous.permissions(of: chat.id, options: old.options)
+            let after = chat.permissions
+            let fallback = chat.engine.permissionModes[0].id
+            if before.ceiling != after.ceiling || before.mode != after.mode { chat.objectWillChange.send() }
+            if (before.mode ?? fallback) != (after.mode ?? fallback) {
+                chat.applyPermissionMode(after.mode ?? fallback, note: true)
+            }
+        }
+    }
+
     /// Follows every chat that may be busy, so its questions reach the Inbox
     /// before the user opens it.
     func connectActive() {
         for b in Store.shared.boards {
-            for r in b.harness?.sessions ?? [] where r.state == .working || r.state == .waiting {
+            for r in b.harness?.sessions ?? [] where !r.isArchived && (r.state == .working || r.state == .waiting || r.pendingReports?.isEmpty == false) {
                 _ = session(r.id, boardID: b.id)
             }
         }

@@ -127,7 +127,7 @@ struct WorkspaceRailButton: View {
             if selected { pickingWorkspace.toggle() }
             else { model.controller?.switchBoard(board.id) }
         } label: {
-            Text(label.uppercased()).font(.system(size: 11, weight: .bold)).lineLimit(1)
+            Text(board.options.monogram ?? label.uppercased()).font(.system(size: 11, weight: .bold)).lineLimit(1)
                 .foregroundStyle(selected ? .white : Color.primary.opacity(0.85))
                 .frame(width: 31, height: 31)
                 .background(tint.opacity(selected ? 1 : 0.24), in: RoundedRectangle(cornerRadius: 9))
@@ -157,6 +157,7 @@ struct WorkspaceRailButton: View {
         .accessibilityLabel("\(board.name), \(waiting) waiting, \(working) working")
         .accessibilityAddTraits(selected ? .isSelected : [])
         .contextMenu {
+            Button("Workspace settings…") { model.showSettings(.workspace, board: board.id) }
             Button("Rename…") { model.renameBoard(board) }
             WorkspaceTabItems(model: model, boardID: board.id)
         }

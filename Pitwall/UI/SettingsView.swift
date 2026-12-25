@@ -3,19 +3,22 @@ import AppKit
 
 struct SettingsView: View {
     enum Section: String, CaseIterable, Identifiable {
-        case appearance, canvas, terminal, notifications, agents, insights, data, away, macs
+        case workspace, workflows, appearance, canvas, terminal, notifications, agents, insights, data, away, macs
         var id: String { rawValue }
 
         var group: String {
             switch self {
             case .appearance, .canvas, .terminal, .notifications: "General"
-            case .agents, .insights, .data: "Workspace"
+            case .agents, .insights, .data: "Pitwall"
+            case .workspace, .workflows: "Workspace"
             case .away, .macs: "Connections"
             }
         }
 
         var title: String {
             switch self {
+            case .workflows: "Workflows"
+            case .workspace: "Workspace settings"
             case .appearance: "Appearance"
             case .canvas: "Canvas & motion"
             case .agents: "Agents & models"
@@ -30,6 +33,8 @@ struct SettingsView: View {
 
         var symbol: String {
             switch self {
+            case .workflows: "point.3.connected.trianglepath.dotted"
+            case .workspace: "folder.badge.gearshape"
             case .appearance: "paintpalette"
             case .canvas: "square.grid.2x2"
             case .agents: "cpu"
@@ -44,6 +49,8 @@ struct SettingsView: View {
 
         func matches(_ search: String) -> Bool {
             let keywords = switch self {
+            case .workflows: "pipeline graph template automation team recipe"
+            case .workspace: "project name folder branch worktree provider model permissions effort scripts commands defaults instructions limits budget"
             case .appearance: "theme light dark system sidebar header dither workspace rail navigation"
             case .canvas: "grid wires snap zoom animations tiles cards"
             case .terminal: "shell font size ghostty compatibility"
@@ -107,7 +114,7 @@ struct SettingsView: View {
     private func select(_ item: Section) {
         searching = false
         if item == .insights { model.showInsights() }
-        else { model.panel = .settings(item) }
+        else { model.showSettings(item) }
     }
 
     private var sidebar: some View {
@@ -130,7 +137,7 @@ struct SettingsView: View {
             .padding(.horizontal, 12).padding(.top, 14)
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
-                    ForEach(["General", "Workspace", "Connections"], id: \.self) { group in
+                    ForEach(["General", "Workspace", "Pitwall", "Connections"], id: \.self) { group in
                         let results = matches.filter { $0.group == group }
                         if !results.isEmpty {
                             Text(group).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
@@ -170,6 +177,8 @@ struct SettingsView: View {
 
     @ViewBuilder private var content: some View {
         switch section {
+        case .workflows: TeamEditor(model: model).id(model.boardID)
+        case .workspace: WorkspaceSettings(model: model, board: model.store.board(model.editingBoardID ?? model.boardID) ?? model.board).id((model.editingBoardID ?? model.boardID) + String(model.workspaceTab))
         case .appearance: appearance
         case .canvas: canvas
         case .agents: agents

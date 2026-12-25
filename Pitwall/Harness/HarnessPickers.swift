@@ -408,6 +408,7 @@ struct HoverFill: View {
 struct PermissionPicker: View {
     let engine: ChatEngine
     let mode: String
+    var ceiling: AgentAccess? = nil
     let set: (String) -> Void
     let close: () -> Void
 
@@ -415,7 +416,7 @@ struct PermissionPicker: View {
         VStack(alignment: .leading, spacing: 2) {
             Text("PERMISSIONS").font(.system(size: 10, weight: .semibold)).tracking(0.6).foregroundStyle(.tertiary)
                 .padding(.horizontal, 10).padding(.bottom, 4)
-            ForEach(engine.permissionModes) { p in
+            ForEach(engine.permissionModes.filter { AgentAccess.bounded($0.id, by: ceiling, for: engine.kind) == $0.id }) { p in
                 let on = p.id == mode
                 Button { set(p.id); close() } label: {
                     HStack(alignment: .top, spacing: 10) {

@@ -52,6 +52,30 @@ Pitwall puts every agent on an infinite canvas as a real terminal tile, reads th
 
 <p align="center"><img alt="A whole board zoomed out: frames, agent cards, diff, tests and a dev server" src="docs/images/overview.png" width="85%"></p>
 
+## Workspace settings and Harness
+
+Right-click a workspace in the rail and choose **Workspace settings**. General controls its name, monogram, color, project folder and sidebar grouping. Existing chats keep their working folders. Agents lets you set Claude and Codex defaults separately. A chat override takes precedence over an agent override, followed by the workspace and app defaults. Chat permissions and per-chat limits apply in Harness. Git & commands sets the worktree defaults for each mode, branch prefix, starting branch and project commands. Use **Save changes** to apply the settings.
+
+A delegated chat follows its parent’s current permissions, including Auto across Claude and Codex. A child can keep a stricter setting. Read-only reviews always stay read-only. If you switch a parent to Auto while a Codex child is waiting for approval, Pitwall resumes the work in a new turn with the updated permissions.
+
+In Harness, open the model picker to continue with another provider. Pitwall creates a linked chat in the same folder and includes a bounded excerpt of the previous conversation with the first message. The chat menu also offers a read-only second opinion. To compare implementations, type a draft and choose **Try both providers**. Each provider gets its own worktree starting from the configured base or HEAD. Uncommitted files stay in the original checkout.
+
+Press ⌘N in Harness to write the first message, choose an agent, model, reasoning level and permissions, or attach files. Each workspace keeps its own unsent draft. Pitwall creates the chat and optional Git worktree when you send. Long conversations show progress while Pitwall restores their history.
+
+Click a draft image or the speech bubble on a sent image. Click a detail or drag around a region, type a comment, then press Return. Click a numbered pin to edit or delete its comment, or drag the pin to move it. **Attach feedback** puts a copy in the composer. When you send it, the agent gets the numbered image, your comments and their pixel coordinates. Reopen the copy to revise your comments. **Draw** also has a pen, highlighter, shapes, arrows and labels. The original image and previous messages stay intact.
+
+Type `@` to reference a tracked file, quote a chat preview or delegate a task. The plus menu stashes prompts. Hold Option and Space to dictate on a Mac that supports on-device recognition for your language.
+
+Open **Review changes** on an agent report to inspect its work beside the parent chat. Turn edits come from provider edit records. Uncommitted and Branch include shell edits and untracked files in that checkout. Select lines to collect feedback, then send it to the agent. Staging, committing, fast-forwarding the workspace and pushing a branch for a pull request each require confirmation. Pull requests use the GitHub CLI.
+
+## Workflows
+
+Choose **Workflows** or type `/workflow` followed by a saved name. Start with the build and review template, import agent handoffs from Code, or connect your own Claude, Codex, command and approval steps. Linked steps can run on success, on failure or whenever their dependencies finish. The template uses the workspace test command if configured and checks patch whitespace otherwise.
+
+Check the folder and commands before starting a run. All steps share the workspace checkout. A command step runs directly on your Mac, and linked agents receive excerpts of earlier results. After restarting Pitwall, check **Latest run** and confirm any uncertain command outcomes before resuming. Stopping a run leaves its changes in place.
+
+**Insights → Usage** shows reported cost, token totals, provider limits when available and live agent memory. Workflow activity recording and scheduled suggestions are optional. The activity counters stay local.
+
 ## Install
 
 Pitwall needs **macOS 14 or later** on Apple silicon.

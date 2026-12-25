@@ -121,7 +121,7 @@ struct SubagentPane: View {
             VStack(spacing: 0) {
                 header(sub)
                 Divider().opacity(0.5)
-                transcript(call, sub)
+                transcript(call, sub).transcriptLinks(session)
                 composer(sub)
             }
             .task(id: "\(sub.outputFile ?? "")\(sub.status)") {

@@ -11,12 +11,31 @@ final class ChatLink {
 
     enum Event {
         /// The daemon's ack: is the engine running, did this connection start it.
-        case attached(alive: Bool, created: Bool)
-        case line(tag: Character, json: Data)
-        /// The log so far has been delivered (all of it in the same batch).
+        case attached(alive: Bool, created: Bool, pid: Int32, replayLines: Int?)
+        case line(tag: Character, json: [String: Any]?)
+        /// The log so far has been delivered.
         case caughtUp
         case failed(String)
         case closed
+    }
+
+    /// Publish in order, giving the run loop a chance to draw between slices.
+    /// Only the reader waits, limiting the amount of decoded history held in memory.
+    private static func deliver(_ events: [Event], to receive: @escaping (Event) -> Void) {
+        let done = DispatchSemaphore(value: 0)
+        func slice(from start: Int) {
+            let deadline = DispatchTime.now() + .milliseconds(5)
+            for i in start..<events.count {
+                receive(events[i])
+                if i + 1 < events.count, DispatchTime.now() >= deadline {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(1)) { slice(from: i + 1) }
+                    return
+                }
+            }
+            done.signal()
+        }
+        DispatchQueue.main.async { slice(from: 0) }
+        done.wait()
     }
 
     private let fd: Int32
@@ -38,56 +57,81 @@ final class ChatLink {
             req.env = spawn.env
         }
         UnixSocket.writeAll(fd, Wire.line(req))
-        Thread.detachNewThread { [fd] in
+        Thread.detachNewThread { [fd, flag, writeQueue] in
             var buf = Data()
             var chunk = [UInt8](repeating: 0, count: 65536)
             var acked = false
             var caughtUp = false
+            var remaining: Int?
             var ackedAt = Date()
             var batch: [Event] = []
+            var scanned = 0
             func flush() {
                 guard !batch.isEmpty else { return }
-                let b = batch
-                batch.removeAll()
-                DispatchQueue.main.async { b.forEach(onEvent) }
+                ChatLink.deliver(batch, to: onEvent)
+                batch.removeAll(keepingCapacity: true)
             }
-            while true {
+            func finishReplay() {
+                caughtUp = true
+                batch.append(.caughtUp)
+            }
+            reading: while true {
                 let n = read(fd, &chunk, chunk.count)
                 if n < 0 && errno == EINTR { continue }
                 if n <= 0 { break }
                 buf.append(chunk, count: n)
-                while let nl = buf.firstIndex(of: 0x0A) {
-                    let line = buf.subdata(in: buf.startIndex..<nl)
-                    buf = Data(buf[buf.index(after: nl)...])
+                var start = 0
+                while let nl = buf[scanned...].firstIndex(of: 0x0A) {
+                    let line = buf[start..<nl]
+                    start = nl + 1
+                    scanned = start
                     if !acked {
-                        acked = true
-                        guard let res = try? Wire.decoder.decode(DaemonResponse.self, from: line), res.ok else {
-                            let err = (try? Wire.decoder.decode(DaemonResponse.self, from: line))?.error ?? "bad reply"
-                            batch.append(.failed(err))
-                            continue
+                        let res = try? Wire.decoder.decode(DaemonResponse.self, from: line)
+                        guard let res, res.ok else {
+                            batch.append(.failed(res?.error ?? "Bad reply from the session daemon."))
+                            break reading
                         }
-                        batch.append(.attached(alive: res.session?.alive ?? false, created: res.created ?? false))
+                        acked = true
+                        remaining = res.replayLines
+                        batch.append(.attached(alive: res.session?.alive ?? false, created: res.created ?? false,
+                                               pid: res.session?.pid ?? 0, replayLines: remaining))
                         ackedAt = Date()
+                        if remaining == 0 { finishReplay() }
+                        flush()
                         continue
                     }
-                    guard line.count > 2, line[line.startIndex + 1] == 0x09 else { continue }
-                    let tag = Character(UnicodeScalar(line[line.startIndex]))
-                    batch.append(.line(tag: tag, json: line.subdata(in: (line.startIndex + 2)..<line.endIndex)))
+                    // Even a torn log line counts towards the daemon's resume cursor.
+                    let valid = line.count > 2 && line[line.startIndex + 1] == 0x09
+                    let tag: Character = valid ? Character(UnicodeScalar(line[line.startIndex])) : "?"
+                    let object = valid ? try? JSONSerialization.jsonObject(with: line.dropFirst(2)) as? [String: Any] : nil
+                    batch.append(.line(tag: tag, json: object))
+                    if !caughtUp, let left = remaining, tag != "e" {
+                        remaining = left - 1
+                        if left == 1 { finishReplay() }
+                    }
+                    if batch.count >= 96 { flush() }
                 }
-                // The replay comes in many chunks: hold them until the socket goes
-                // quiet, so the whole transcript lands in one update instead of
-                // visibly scrolling past. Live lines go as they come.
-                if acked && !caughtUp {
+                if start > 0 { buf = Data(buf[start...]) }
+                scanned = buf.count
+                // An older daemon can still be running after an app update.
+                if acked && !caughtUp && remaining == nil {
                     var p = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-                    let more = poll(&p, 1, 40) > 0
-                    if more && Date().timeIntervalSince(ackedAt) < 3 { continue }
-                    caughtUp = true
-                    batch.append(.caughtUp)
+                    if poll(&p, 1, 40) > 0 && Date().timeIntervalSince(ackedAt) < 3 { continue }
+                    finishReplay()
                 }
                 flush()
             }
-            Darwin.close(fd)
-            if acked && !caughtUp { batch.append(.caughtUp) }
+            // Serialize final close with queued sends and shutdown. Once the OS
+            // reuses the descriptor a late deinit must not close another chat.
+            writeQueue.async {
+                flag.closed = true
+                Darwin.close(fd)
+            }
+            if !acked && batch.isEmpty { batch.append(.failed("The session daemon disconnected.")) }
+            if acked && !caughtUp {
+                if remaining == nil { finishReplay() }
+                else { batch.append(.failed("The connection closed before the full conversation loaded.")) }
+            }
             batch.append(.closed)
             flush()
         }
