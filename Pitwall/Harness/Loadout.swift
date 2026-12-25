@@ -65,6 +65,7 @@ extension HarnessSession {
         session.model = record?.model ?? session.model
         session.effort = record?.effort ?? session.effort
         session.permissionMode = record?.permissionMode ?? session.permissionMode
+            ?? Store.shared.board(boardID)?.harness?.inheritedPermissionMode(of: id)
         var agent = self.agent?.loadout ?? LoadoutFields()
         agent.model = self.agent?.model ?? agent.model
         agent.effort = self.agent?.effort ?? agent.effort

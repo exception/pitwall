@@ -162,6 +162,8 @@ protocol ChatEngine: AnyObject {
     func setModel(_ model: String, session s: HarnessSession) -> [Data]
     func setEffort(_ effort: String, session s: HarnessSession) -> [Data]
     func setPermissionMode(_ mode: String, session s: HarnessSession) -> [Data]
+    /// The mode just set already counts in the running turn.
+    var permissionsApplyNow: Bool { get }
     /// Adds to the running turn instead of interrupting it, where the engine can.
     func steer(_ text: String, session s: HarnessSession) -> [Data]?
     /// Answers a question ask: picks by question id.
@@ -199,6 +201,8 @@ struct ModelOption: Identifiable, Equatable {
 
 extension ChatEngine {
     func answerQuestions(_ ask: PermissionAsk, _ answers: [String: [String]], session s: HarnessSession) -> [Data] { [] }
+
+    var permissionsApplyNow: Bool { false }
 
     func efforts(for model: String?) -> [EngineOption] {
         models.first { $0.id == model }?.efforts ?? efforts
@@ -561,10 +565,47 @@ final class HarnessSession: ObservableObject, Identifiable {
     }
 
     func setPermissionMode(_ m: String) {
-        let changed = m != (record?.permissionMode ?? agent?.permissionMode)
+        let changed = m != chosenPermissionMode
+        let before = childModes()
         updateRecord { $0.permissionMode = m }
-        if running { deliver(engine.setPermissionMode(m, session: self)) }
-        if changed { noteLoadout("perms", "Permissions set to " + (engine.permissionModes.first { $0.id == m }?.label ?? m)) }
+        applyPermissionMode(m, note: changed)
+        // The agents this chat started follow it, unless they have a mode of their own.
+        for (id, old) in before {
+            guard let child = HarnessSessions.shared.existing(id) else { continue }
+            let new = child.chosenPermissionMode ?? child.engine.permissionModes[0].id
+            if new != old { child.applyPermissionMode(new, note: true) }
+        }
+    }
+
+    private func applyPermissionMode(_ m: String, note: Bool) {
+        let lines = running ? engine.setPermissionMode(m, session: self) : []
+        if note {
+            noteLoadout("perms", "Permissions set to " + (engine.permissionModes.first { $0.id == m }?.label ?? m),
+                        now: engine.permissionsApplyNow)
+        }
+        deliver(lines)
+    }
+
+    /// The mode of every open chat under this one.
+    private func childModes() -> [String: String] {
+        guard let h = Store.shared.board(boardID)?.harness else { return [:] }
+        var out: [String: String] = [:], queue = [id]
+        while let next = queue.popLast() {
+            for c in h.children(of: next) where out[c.id] == nil && c.id != id {
+                let live = HarnessSessions.shared.existing(c.id)
+                out[c.id] = live.map { $0.chosenPermissionMode ?? $0.engine.permissionModes[0].id } ?? ""
+                queue.append(c.id)
+            }
+        }
+        return out
+    }
+
+    /// The turn was cut short to go on in another one: its end isn't a result.
+    func skipDelegatedReport() {
+        let through = lines
+        updateRecord { r in
+            if let d = r.delegation, d.reportedThrough < through { r.delegation?.reportedThrough = through }
+        }
     }
 
     /// Items whose arrival already animated (or that were there when the chat opened).
@@ -574,10 +615,10 @@ final class HarnessSession: ObservableObject, Identifiable {
 
     /// A divider saying a loadout change happened and when it applies. A second
     /// change before anything else happens replaces the first.
-    func noteLoadout(_ field: String, _ text: String) {
+    func noteLoadout(_ field: String, _ text: String, now: Bool = false) {
         guard !items.isEmpty else { return }
         let busy = state == .working || state == .waiting
-        let line = text + (busy ? " · from next turn" : "")
+        let line = text + (busy && !now ? " · from next turn" : "")
         if let last = items.last, last.id.hasPrefix("lo-\(field)-") {
             update(last.id) { $0.kind = .divider(line) }
         } else {

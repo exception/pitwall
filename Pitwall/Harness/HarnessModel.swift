@@ -8,6 +8,9 @@ enum EngineKind: String, Codable, CaseIterable, Identifiable {
     case claude, codex
     var id: String { rawValue }
     var label: String { self == .claude ? "Claude Code" : "Codex" }
+    /// Works on its own, with a safety check on what's risky.
+    var autoMode: String { self == .claude ? "auto" : "auto_review" }
+    var autoModes: Set<String> { self == .claude ? ["auto"] : ["auto_review", "on-request"] }
 }
 
 /// A workspace's harness side, saved with the board.
@@ -169,6 +172,26 @@ extension HarnessData {
         if peer.delegation?.parentID == id { return "started" }
         if session(id)?.delegation?.parentID == peer.id { return "started you" }
         return chatsLinked(id, peer.id) ? "paired" : "workspace"
+    }
+
+    /// The mode a chat takes from the chat that started it: an agent working on
+    /// auto starts agents that do too, whichever engine they run on. Nil when
+    /// this chat has a mode of its own or its parent isn't on auto.
+    func inheritedPermissionMode(of id: String) -> String? {
+        guard let r = session(id), r.permissionMode ?? r.loadout?.permissionMode == nil, let parent = r.delegation?.parentID,
+              let engine = agent(r.agentID)?.engine, let from = session(parent).flatMap({ agent($0.agentID)?.engine }),
+              let mode = permissionMode(of: parent), from.autoModes.contains(mode) else { return nil }
+        return from == engine ? mode : engine.autoMode
+    }
+
+    /// The permission mode a chat works in, without opening it.
+    func permissionMode(of id: String) -> String? {
+        // A chat can't be its own ancestor, but a damaged file could say so.
+        func ancestors(_ id: String, _ n: Int) -> Int { n > 20 ? n : session(id)?.delegation.map { ancestors($0.parentID, n + 1) } ?? n }
+        guard let r = session(id), ancestors(id, 0) <= 20 else { return nil }
+        let a = agent(r.agentID)
+        return r.permissionMode ?? r.loadout?.permissionMode ?? inheritedPermissionMode(of: id)
+            ?? a?.permissionMode ?? a?.loadout?.permissionMode ?? defaults?.permissionMode
     }
 
     func agent(_ id: String) -> HarnessAgent? { agents.first { $0.id == id } }

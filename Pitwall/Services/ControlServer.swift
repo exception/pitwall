@@ -483,6 +483,11 @@ final class ControlServer {
                 }
                 if !msg.isEmpty { s.send(msg) }
                 return ok(.string(s.id))
+            case "perm":
+                // Tests: the open chat's permission mode, as its picker sets it.
+                guard let s = model.selectedSession else { return fail("no harness session") }
+                if !text.isEmpty { s.setPermissionMode(text) }
+                return ok(.string(s.chosenPermissionMode ?? ""))
             case "subagent":
                 // Tests: "open" the open chat's latest subagent or background command,
                 // "say <text>" to it, "stop" it, or "close" its pane.

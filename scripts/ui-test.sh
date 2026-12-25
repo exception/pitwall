@@ -407,6 +407,11 @@ scenario_drafts() {
   stop_app
 }
 
+# as_chat <chat> <tool> <json args>: what a chat's agent gets from Pitwall's MCP server.
+as_chat() { local c=$1 t=$2 a=$3; printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+  "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$t\",\"arguments\":$a}}" \
+  | (HABS="$PWD/$H"; cd /tmp && env -u PITWALL_TILE_ID -u PITWALL_SOCKET PITWALL_CHAT_ID=$c PITWALL_BOARD_ID=$BID "$HABS" mcp) | tail -1; }
+
 scenario_subagents() {
   echo "subagents: what a chat starts can be opened, read, messaged and stopped"
   reset
@@ -466,6 +471,13 @@ PY
   check "the chat itself is still working" '$H ui chatstate | grep -q "^working"'
   $H ui subagent close >/dev/null; sleep 0.8
   $H ui snapshot $PWD/$OUT/subagent-row.png >/dev/null
+
+  # A Claude chat on auto starts a Codex one: that one works on auto too.
+  ID=$($H ui chat "--agent claude Coordinate"); $H ui perm auto >/dev/null; wait_chat done 20
+  local BID=$($H ui windows | grep -o 'b-[0-9a-f]\{8\}' | head -1)
+  local CHILD=$(as_chat $ID start_agent '{"agent":"codex","task":"Review changes","worktree":false}' | grep -o 'h-[0-9a-f]\{8\}' | head -1)
+  sleep 2
+  check "an agent on auto starts agents on auto, across engines" 'grep "thread.*/start" $PITWALL_HOME/chats/$CHILD.log | grep "\"approvalPolicy\":\"on-request\"" | grep -q "\"approvalsReviewer\":\"auto_review\""'
   unset PITWALL_CLAUDE_BIN PITWALL_CODEX_BIN
   stop_app
 }
@@ -540,9 +552,6 @@ PITWALL_FAKE_ARGV_LOG=$PWD/$OUT/argv.log exec python3 $PWD/scripts/fake-engine.p
   local CA CB CC
   CA=$($H ui newchat | tr -d '"'); sleep 1; CB=$($H ui newchat | tr -d '"'); sleep 1; CC=$($H ui newchat | tr -d '"'); sleep 1
   check "three chats to link ($CA $CB $CC)" '[[ $CA == h-* && $CB == h-* && $CC == h-* && $CA != $CB ]]'
-  as_chat() { local c=$1 t=$2 a=$3; printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
-    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$t\",\"arguments\":$a}}" \
-    | (HABS="$PWD/$H"; cd /tmp && env -u PITWALL_TILE_ID -u PITWALL_SOCKET PITWALL_CHAT_ID=$c PITWALL_BOARD_ID=$BID "$HABS" mcp) | tail -1; }
   # relation <chat> <peer>: what <chat>'s list_links says <peer> is (paired | workspace | absent).
   relation() { as_chat $1 list_links "{}" | python3 -c "import json,sys; r=json.loads(json.loads(sys.stdin.read())['result']['content'][0]['text']); print(next((x['relation'] for x in r if x['id']=='$2'), 'absent'))"; }
   check "chats in a workspace see each other before pairing ($(relation $CA $CB) $(relation $CB $CC))" '[[ $(relation $CA $CB) == workspace && $(relation $CC $CA) == workspace ]]'

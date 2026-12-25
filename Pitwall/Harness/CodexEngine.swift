@@ -53,6 +53,14 @@ final class CodexEngine: ChatEngine {
     /// The turn each is in, while it works.
     private var childTurns: [String: String] = [:]
 
+    /// The running turn asks about nearly everything. Codex fixes that when a
+    /// turn starts, so it can only be loosened by going on in a new one.
+    private var strictTurn = false
+    /// The user switched this strict turn to an auto mode: at its next approval,
+    /// stop it and carry on under the new mode. Never replayed.
+    private var loosening = false
+    var permissionsApplyNow: Bool { loosening }
+
     // MARK: Launch
 
     /// These plugins deliver notifications to Warp. Its Claude hook can return
@@ -133,6 +141,7 @@ final class CodexEngine: ChatEngine {
         if tag == "m" {
             // A process started or stopped: no subagent runs on in it.
             childTurns = [:]
+            loosening = false
             s.endRunningTasks()
             return
         }
@@ -169,6 +178,15 @@ final class CodexEngine: ChatEngine {
             let t = params["turn"] as? [String: Any] ?? [:]
             turnID = nil
             let status = t["status"] as? String
+            let carryOn = loosening && status == "interrupted"
+            loosening = false
+            if carryOn, let tid = threadID {
+                s.liveText = ""
+                s.skipDelegatedReport()
+                let label = permissionModes.first { $0.id == s.chosenPermissionMode }?.label ?? "auto"
+                s.deliver([turnStart("Permissions are now “\(label)”. Carry on where you left off, starting with the step that was waiting.", thread: tid, s)])
+                return
+            }
             if status == "failed", let err = (t["error"] as? [String: Any])?["message"] as? String {
                 s.append(ChatItem(id: "err-" + (t["id"] as? String ?? UUID().uuidString), kind: .notice(err, isError: true)))
             }
@@ -587,6 +605,10 @@ final class CodexEngine: ChatEngine {
     }
 
     private func ask(_ item: ChatItem, _ s: HarnessSession) {
+        if loosening, case .ask(let a) = item.kind, !a.isQuestion, let out = cutTurn() {
+            s.deliver(out)
+            return
+        }
         s.append(item)
         s.setState(.waiting)
     }
@@ -616,6 +638,7 @@ final class CodexEngine: ChatEngine {
                 let input = params["input"] as? [[String: Any]] ?? []
                 let text = input.compactMap { $0["text"] as? String }.joined(separator: "\n")
                 s.append(ChatItem(id: "u-\(o["id"] ?? s.items.count)", kind: .user(text)))
+                if method == "turn/start" { strictTurn = params["approvalPolicy"] as? String == "untrusted" }
                 if method == "turn/start" { s.beginTurn(effort: params["effort"] as? String) }
                 s.setState(.working)
             case "thread/resume", "thread/start":
@@ -735,7 +758,12 @@ final class CodexEngine: ChatEngine {
     var turnRunning: Bool { turnID != nil }
 
     func interrupt(_ s: HarnessSession) -> [Data] {
-        guard let tid = threadID, let turn = turnID else { return [] }
+        loosening = false
+        return cutTurn() ?? []
+    }
+
+    private func cutTurn() -> [Data]? {
+        guard let tid = threadID, let turn = turnID else { return nil }
         return [request("turn/interrupt", ["threadId": tid, "turnId": turn])]
     }
 
@@ -779,7 +807,12 @@ final class CodexEngine: ChatEngine {
 
     func setModel(_ model: String, session s: HarnessSession) -> [Data] { [] }   // Goes with the next turn.
     func setEffort(_ effort: String, session s: HarnessSession) -> [Data] { [] }
-    func setPermissionMode(_ mode: String, session s: HarnessSession) -> [Data] { [] }
+
+    func setPermissionMode(_ mode: String, session s: HarnessSession) -> [Data] {
+        loosening = turnID != nil && strictTurn && EngineKind.codex.autoModes.contains(mode)
+        // Nothing is cut short until it would ask; one already asking goes on at once.
+        return loosening && s.openAsks.contains { !$0.isQuestion } ? cutTurn() ?? [] : []
+    }
 
     // MARK: Helpers
 

@@ -123,6 +123,74 @@ final class SubagentTests: XCTestCase {
         XCTAssertNil(OutputTail.redirect(in: "make 2>&1", cwd: "/"))
     }
 
+    // MARK: Permissions
+
+    func testAgentsOnAutoStartAgentsOnAuto() throws {
+        var h = HarnessData()
+        let claude = h.addAgent(engine: .claude), codex = h.addAgent(engine: .codex)
+        h.agents[0].permissionMode = "auto"
+        // Even when the Codex agent is set to ask.
+        h.agents[1].permissionMode = "untrusted"
+        h.sessions = [HarnessSessionRecord(id: "p", agentID: claude), HarnessSessionRecord(id: "q", agentID: codex)]
+        func start(_ from: String, _ e: EngineKind) throws -> String {
+            try XCTUnwrap(h.delegate(from: from, engine: e, task: "Look", cwd: "/tmp", branch: "pw/x", model: nil, effort: nil))
+        }
+        let kid = try start("p", .codex), grandkid = try start(kid, .claude), asker = try start("q", .claude)
+        XCTAssertEqual(h.permissionMode(of: kid), "auto_review")
+        XCTAssertEqual(h.permissionMode(of: grandkid), "auto", "through the Codex one between them")
+        XCTAssertNil(h.inheritedPermissionMode(of: asker), "a parent that asks passes nothing on")
+        XCTAssertEqual(h.permissionMode(of: "q"), "untrusted", "chats nobody started keep their agent's mode")
+
+        func set(_ id: String, _ m: String?) { h.sessions[h.sessions.firstIndex { $0.id == id }!].permissionMode = m }
+        set("p", "plan")
+        XCTAssertEqual(h.permissionMode(of: kid), "untrusted", "it follows its parent both ways")
+        set("p", nil); set(kid, "read-only")
+        XCTAssertEqual(h.permissionMode(of: kid), "read-only", "its own choice wins")
+        set("q", "on-request")
+        let twin = try start("q", .codex)
+        XCTAssertEqual(h.permissionMode(of: twin), "on-request", "same engine, same mode")
+        XCTAssertEqual(h.permissionMode(of: asker), "auto")
+    }
+
+    private func strictCodex() -> HarnessSession {
+        let s = session(CodexEngine())
+        feed(s, "o", ["method": "thread/started", "params": ["thread": ["id": "main"]]])
+        feed(s, "i", ["id": 1, "method": "turn/start", "params": ["threadId": "main", "approvalPolicy": "untrusted", "input": [["type": "text", "text": "go"]]]])
+        note(s, "turn/started", "main", ["turn": ["id": "t1"]])
+        return s
+    }
+    private func approval(_ s: HarnessSession, _ id: Int) {
+        feed(s, "o", ["id": id, "method": "item/commandExecution/requestApproval", "params": ["threadId": "main", "itemId": "x\(id)", "command": "ls"]])
+    }
+
+    /// Codex can't loosen a running turn: it's cut at the approval and goes on in a new one.
+    func testSwitchingAStrictCodexTurnToAutoStopsTheAsking() {
+        let s = strictCodex()
+        approval(s, 7)
+        XCTAssertEqual(s.state, .waiting)
+        s.setPermissionMode("auto_review")
+        XCTAssertEqual(sent.map { $0["method"] as? String }, ["turn/interrupt"])
+        note(s, "turn/completed", "main", ["turn": ["id": "t1", "status": "interrupted"]])
+        XCTAssertEqual(sent.last?["method"] as? String, "turn/start")
+        XCTAssertFalse(s.items.contains { if case .turnEnd = $0.kind { return true }; return false })
+    }
+
+    func testSwitchWaitsForTheNextApproval() {
+        let s = strictCodex()
+        s.setPermissionMode("on-request")
+        XCTAssertTrue(sent.isEmpty, "work that isn't asking goes on")
+        approval(s, 8)
+        XCTAssertEqual(sent.map { $0["method"] as? String }, ["turn/interrupt"])
+        XCTAssertTrue(s.openAsks.isEmpty)
+
+        let stopped = strictCodex()
+        stopped.setPermissionMode("on-request")
+        stopped.interrupt()
+        note(stopped, "turn/completed", "main", ["turn": ["id": "t1", "status": "interrupted"]])
+        XCTAssertEqual(sent.map { $0["method"] as? String }, ["turn/interrupt"], "Stop means stop")
+        XCTAssertEqual(stopped.state, .idle)
+    }
+
     // MARK: Headless agents
 
     func testHeadlessAgentsAreSpotted() {
