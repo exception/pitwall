@@ -1,8 +1,6 @@
 import SwiftUI
 
-/// The workspace switcher at the top of the Harness sidebar: every workspace
-/// with its folder and what's going on in it (chats and wall agents), a search
-/// field, and the keyboard (↑↓ ⏎, ⌃⌘1–9).
+/// Search by workspace name or folder from the active rail icon or compact menu.
 struct WorkspacePicker: View {
     @ObservedObject var model: AppModel
     @ObservedObject private var store = Store.shared
@@ -109,7 +107,10 @@ struct WorkspacePicker: View {
         }
         .buttonStyle(.plain)
         .onHover { if $0 { cursor = i } }
-        .contextMenu { WorkspaceTabItems(model: model, boardID: b.id) }
+        .contextMenu {
+            Button("Rename…") { model.renameBoard(b) }
+            WorkspaceTabItems(model: model, boardID: b.id)
+        }
         .accessibilityLabel("\(b.name)\(current ? ", current" : "")")
     }
 
@@ -118,8 +119,8 @@ struct WorkspacePicker: View {
         let chats = b.harness?.sessions.count ?? 0
         let agents = b.harness?.agents.count ?? 0
         var parts = [folder]
-        if agents > 0 { parts.append("\(agents) agent\(agents == 1 ? "" : "s") · \(chats) chat\(chats == 1 ? "" : "s")") }
-        return parts.joined(separator: " · ")
+        if agents > 0 { parts.append("\(agents) agent\(agents == 1 ? "" : "s")  \(chats) chat\(chats == 1 ? "" : "s")") }
+        return parts.joined(separator: "  ")
     }
 }
 

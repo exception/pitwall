@@ -28,20 +28,22 @@ struct PickerPill<Label: View, Content: View>: View {
     }
 }
 
-/// Five bars, filled to the effort level.
-struct EffortMeter: View {
-    let level: Int
-    let of: Int
+/// Keep the selected provider, model and reasoning level readable at a glance.
+struct ModelPickerLabel: View {
+    let engine: EngineKind
+    let name: String
+    var effort: EngineOption?
+
     var body: some View {
-        HStack(alignment: .bottom, spacing: 1.5) {
-            ForEach(0..<of, id: \.self) { i in
-                RoundedRectangle(cornerRadius: 1)
-                    .fill(i < level ? Color.primary.opacity(0.75) : Color.primary.opacity(0.18))
-                    .frame(width: 2.5, height: 4 + CGFloat(i) * 6 / CGFloat(max(1, of - 1)))
+        HStack(spacing: 5) {
+            PickerIcon.engine(engine).image(size: 14)
+            Text(name).fontWeight(.medium).foregroundStyle(Color.primary).lineLimit(1)
+            if let effort {
+                Text(effort.label)
+                    .foregroundStyle(effort.id == "persistent" ? Color.persistentEffort : Color.secondary)
+                    .fixedSize()
             }
         }
-        .frame(height: 10)
-        .accessibilityHidden(true)
     }
 }
 
@@ -63,6 +65,11 @@ struct ModelPicker: View {
     let close: () -> Void
     @State private var query = ""
     @State private var showOlder = false
+    // Keep the open picker on the values being edited, even if a session
+    // override masks the agent or workspace default we just changed.
+    @State private var pickedModel: String?
+    @State private var pickedEffort: String?
+    @State private var pickedSpeed: String?
     /// Keyboard highlight in the model list (↑/↓, ⏎).
     @State private var cursor: String?
     @State private var hovered: String?
@@ -81,7 +88,7 @@ struct ModelPicker: View {
     }
 
     private var current: ModelOption? {
-        engine.models.first { $0.id == model }
+        engine.models.first { $0.id == (pickedModel ?? model) }
             ?? engine.models.first { m in resolved.map { $0.contains(m.id) || m.id == $0 } ?? false }
             ?? engine.models.first { $0.isDefault }
     }
@@ -102,6 +109,8 @@ struct ModelPicker: View {
     var body: some View {
         let current = current
         let list = visible
+        // Reserve the tallest reasoning list so clicking a model doesn't move the rows.
+        let maxEfforts = engine.models.map { ($0.efforts ?? engine.efforts).count }.max() ?? engine.efforts.count
         let olderHidden = query.isEmpty && !showOlder ? engine.models.filter { $0.isOlder && !favorites.contains($0.id) }.count : 0
         VStack(spacing: 0) {
             HStack(alignment: .top, spacing: 0) {
@@ -111,7 +120,7 @@ struct ModelPicker: View {
                 reasoningColumn(current)
                     .frame(width: 206)
             }
-            .frame(height: height(list.count + (olderHidden > 0 ? 1 : 0), efforts: engine.efforts(for: current?.id).count))
+            .frame(height: height(list.count + (olderHidden > 0 ? 1 : 0), efforts: maxEfforts))
             Divider()
             footer(current)
         }
@@ -203,6 +212,7 @@ struct ModelPicker: View {
         return HStack(spacing: 8) {
             Button { pick(m.id) } label: {
                 HStack(spacing: 8) {
+                    PickerIcon.engine(engine.kind).image(size: 15)
                     Text(m.label).font(.system(size: 13, weight: selected ? .semibold : .regular)).lineLimit(1)
                     if selected {
                         Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Color(ns: Theme.blue))
@@ -262,15 +272,16 @@ struct ModelPicker: View {
     }
 
     private func pick(_ id: String) {
+        cursor = id
+        pickedModel = id
         setModel(id)
-        close()
     }
 
     // MARK: Reasoning
 
     private func reasoningColumn(_ current: ModelOption?) -> some View {
         let efforts = engine.efforts(for: current?.id)
-        let effortID = effort ?? current?.defaultEffort
+        let effortID = pickedEffort ?? effort ?? current?.defaultEffort
         return VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("Reasoning").font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary)
@@ -284,7 +295,10 @@ struct ModelPicker: View {
                 VStack(spacing: 1) {
                     ForEach(efforts) { e in
                         let on = e.id == effortID
-                        Button { setEffort(e.id) } label: {
+                        Button {
+                            pickedEffort = e.id
+                            setEffort(e.id)
+                        } label: {
                             HStack(spacing: 6) {
                                 if e.id == "persistent" {
                                     Image(systemName: "infinity").font(.system(size: 11, weight: .semibold))
@@ -327,11 +341,14 @@ struct ModelPicker: View {
         HStack(spacing: 10) {
             if let speeds = current?.speeds, let setSpeed {
                 let all = [EngineOption(id: "default", label: "Standard", detail: "Normal speed and usage")] + speeds
-                let on = speed ?? "default"
+                let on = pickedSpeed ?? speed ?? "default"
                 HStack(spacing: 2) {
                     ForEach(all) { o in
                         let sel = o.id == on
-                        Button { setSpeed(o.id) } label: {
+                        Button {
+                            pickedSpeed = o.id
+                            setSpeed(o.id)
+                        } label: {
                             HStack(spacing: 4) {
                                 if o.id != "default" { Image(systemName: "bolt.fill").font(.system(size: 10)) }
                                 Text(o.label).font(.system(size: 12, weight: sel ? .semibold : .regular))
@@ -349,6 +366,7 @@ struct ModelPicker: View {
                 }
                 .padding(2)
                 .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.05)))
+                .fixedSize(horizontal: true, vertical: false)
             }
             let shown = engine.models.first { $0.id == (hovered ?? cursor) } ?? current
             Text(shown?.detail ?? "Using \(engine.kind.label)'s default model. Pick one to keep it.").font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
@@ -356,6 +374,7 @@ struct ModelPicker: View {
             if busy {
                 Text("Applies from your next message").font(.system(size: 11)).foregroundStyle(.tertiary).fixedSize()
             }
+            Button("Done", action: close).controlSize(.small)
         }
         .padding(.horizontal, 12).frame(minHeight: 44)
     }
@@ -450,11 +469,8 @@ struct AddAgentPicker: View {
             ForEach(EngineKind.allCases) { e in
                 Button { add(e); close() } label: {
                     HStack(alignment: .top, spacing: 12) {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color(ns: Theme.boardColors[(e == .claude ? 1 : 3) % Theme.boardColors.count]))
+                        PickerIcon.engine(e).image(size: 24)
                             .frame(width: 30, height: 30)
-                            .overlay(Image(systemName: e == .claude ? "sparkle" : "chevron.left.forwardslash.chevron.right")
-                                .font(.system(size: 13, weight: .semibold)).foregroundStyle(.white))
                         VStack(alignment: .leading, spacing: 2) {
                             Text(e.label).font(.system(size: 13, weight: .semibold))
                             Text(e.blurb).font(.system(size: 11)).foregroundStyle(.secondary)

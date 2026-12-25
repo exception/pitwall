@@ -5,6 +5,10 @@ struct LocalModel: Codable, Equatable {
     var provider = "ollama"
     var model: String
     var baseURL = "http://localhost:11434"
+
+    var displayName: String {
+        model.isEmpty ? "No local model" : model.replacingOccurrences(of: ":latest", with: "")
+    }
 }
 
 /// Ollama's HTTP API: what's installed, and whether it can hold a coding

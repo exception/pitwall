@@ -414,6 +414,15 @@ final class ControlServer {
                 model.inboxOpen = false
                 model.searchOpen = false
                 model.pickerPoint = nil
+            case "settings":
+                guard ProcessInfo.processInfo.environment["PITWALL_HOME"]?.isEmpty == false else { return fail("isolated instances only") }
+                if text == "close" { model.panel = nil }
+                else if let tab = InsightsPanel.Tab(rawValue: text.capitalized) {
+                    model.insightsTab = tab
+                    model.showInsights()
+                }
+                else if let section = SettingsView.Section(rawValue: text) { model.showSettings(section) }
+                else { return fail("unknown settings section") }
             case "appearance": Prefs.shared.appearance = text
             case "devmode": Prefs.shared.devMode = text != "off"
             case "fullscreen": ctl.toggleFullScreen(text.isEmpty ? nil : text)

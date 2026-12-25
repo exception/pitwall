@@ -7,32 +7,96 @@ import UniformTypeIdentifiers
 struct SidebarView: View {
     @ObservedObject var model: AppModel
 
+    @ObservedObject private var approvals = ApprovalCenter.shared
+    @ObservedObject private var chats = HarnessSessions.shared
+    @State private var pickingWorkspace = false
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Color.clear.frame(height: 30 + model.topShift) // the title bar row: traffic lights and the mode switch (as in Harness)
-            VStack(alignment: .leading, spacing: 2) {
-                ForEach(model.store.boards) { b in
-                    BoardRow(board: b, selected: b.id == model.boardID, activity: model.activity(on: b), portalTo: model.portalPeers(of: b)) {
-                        model.controller?.switchBoard(b.id)
-                    }
-                    .contextMenu {
-                        Button("Rename…") { renameBoard(b) }
-                        WorkspaceTabItems(model: model, boardID: b.id)
-                    }
+        WorkspaceSidebar(model: model) { rail in
+            VStack(alignment: .leading, spacing: 12) {
+                if !rail { workspaceMenu }
+                VStack(spacing: 1) {
+                    inboxButton
+                    InsightsButton(model: model)
                 }
-                Button(action: model.addBoard) {
-                    HStack(spacing: 10) {
-                        Image(systemName: "plus").frame(width: 22, height: 22)
-                        Text("Add workspace…")
-                        Spacer()
-                    }
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .foregroundStyle(.secondary)
-                    .contentShape(Rectangle())
+                if model.board.currentMode == .harness {
+                    HarnessSidebar(model: model)
+                } else {
+                    codeSidebar
                 }
-                .buttonStyle(.plain)
-                .help("Add a workspace for a project folder (⇧⌘O)")
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 12)
+        }
+        .padding(.top, model.topShift)
+        .background(Color(ns: Theme.sidebarFill))
+        .overlay(alignment: .trailing) { Color.primary.opacity(0.09).frame(width: 1) }
+        .ignoresSafeArea()
+    }
+
+    /// Everything that needs the user, every workspace and both modes.
+    private var inboxButton: some View {
+        let n = InboxView.items(model: model).count
+        return Button { model.inboxOpen.toggle() } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "tray").frame(width: 20)
+                Text("Inbox")
+                Spacer()
+                if n > 0 {
+                    Text("\(n)").font(.system(size: 10, weight: .bold)).padding(.horizontal, 6).padding(.vertical, 1)
+                        .background(Capsule().fill(Color(ns: Theme.amber).opacity(0.25))).foregroundStyle(Color(ns: Theme.amberText))
+                }
+                Text("⌘I").font(.system(size: 11)).foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(n > 0 ? "Inbox, \(n) items" : "Inbox")
+    }
+
+    private var workspaceMenu: some View {
+        Button { pickingWorkspace.toggle() } label: {
+            HStack(spacing: 10) {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(Color(ns: Theme.boardColors[model.board.colorIndex % Theme.boardColors.count]))
+                    .frame(width: 24, height: 24)
+                    .overlay(Text(model.board.name.prefix(1).uppercased()).font(.system(size: 11, weight: .bold)).foregroundStyle(.white))
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(model.board.name).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                    Text(model.board.root.map { ($0 as NSString).abbreviatingWithTildeInPath } ?? "No folder")
+                        .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength: 0)
+                let activity = model.activity(on: model.board)
+                let peers = model.portalPeers(of: model.board)
+                if activity != BoardActivity() || !peers.isEmpty {
+                    BoardIndicators(activity: activity, portalTo: peers)
+                }
+                // Something elsewhere needs you.
+                let others = model.store.boards.filter { $0.id != model.board.id }
+                if others.contains(where: { b in model.activity(on: b).waiting > 0 || (b.harness?.sessions.contains { $0.needsYou == true || $0.state == .waiting } ?? false) }) {
+                    Circle().fill(Color(ns: Theme.amber)).frame(width: 7, height: 7).help("Another workspace needs you")
+                }
+                Image(systemName: "chevron.up.chevron.down").font(.system(size: 10)).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 6).padding(.vertical, 4)
+            .background(HoverFill(selected: pickingWorkspace))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Workspace \(model.board.name)")
+        .contextMenu {
+            Button("Rename…") { model.renameBoard(model.board) }
+            WorkspaceTabItems(model: model, boardID: model.boardID)
+        }
+        .popover(isPresented: $pickingWorkspace, arrowEdge: .bottom) {
+            WorkspacePicker(model: model, close: { pickingWorkspace = false })
+        }
+    }
+
+    private var codeSidebar: some View {
+        VStack(alignment: .leading, spacing: 12) {
             OtherMacsSection()
             Divider().padding(.horizontal, 8)
             HStack {
@@ -64,17 +128,12 @@ struct SidebarView: View {
             .modifier(NoScrollEdge())
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 12)
-        .frame(width: 264)
         .frame(maxHeight: .infinity, alignment: .top)
-        // The same sidebar as Harness mode: solid, full height, a hairline at its edge.
-        .background(Color(ns: Theme.sidebarFill))
-        .overlay(alignment: .trailing) { Divider().opacity(0.6) }
-        .ignoresSafeArea()
     }
+}
 
-    private func renameBoard(_ b: Board) {
+extension AppModel {
+    func renameBoard(_ b: Board) {
         let alert = NSAlert()
         alert.messageText = "Rename workspace"
         let field = NSTextField(string: b.name)
@@ -83,7 +142,7 @@ struct SidebarView: View {
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
         if alert.runModal() == .alertFirstButtonReturn, !field.stringValue.isEmpty {
-            model.store.update(b.id) { $0.name = field.stringValue }
+            store.update(b.id) { $0.name = field.stringValue }
         }
     }
 }
@@ -99,51 +158,19 @@ struct NoScrollEdge: ViewModifier {
     }
 }
 
-struct BoardRow: View {
-    let board: Board
-    let selected: Bool
+private struct BoardIndicators: View {
     let activity: BoardActivity
-    var portalTo: [Board] = []
-    let action: () -> Void
+    let portalTo: [Board]
 
     var body: some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(Color(ns: Theme.boardColors[board.colorIndex % Theme.boardColors.count]))
-                    .frame(width: 22, height: 22)
-                    .overlay(Text(board.name.prefix(1).uppercased()).font(.system(size: 11, weight: .bold)).foregroundStyle(.white))
-                Text(board.name)
-                    .fontWeight(selected ? .semibold : .regular)
-                    .lineLimit(1)
-                if !selected && Windows.shared.isShown(board.id) {
-                    Image(systemName: "macwindow.on.rectangle")
-                        .font(.system(size: 10)).foregroundStyle(.secondary)
-                        .help("Open in another tab")
-                        .accessibilityLabel("Open in another tab")
-                }
-                Spacer(minLength: 4)
-                if let peer = portalTo.first {
-                    Image(systemName: "hurricane")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Color(ns: Theme.boardColors[peer.colorIndex % Theme.boardColors.count]))
-                        .help("Portals to " + portalTo.map(\.name).joined(separator: ", "))
-                        .accessibilityLabel("Portals to " + portalTo.map(\.name).joined(separator: ", "))
-                }
-                indicators
-            }
-            .padding(.horizontal, 10).padding(.vertical, 7)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(selected ? Color.primary.opacity(0.07) : .clear))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help("\(board.name): \(activity.summary)")
-        .accessibilityLabel("\(board.name), \(activity.summary)")
-    }
-
-    /// Working (green dot), finished (blue), failing (red), needs you (amber).
-    @ViewBuilder private var indicators: some View {
         HStack(spacing: 5) {
+            if let peer = portalTo.first {
+                Image(systemName: "hurricane")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Color(ns: Theme.boardColors[peer.colorIndex % Theme.boardColors.count]))
+                    .help("Portals to " + portalTo.map(\.name).joined(separator: ", "))
+                    .accessibilityLabel("Portals to " + portalTo.map(\.name).joined(separator: ", "))
+            }
             if activity.working > 0 && activity.waiting + activity.failing + activity.done == 0 {
                 Circle().fill(Color(ns: Theme.green)).frame(width: 7, height: 7)
                     .overlay(Circle().stroke(Color(ns: Theme.green).opacity(0.3), lineWidth: 3))
@@ -193,12 +220,15 @@ struct TileRow: View {
     private var live: Bool { [.agent, .terminal, .remote, .run, .logs].contains(tile.kind) }
 
     var body: some View {
+        let provider = tile.agentProvider
         HStack(spacing: 4) {
             Button(action: action) {
                 HStack(spacing: 9) {
-                    leading.frame(width: 16, height: 16)
+                    SidebarAgentMark(icon: provider.map(PickerIcon.agent)) { leading }
                     VStack(alignment: .leading, spacing: 1) {
                         Text(tile.displayName).lineLimit(1).truncationMode(.middle)
+                            .accessibilityLabel([tile.displayName, provider?.title, live ? tile.state.label : nil]
+                                .compactMap { $0 }.joined(separator: ", "))
                         if let sub = subtitle {
                             sub.font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                         }
@@ -222,7 +252,7 @@ struct TileRow: View {
             .fill(tile.state == .waiting ? Color(ns: Theme.amber).opacity(0.14)
                   : focused ? Color.primary.opacity(0.07) : hover ? Color.primary.opacity(0.04) : .clear))
         .onHover { hover = $0 }
-        .help(help)
+        .help(help(provider: provider))
     }
 
     /// A state dot for things that run, a kind icon for everything else.
@@ -254,8 +284,9 @@ struct TileRow: View {
         return tile.stateSince.elapsedShort
     }
 
-    private var help: String {
+    private func help(provider: AgentKind?) -> String {
         var parts = [tile.displayName]
+        if let provider { parts.append(provider.title) }
         if let t = tile.target, !live { parts.append((t as NSString).abbreviatingWithTildeInPath) }
         if let wt = tile.worktreePath { parts.append((wt as NSString).abbreviatingWithTildeInPath) }
         return parts.joined(separator: "\n")
@@ -305,21 +336,16 @@ struct WorktreeButton: View {
     }
 }
 
-// MARK: - Title bar row
+// MARK: - Toolbar
 
-/// Right of the traffic lights in both modes. It never moves when the mode changes.
-struct ModeBar: View {
-    @ObservedObject var model: AppModel
-
-    var body: some View {
-        HStack(spacing: 6) {
-            ModeSwitch(model: model).frame(width: 176)
-        }
-        .frame(height: 26)
+private extension View {
+    func workspaceSurface(radius: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        return background(shape.fill(Color(ns: Theme.tile)))
+            .overlay(shape.strokeBorder(Color.primary.opacity(0.10)))
+            .shadow(color: .black.opacity(0.1), radius: 12, y: 4)
     }
 }
-
-// MARK: - Toolbar
 
 struct ToolbarPill: View {
     @ObservedObject var prefs = Prefs.shared
@@ -329,12 +355,12 @@ struct ToolbarPill: View {
         HStack(spacing: 8) {
             Text(model.board.name).fontWeight(.semibold)
             let agents = model.board.tiles.filter { $0.kind == .agent }.count
-            if agents > 0 { Text("· \(agents) agent\(agents == 1 ? "" : "s")").foregroundStyle(.secondary) }
-            if Prefs.shared.showCost && model.boardCost >= 0.01 { Text("· " + String(format: "$%.2f", model.boardCost)).foregroundStyle(.secondary).monospacedDigit() }
+            if agents > 0 { Text("\(agents) agent\(agents == 1 ? "" : "s")").foregroundStyle(.secondary) }
+            if Prefs.shared.showCost && model.boardCost >= 0.01 { Text(String(format: "$%.2f", model.boardCost)).foregroundStyle(.secondary).monospacedDigit() }
         }
         .padding(.horizontal, 16)
         .frame(height: 40)
-        .pitwallGlass(cornerRadius: 20)
+        .workspaceSurface(radius: 13)
     }
 }
 
@@ -354,16 +380,16 @@ struct TrailingControls: View {
                     .padding(.horizontal, 14)
                     .frame(height: 40)
                     .foregroundStyle(Color(ns: Theme.amberText))
-                    .pitwallGlass(cornerRadius: 20)
+                    .workspaceSurface(radius: 13)
                 }
                 .buttonStyle(.plain)
-                .help("Open the Inbox (⌘I) · ⌘J jumps to the next agent")
+                .help("Open the Inbox (⌘I)\n⌘J jumps to the next agent")
             }
             Button { model.controller?.zoomToFit() } label: {
                 Text("\(Int((zoomLevel.value * 100).rounded()))%")
                     .font(.system(size: 12).monospacedDigit())
                     .frame(width: 54, height: 40)
-                    .pitwallGlass(cornerRadius: 20)
+                    .workspaceSurface(radius: 13)
             }
             .buttonStyle(.plain)
             .help("Zoom to fit (⌘0 for 100%)")
@@ -383,6 +409,7 @@ struct DispatchBar: View {
     @State private var slashIndex = 0
     /// Esc closes the `/` menu until the text stops starting with `/`.
     @State private var slashDismissed = false
+    @State private var compact = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -435,7 +462,7 @@ struct DispatchBar: View {
                     slashDismissed = true
                     return .handled
                 }
-                .onChange(of: draft.text) { text in
+                .onChange(of: draft.text) { _, text in
                     slashIndex = 0
                     if !text.hasPrefix("/") { slashDismissed = false }
                     if text == "/" { catalog.refresh(repo: model.dispatchRepo ?? model.board.root) }
@@ -452,30 +479,30 @@ struct DispatchBar: View {
                 }
                 .padding(.top, 4)
             HStack(spacing: 6) {
-                ChipPicker(symbol: "folder", title: repoLabel, options: repoOptions, selected: model.dispatchRepo ?? model.board.root ?? "") { v in
+                ChipPicker(icon: .symbol("folder"), title: repoLabel, options: repoOptions, selected: model.dispatchRepo ?? model.board.root ?? "") { v in
                     if v == "__choose__" { model.chooseFile(directories: true) { model.dispatchRepo = $0.path } }
                     else { model.dispatchRepo = v == model.board.root ? nil : v }
                 }
                 if model.dispatchAgent != .shell {
-                    ChipPicker(symbol: "arrow.triangle.branch", title: model.dispatchWorktree ? "New worktree" : "Current branch",
+                    ChipPicker(icon: .symbol("arrow.triangle.branch"), title: branchLabel,
                                options: [
-                                .init(value: "worktree", symbol: "arrow.triangle.branch", title: "New worktree",
+                                .init(value: "worktree", icon: .symbol("arrow.triangle.branch"), title: "New worktree",
                                       subtitle: "Its own branch in .worktrees/ — parallel agents never collide"),
-                                .init(value: "current", symbol: "point.topleft.down.to.point.bottomright.curvepath", title: "Current branch",
+                                .init(value: "current", icon: .symbol("point.topleft.down.to.point.bottomright.curvepath"), title: "Current branch",
                                       subtitle: "Works directly in the folder's checked-out branch"),
                                ],
                                selected: model.dispatchWorktree ? "worktree" : "current") { model.dispatchWorktree = $0 == "worktree" }
                 }
                 if model.dispatchAgent != .shell {
-                    ChipPicker(symbol: "square.stack.3d.up", title: model.dispatchCount == 1 ? "×1" : "×\(model.dispatchCount) attempts",
+                    ChipPicker(icon: .symbol("square.stack.3d.up"), title: compact || model.dispatchCount == 1 ? "×\(model.dispatchCount)" : "×\(model.dispatchCount) attempts",
                                options: [
-                                .init(value: "1", symbol: "1.circle", title: "One agent", subtitle: "The usual"),
-                                .init(value: "2", symbol: "2.circle", title: "Two attempts", subtitle: "Same task in 2 worktrees, then pick the best"),
-                                .init(value: "3", symbol: "3.circle", title: "Three attempts", subtitle: "Same task in 3 worktrees, then pick the best"),
+                                .init(value: "1", icon: .symbol("1.circle"), title: "One agent", subtitle: "The usual"),
+                                .init(value: "2", icon: .symbol("2.circle"), title: "Two attempts", subtitle: "Same task in 2 worktrees, then pick the best"),
+                                .init(value: "3", icon: .symbol("3.circle"), title: "Three attempts", subtitle: "Same task in 3 worktrees, then pick the best"),
                                ],
                                selected: String(model.dispatchCount)) { model.dispatchCount = Int($0) ?? 1 }
                 }
-                ChipPicker(symbol: model.dispatchAgent == .shell ? "terminal" : "sparkle", title: model.dispatchAgent.title,
+                ChipPicker(icon: .agent(model.dispatchAgent), title: compact && model.dispatchAgent == .claude ? "Claude" : model.dispatchAgent.title,
                            options: agentOptions,
                            selected: model.dispatchAgent.rawValue) { model.dispatchAgent = AgentKind(rawValue: $0) ?? .claude }
                 Spacer()
@@ -487,14 +514,15 @@ struct DispatchBar: View {
                         .background(Circle().fill(Color.primary))
                 }
                 .buttonStyle(.plain)
-                .help("Start (↩) · ⌘↩ for a new line")
+                .help("Start (↩)\n⌘↩ for a new line")
                 .accessibilityLabel("Start agent")
             }
         }
         .padding(.leading, 18).padding(.trailing, 10).padding(.vertical, 10)
-        .frame(width: 640)
-        .pitwallGlass(cornerRadius: 26)
-        .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous)
+        .frame(minWidth: 0, maxWidth: 640)
+        .workspaceSurface(radius: 18)
+        .onGeometryChange(for: Bool.self, of: { $0.size.width < 565 }) { compact = $0 }
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
             .strokeBorder(Color(ns: Theme.amber).opacity(highlight ? 0.9 : 0), lineWidth: 2))
         .onDrop(of: [.fileURL, .image], isTargeted: nil) { providers in
             guard model.dispatchAgent != .shell else { return false }
@@ -519,7 +547,7 @@ struct DispatchBar: View {
             // Codex was the default (or picked) but isn't installed: start Claude instead.
             if missing.contains(model.dispatchAgent) { model.dispatchAgent = .claude }
         }
-        .onChange(of: model.dispatchFocused) { f in
+        .onChange(of: model.dispatchFocused) { _, f in
             guard f else { return }
             focused = true
             model.dispatchFocused = false
@@ -530,16 +558,14 @@ struct DispatchBar: View {
 
     /// Only agents this Mac can run: no Codex row if `codex` isn't installed.
     private var agentOptions: [ChipPicker.Option] {
-        var out: [ChipPicker.Option] = [
-            .init(value: AgentKind.claude.rawValue, symbol: "sparkle", title: "Claude Code",
-                  subtitle: "Live status, sub-agents and canvas tools"),
-        ]
-        if agents.isInstalled(.codex) {
-            out.append(.init(value: AgentKind.codex.rawValue, symbol: "chevron.left.forwardslash.chevron.right", title: "Codex",
-                             subtitle: "OpenAI Codex CLI"))
+        func option(_ kind: AgentKind, _ subtitle: String) -> ChipPicker.Option {
+            .init(value: kind.rawValue, icon: .agent(kind), title: kind.title, subtitle: subtitle)
         }
-        out.append(.init(value: AgentKind.shell.rawValue, symbol: "terminal", title: "Shell command",
-                         subtitle: "Run any command in a new terminal"))
+        var out = [option(.claude, "Live status, sub-agents and canvas tools")]
+        if agents.isInstalled(.codex) {
+            out.append(option(.codex, "OpenAI Codex CLI"))
+        }
+        out.append(option(.shell, "Run any command in a new terminal"))
         return out
     }
 
@@ -547,9 +573,15 @@ struct DispatchBar: View {
         NSApp.sendAction(#selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)), to: nil, from: nil)
     }
 
+    private var branchLabel: String {
+        if compact { return model.dispatchWorktree ? "Worktree" : "Current" }
+        return model.dispatchWorktree ? "New worktree" : "Current branch"
+    }
+
     private var placeholder: String {
         if model.dispatchAgent == .shell { return "Command to run…" }
         if !draft.images.isEmpty { return "What should the agent do with this?" }
+        if compact { return "What should a new agent work on?" }
         return model.dispatchAgent == .claude
             ? "What should a new agent work on? (/ for skills, ⌘V to attach an image)"
             : "What should a new agent work on? (⌘V to attach an image)"
@@ -586,10 +618,10 @@ struct DispatchBar: View {
         let paths = ([model.board.root] + model.store.boards.map(\.root)).compactMap { $0 }
         for p in paths where !seen.contains(p) {
             seen.insert(p)
-            out.append(.init(value: p, symbol: "folder", title: (p as NSString).lastPathComponent,
+            out.append(.init(value: p, icon: .symbol("folder"), title: (p as NSString).lastPathComponent,
                              subtitle: (p as NSString).abbreviatingWithTildeInPath))
         }
-        out.append(.init(value: "__choose__", symbol: "folder.badge.plus", title: "Choose folder…", subtitle: nil))
+        out.append(.init(value: "__choose__", icon: .symbol("folder.badge.plus"), title: "Choose folder…", subtitle: nil))
         return out
     }
 
@@ -617,7 +649,7 @@ struct SlashMenu: View {
                 .padding(.vertical, 2)
             }
             .frame(height: min(CGFloat(commands.count), 6) * 44 + 4)
-            .onChange(of: selected) { i in
+            .onChange(of: selected) { _, i in
                 guard commands.indices.contains(i) else { return }
                 proxy.scrollTo(commands[i].id)
             }
@@ -702,12 +734,12 @@ struct AttachmentThumb: View {
 struct ChipPicker: View {
     struct Option: Identifiable {
         var value: String
-        var symbol: String
+        var icon: PickerIcon
         var title: String
         var subtitle: String?
         var id: String { value }
     }
-    let symbol: String
+    let icon: PickerIcon
     let title: String
     let options: [Option]
     let selected: String
@@ -718,7 +750,7 @@ struct ChipPicker: View {
     var body: some View {
         Button { open.toggle() } label: {
             HStack(spacing: 5) {
-                Chip(text: title, symbol: symbol, trailingChevron: true, active: open)
+                Chip(text: title, icon: icon, trailingChevron: true, active: open)
             }
         }
         .buttonStyle(.plain)
@@ -730,7 +762,7 @@ struct ChipPicker: View {
                         onSelect(o.value)
                     } label: {
                         HStack(alignment: .center, spacing: 10) {
-                            Image(systemName: o.symbol)
+                            o.icon.image(size: 17)
                                 .font(.system(size: 13, weight: .medium))
                                 .frame(width: 28, height: 28)
                                 .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.07)))
@@ -762,19 +794,19 @@ struct ChipPicker: View {
 
 struct Chip: View {
     let text: String
-    let symbol: String
+    let icon: PickerIcon
     var trailingChevron = false
     var active = false
     @State private var hover = false
     var body: some View {
         HStack(spacing: 6) {
-            Image(systemName: symbol).font(.system(size: 11, weight: .medium))
+            icon.image(size: 14).font(.system(size: 11, weight: .medium))
             Text(text).font(.system(size: 12, weight: .medium)).lineLimit(1)
             if trailingChevron {
                 Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold)).opacity(0.55)
             }
         }
-        .padding(.horizontal, 12).frame(height: 30)
+        .padding(.horizontal, 9).frame(height: 30)
         .background(Capsule().fill(Color.primary.opacity(active ? 0.14 : (hover ? 0.11 : 0.07))))
         .contentShape(Capsule())
         .onHover { hover = $0 }
@@ -793,7 +825,7 @@ struct ToastStack: View {
         }
         .frame(width: 310, alignment: .topTrailing)
         // In Harness mode, stay clear of the loadout column.
-        .padding(.trailing, model.board.currentMode == .harness && model.loadoutOpen && model.selectedSession != nil ? 300 : 0)
+        .padding(.trailing, model.board.currentMode == .harness && model.loadoutOpen && model.panel != .insights && model.selectedSession != nil ? 300 : 0)
         .animation(.snappy, value: model.loadoutOpen)
         // The open Inbox already lists them, in the same corner.
         .opacity(model.inboxOpen ? 0 : 1)

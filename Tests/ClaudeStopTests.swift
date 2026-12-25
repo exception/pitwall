@@ -214,11 +214,16 @@ final class ClaudeStopTests: XCTestCase {
         turnStarting("local_agent", in: s)
         XCTAssertEqual(s.sidebarSubagents.map(\.id), ["toolu_1"])
         XCTAssertFalse(s.sidebarSubagents[0].sub.shell)
+        var agent = HarnessAgent(name: "Researcher", engine: .claude)
+        XCTAssertEqual(s.sidebarSubagents[0].sub.sidebarProvider(for: agent)?.name, "Claude Code")
+        agent.local = LocalModel(model: "local")
+        XCTAssertEqual(s.sidebarSubagents[0].sub.sidebarProvider(for: agent)?.name, "Ollama")
 
         let b = session()
         turnStarting("local_bash", in: b)
         XCTAssertEqual(b.sidebarSubagents.map(\.id), ["toolu_1"], "a running background command shows")
         XCTAssertTrue(b.sidebarSubagents[0].sub.background)
+        XCTAssertNil(b.sidebarSubagents[0].sub.sidebarProvider(for: agent))
         feed(b, "o", ["type": "system", "subtype": "task_notification", "task_id": "b1", "tool_use_id": "toolu_1", "status": "completed"])
         XCTAssertTrue(b.sidebarSubagents.isEmpty, "a finished background command leaves the sidebar")
     }

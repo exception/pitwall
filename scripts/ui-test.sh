@@ -383,6 +383,30 @@ scenario_portal() {
 
 wait_chat() { local n=0; until $H ui chatstate 2>/dev/null | grep -q "^$1"; do (( ++n > $2 * 4 )) && return 1; sleep 0.25; done; }
 
+scenario_drafts() {
+  echo "drafts: returning to the composer preserves text on the next keystroke"
+  reset; start_app
+  $H ui mode harness >/dev/null; sleep 0.6
+  local chat=$($H ui newchat)
+  sleep 0.6; $H ui keys "Draft" >/dev/null
+  $H ui settings appearance >/dev/null; sleep 0.5
+  $H ui settings close >/dev/null; sleep 0.5
+  $H ui keys "A" >/dev/null; sleep 1.1
+  check "returning from Settings keeps the draft" '[[ $($H ui chatdraft) == DraftA ]]'
+  $H ui settings activity >/dev/null; sleep 0.5
+  $H ui settings close >/dev/null; sleep 0.5
+  $H ui mode code >/dev/null; sleep 0.6
+  $H ui type "Code draft" >/dev/null; sleep 1
+  $H ui mode harness >/dev/null; sleep 0.6
+  $H ui keys "B" >/dev/null; sleep 1.1
+  check "typing after Insights and Code appends" '[[ $($H ui chatdraft) == DraftAB ]]'
+  $H ui newchat >/dev/null; sleep 0.5
+  $H ui chat "--open $chat" >/dev/null; sleep 0.6
+  $H ui keys "C" >/dev/null; sleep 1.1
+  check "a recreated composer starts at the end" '[[ $($H ui chatdraft) == DraftABC ]]'
+  stop_app
+}
+
 scenario_harness() {
   echo "harness: chats replay recorded engines (no network, no cost): approvals, questions, Codex"
   reset
@@ -1023,7 +1047,7 @@ scenario_remote() {
   stop_app
 }
 
-if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal harness archive away miniapp phone tabs mesh remote); fi
+if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal drafts harness archive away miniapp phone tabs mesh remote); fi
 for s in $scenarios; do scenario_$s; done
 reset
 echo; [[ $FAILED == 0 ]] && echo "All UI scenarios passed. Screenshots: $OUT/" || { echo "Some UI scenarios FAILED. See $OUT/"; exit 1; }

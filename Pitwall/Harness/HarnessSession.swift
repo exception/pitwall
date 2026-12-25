@@ -302,11 +302,13 @@ final class HarnessSession: ObservableObject, Identifiable {
     static let oldDaemonMessage = "Pitwall's background service is from before this update and can't run chats. Restart it: terminals and agents pick up where they left off."
 
 
+    var workflow = WorkflowSessionMetrics()
     private var generation = 0
 
     private func open(spawn: ChatLink.Start?) {
         if Self.daemonIsOld { lastError = Self.oldDaemonMessage; loaded = true; return }
         connecting = true
+        workflow.live = false
         generation += 1
         let gen = generation
         // Events from a connection this one replaced are dropped.
@@ -327,6 +329,7 @@ final class HarnessSession: ObservableObject, Identifiable {
             }
             if alive { wantsStart = false; flushOutbox() } else if !outbox.isEmpty || wantsStart { start() }
         case .caughtUp:
+            workflow.live = true
             loaded = true
         case .line(let tag, let json):
             if tag != "e" { lines += 1 }
@@ -435,6 +438,7 @@ final class HarnessSession: ObservableObject, Identifiable {
         // An engine may hold the message until it's ready; it still has to be running.
         if out.isEmpty { if outputSink == nil && (link == nil || !running) { wantsStart = true; start() } } else { deliver(out) }
         if record?.title == nil {
+            if channel == nil, record != nil { recordChatStart() }
             let words = Attachments.split(typed).text
             let title = !words.isEmpty ? ClaudeIntegration.name(fromTask: words) : done.first.map { "! " + $0.command } ?? "Attachment"
             updateRecord { $0.title = title }
@@ -468,6 +472,7 @@ final class HarnessSession: ObservableObject, Identifiable {
     func answer(_ requestID: String, _ answer: PermissionAsk.Answer) {
         guard let i = items.firstIndex(where: { if case .ask(let a) = $0.kind { return a.requestID == requestID }; return false }),
               case .ask(let ask) = items[i].kind, ask.answer == nil else { return }
+        workflow.answer(requestID, answer)
         deliver(engine.answer(ask, answer, session: self))
     }
 
@@ -479,6 +484,7 @@ final class HarnessSession: ObservableObject, Identifiable {
 
     func setModel(_ m: String) {
         let changed = m != chosenModel
+        if changed { WorkflowInsights.shared.record(.modelChanges) }
         updateRecord { $0.model = m }
         model = m
         if running { deliver(engine.setModel(m, session: self)) }
@@ -487,6 +493,7 @@ final class HarnessSession: ObservableObject, Identifiable {
 
     func setEffort(_ e: String) {
         let changed = e != chosenEffort
+        if changed { WorkflowInsights.shared.record(.effortChanges) }
         updateRecord { $0.effort = e }
         if running { deliver(engine.setEffort(e, session: self)) }
         if changed { noteLoadout("effort", "Effort set to " + (engine.efforts(for: chosenModel).first { $0.id == e }?.label ?? e).lowercased()) }
@@ -594,7 +601,13 @@ final class HarnessSession: ObservableObject, Identifiable {
         refreshConnectors()
     }
 
+    private func runningTool(at i: Int) -> Bool {
+        if case .tool(let t) = items[i].kind { return t.status == .running }
+        return false
+    }
+
     func append(_ item: ChatItem) {
+        if workflow.live, index[item.id].map(runningTool(at:)) ?? true { workflow.received(item.kind) }
         track(item)
         if let i = index[item.id] { items[i] = item; noteSubagents(items[i], at: i); return }
         index[item.id] = items.count
@@ -604,7 +617,9 @@ final class HarnessSession: ObservableObject, Identifiable {
 
     func update(_ id: String, _ change: (inout ChatItem) -> Void) {
         guard let i = index[id] else { return }
+        let running = workflow.live && runningTool(at: i)
         change(&items[i])
+        if running { workflow.received(items[i].kind) }
         track(items[i])
         noteSubagents(items[i], at: i)
     }
@@ -733,6 +748,8 @@ final class HarnessSession: ObservableObject, Identifiable {
 
     func setState(_ s: AgentState) {
         guard s != state else { return }
+        if workflow.live && s == .error { WorkflowInsights.shared.record(.errors) }
+        if s != .working && s != .waiting { workflow.endRequests() }
         HarnessSessions.shared.objectWillChange.send()
         if s == .done && (state == .working || state == .waiting) {
             NotificationCenter.default.post(name: HarnessSession.finished, object: self)

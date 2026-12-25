@@ -55,7 +55,12 @@ struct LoadoutPanel: View {
                 AgentAvatar(agent: session.agent, size: 22)
                 VStack(alignment: .leading, spacing: 0) {
                     Text("Loadout").font(.system(size: 13, weight: .semibold))
-                    Text((session.agent?.name ?? "Agent") + " · " + engine.kind.label).font(.system(size: 11)).foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        Text(session.agent?.name ?? "Agent").lineLimit(1)
+                        Divider().frame(height: 11)
+                        Text(session.agent?.local == nil ? engine.kind.label : "Ollama").fixedSize()
+                    }
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button { model.editingAgentID = session.agent?.id } label: {
@@ -129,25 +134,36 @@ struct LoadoutPanel: View {
         let tiles = model.store.delegated(by: session.id)
         let busy = tiles.filter { $0.state == .working }.count
         if tiles.isEmpty { return "None" }
-        return busy > 0 ? "\(busy) working · \(tiles.count) linked" : "\(tiles.count) linked"
+        return busy > 0 ? "\(busy) working  \(tiles.count) linked" : "\(tiles.count) linked"
     }
 
     // MARK: Model, effort, permissions
 
     private var modelSummary: String {
+        if let local = session.agent?.local, level != .workspace { return local.displayName }
         let m = engine.models.first { $0.id == session.chosenModel }?.label ?? ChatPane.prettyModel(session.model) ?? "Default"
         let e = session.chosenEffort.map { CodexEngine.effortLabel($0) }
-        return [m, e].compactMap { $0 }.joined(separator: " · ")
+        return [m, e].compactMap { $0 }.joined(separator: "   ")
     }
 
     private var modelSection: some View {
         let m = session.resolved(\.model)
         let e = session.resolved(\.effort)
+        let running = session.agent?.local == nil ? ChatPane.prettyModel(session.model) : nil
+        let name = engine.models.first { $0.id == m?.value }?.label ?? m?.value ?? ("Default" + (running.map { "   " + $0 } ?? ""))
         return VStack(alignment: .leading, spacing: 8) {
+            if let local = session.agent?.local, level != .workspace {
+                HStack(spacing: 6) {
+                    PickerIcon.ollama.image(size: 15)
+                    Text(local.displayName).lineLimit(1)
+                    Text("On this Mac").foregroundStyle(.secondary)
+                }
+                .font(.system(size: 12))
+                Text("Cloud defaults").font(.system(size: 11)).foregroundStyle(.secondary)
+            }
             HStack(spacing: 6) {
                 PickerPill {
-                    Text(engine.models.first { $0.id == m?.value }?.label ?? m?.value
-                         ?? ("Default" + (ChatPane.prettyModel(session.model).map { " · " + $0 } ?? "")))
+                    ModelPickerLabel(engine: engine.kind, name: name)
                 } content: { close in
                     ModelPicker(engine: engine, model: m?.value, effort: e?.value, resolved: session.model, busy: false,
                                 setModel: { v in setField(\.model, v) }, setEffort: { v in setField(\.effort, v) },
@@ -242,7 +258,7 @@ struct LoadoutPanel: View {
         } else {
             session.editLoadout(level, restart: false) { $0.instructions = t.isEmpty ? nil : t }
         }
-        session.noteChange("instructions", "Instructions updated · from next chat", afterTurn: false)
+        session.noteChange("instructions", "Instructions updated  from next chat", afterTurn: false)
     }
 
     // MARK: Skills
@@ -290,7 +306,7 @@ struct LoadoutPanel: View {
 
     private var integrationsSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            toggleRow(title: "Pitwall", detail: "The canvas: terminals, files, previews", source: "built in · always on",
+            toggleRow(title: "Pitwall", detail: "The canvas: terminals, files, previews", source: "built in  always on",
                       from: nil, isOn: true, locked: true, set: { _ in })
             ForEach(integrations) { i in
                 toggleRow(title: i.name, detail: i.summary, source: i.source,
@@ -340,7 +356,7 @@ struct LoadoutPanel: View {
                 .font(.system(size: 11)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
             if ready.isEmpty {
                 Button("Open Settings") {
-                    SettingsWindowController.shared.show(.away)
+                    model.showSettings(.away)
                 }
                 .buttonStyle(.action(.secondary))
             }

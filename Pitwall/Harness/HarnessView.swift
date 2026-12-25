@@ -9,12 +9,11 @@ extension AppModel {
     var harness: HarnessData { board.harness ?? HarnessData() }
 
     func setMode(_ mode: WorkspaceMode) {
+        if settingsSection != nil { panel = nil }
         guard board.currentMode != mode else { return }
+        WorkflowInsights.shared.record(.modeSwitches)
         if mode == .harness { ensureHarness() }
-        // Every way in (switch, ⌘1/⌘2, menu) slides the pill; the window crossfades.
-        withAnimation(Prefs.shared.motion ? .spring(response: 0.32, dampingFraction: 0.82) : nil) {
-            store.update(boardID) { $0.mode = mode }
-        }
+        store.update(boardID) { $0.mode = mode }
     }
 
     /// Code mode, on that tile's board, flown to it.
@@ -78,6 +77,7 @@ extension AppModel {
 
     @discardableResult
     func newChat(agentID: String? = nil) -> String? {
+        if settingsSection != nil { panel = nil }
         ensureHarness()
         guard let agent = agentID.flatMap({ harness.agent($0) }) ?? harness.agents.first else { return nil }
         let r = HarnessSessionRecord(agentID: agent.id, cwd: board.root ?? Self.scratchFolder(agent))
@@ -91,6 +91,7 @@ extension AppModel {
 
     /// Shows a chat from anywhere (Inbox, toasts): its workspace, Harness mode, the chat.
     func openChat(board: String, session: String) {
+        if settingsSection != nil { panel = nil }
         if board != boardID, let m = controller?.switchBoard(board).model, m !== self {
             m.openChat(board: board, session: session)   // open in another tab
             return
@@ -112,8 +113,8 @@ extension AppModel {
             && harness.selectedSessionID == s.id
         if looking { return }
         // Open on screen (the app just isn't frontmost): the card is already there.
-        let onScreen = s.boardID == boardID && board.currentMode == .harness && harness.selectedSessionID == s.id
-        let title = [s.agent?.name, s.record?.displayTitle].compactMap { $0 }.joined(separator: " · ")
+        let onScreen = settingsSection == nil && s.boardID == boardID && board.currentMode == .harness && harness.selectedSessionID == s.id
+        let title = [s.agent?.name, s.record?.displayTitle].compactMap { $0 }.joined(separator: "  ")
         let body = s.openAsks.first.map { "Wants to use \($0.tool): \($0.summary)" } ?? "Needs your input"
         let prefs = Prefs.shared
         if prefs.toasts && !onScreen {
@@ -244,11 +245,9 @@ struct HarnessView: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            HarnessSidebar(model: model)
-            Divider().opacity(0.6)
             if let s = model.selectedSession {
                 ChatPane(model: model, session: s).id(s.id)
-                if model.loadoutOpen {
+                if model.loadoutOpen && model.panel != .insights {
                     Divider().opacity(0.6)
                     LoadoutPanel(model: model, session: s).id(s.id)
                         .transition(.move(edge: .trailing).combined(with: .opacity))
@@ -258,19 +257,13 @@ struct HarnessView: View {
             }
         }
         .animation(Motion.when(Motion.ease(0.3)), value: model.loadoutOpen)
-        // Under the tab bar (two or more tabs): the title bar row and tab bar
-        // sit above, with the sidebar's color carried up behind them.
         .padding(.top, model.topShift)
-        .background(alignment: .topLeading) {
-            Color(ns: Theme.sidebarFill).frame(width: 264, height: model.topShift)
-        }
         .background(Color(ns: Theme.canvas))
         .ignoresSafeArea()
     }
 }
 
-/// Harness | Code. One of these lives in the title bar row, in the same
-/// place in both modes; the selection slides between them.
+/// Only the selected segment moves when switching modes.
 struct ModeSwitch: View {
     @ObservedObject var model: AppModel
     @ObservedObject private var prefs = Prefs.shared
@@ -287,6 +280,7 @@ struct ModeSwitch: View {
         }
         .padding(2)
         .background(Capsule().fill(Color.primary.opacity(0.07)))
+        .animation(prefs.motion ? .snappy(duration: 0.2) : nil, value: model.board.currentMode)
         .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5))
     }
 
@@ -353,7 +347,6 @@ struct HarnessSidebar: View {
     @State private var agentFrames: [String: CGRect] = [:]
     @ObservedObject private var chats = HarnessSessions.shared
     @ObservedObject private var relay = AwayRelay.shared
-    @ObservedObject private var approvals = ApprovalCenter.shared
     @State private var addingAgent = false
     @State private var deleting: HarnessSessionRecord?
     /// A working chat waiting for "Archive and Stop" to be confirmed.
@@ -361,7 +354,6 @@ struct HarnessSidebar: View {
     /// The row slid open to show its actions.
     @State private var slidOpen: String?
     @ObservedObject private var hints = ArchiveHints.shared
-    @State private var pickingWorkspace = false
     @State private var hoverRow: String?
     @Namespace private var rows
 
@@ -389,8 +381,6 @@ struct HarnessSidebar: View {
         let above = needIDs.union(favorites.map(\.id)).union(recent.map(\.id))
         let finished = active.filter { hints.hints[$0.id] != nil }
         VStack(alignment: .leading, spacing: 12) {
-            Color.clear.frame(height: 30) // traffic lights and the mode switch
-            workspaceMenu
             VStack(alignment: .leading, spacing: 1) {
                 action("square.and.pencil", "New chat", key: "⌘N") { model.newChat() }
                 Button { addingAgent.toggle() } label: {
@@ -415,7 +405,6 @@ struct HarnessSidebar: View {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { model.editingAgentID = id }
                     }, close: { addingAgent = false })
                 }
-                inboxButton
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
@@ -512,15 +501,12 @@ struct HarnessSidebar: View {
             Spacer(minLength: 0)
             if let last = model.lastArchived { undoStrip(last) }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 12)
         .onAppear { ArchiveHints.shared.start() }
         .animation(Motion.when(.spring(duration: 0.3, bounce: 0.12)), value: needIDs)
         .animation(Motion.when(.spring(duration: 0.3, bounce: 0.12)), value: archived.map(\.id))
         .animation(Motion.when(.snappy), value: model.lastArchived?.id)
         .animation(Motion.when(.snappy), value: collapsed)
         .animation(Motion.when(.spring(duration: 0.3, bounce: 0.12)), value: above)
-        .frame(width: 264)
         .frame(maxHeight: .infinity, alignment: .top)
         .modifier(DeleteChatAlert(chat: $deleting, model: model))
         .modifier(ArchiveBusyAlert(chat: $archivingBusy, model: model))
@@ -545,58 +531,6 @@ struct HarnessSidebar: View {
     /// Where a dragged agent goes: after every other agent whose middle is above the pointer.
     static func reorderTarget(_ id: String, pointerY y: CGFloat, order: [String], frames: [String: CGRect]) -> Int {
         order.filter { $0 != id && (frames[$0]?.midY ?? .infinity) < y }.count
-    }
-
-    /// Everything that needs the user, every workspace and both modes.
-    private var inboxButton: some View {
-        let n = InboxView.items(model: model).count
-        return Button { model.inboxOpen.toggle() } label: {
-            HStack(spacing: 10) {
-                Image(systemName: "tray").frame(width: 20)
-                Text("Inbox")
-                Spacer()
-                if n > 0 {
-                    Text("\(n)").font(.system(size: 10, weight: .bold)).padding(.horizontal, 6).padding(.vertical, 1)
-                        .background(Capsule().fill(Color(ns: Theme.amber).opacity(0.25))).foregroundStyle(Color(ns: Theme.amberText))
-                }
-                Text("⌘I").font(.system(size: 11)).foregroundStyle(.tertiary)
-            }
-            .padding(.horizontal, 10).padding(.vertical, 6)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(n > 0 ? "Inbox, \(n) items" : "Inbox")
-    }
-
-    private var workspaceMenu: some View {
-        Button { pickingWorkspace.toggle() } label: {
-            HStack(spacing: 10) {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(Color(ns: Theme.boardColors[model.board.colorIndex % Theme.boardColors.count]))
-                    .frame(width: 24, height: 24)
-                    .overlay(Text(model.board.name.prefix(1).uppercased()).font(.system(size: 11, weight: .bold)).foregroundStyle(.white))
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(model.board.name).font(.system(size: 14, weight: .semibold)).lineLimit(1)
-                    Text(model.board.root.map { ($0 as NSString).abbreviatingWithTildeInPath } ?? "No folder")
-                        .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                }
-                Spacer()
-                // Something elsewhere needs you or is running.
-                let others = model.store.boards.filter { $0.id != model.board.id }
-                if others.contains(where: { b in model.activity(on: b).waiting > 0 || (b.harness?.sessions.contains { $0.needsYou == true || $0.state == .waiting } ?? false) }) {
-                    Circle().fill(Color(ns: Theme.amber)).frame(width: 7, height: 7).help("Another workspace needs you")
-                }
-                Image(systemName: "chevron.up.chevron.down").font(.system(size: 10)).foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 6).padding(.vertical, 4)
-            .background(HoverFill(selected: pickingWorkspace))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Workspace \(model.board.name)")
-        .popover(isPresented: $pickingWorkspace, arrowEdge: .bottom) {
-            WorkspacePicker(model: model, close: { pickingWorkspace = false })
-        }
     }
 
     private func header(_ title: String, count: Int) -> some View {
@@ -652,7 +586,7 @@ struct HarnessSidebar: View {
             children: kids.count + subs.count, folded: collapsed.contains(r.id))
         if !collapsed.contains(r.id) {
             ForEach(Array(subs.enumerated()), id: \.element.id) { i, e in
-                subagentRow(e, chat: r.id, last: kids.isEmpty && i == subs.count - 1)
+                subagentRow(e, chat: r.id, agent: agent, last: kids.isEmpty && i == subs.count - 1)
             }
             ForEach(Array(kids.enumerated()), id: \.element.id) { i, t in childRow(t, last: i == kids.count - 1) }
         }
@@ -660,8 +594,9 @@ struct HarnessSidebar: View {
 
     /// A subagent the chat's agent started (Claude's Agent tool), nested under
     /// the chat. Clicking it opens the chat at its card.
-    private func subagentRow(_ e: HarnessSession.SubagentEntry, chat: String, last: Bool) -> some View {
+    private func subagentRow(_ e: HarnessSession.SubagentEntry, chat: String, agent: HarnessAgent?, last: Bool) -> some View {
         let s = e.sub
+        let provider = s.sidebarProvider(for: agent)
         let state: AgentState = switch s.status {
         case .running: .working
         case .completed: .done
@@ -679,23 +614,24 @@ struct HarnessSidebar: View {
             model.selectSession(chat)
             chats.existing(chat)?.revealTool = e.id
         } label: {
-            HStack(spacing: 8) {
-                TreeElbow(last: last).stroke(Color.primary.opacity(0.18), lineWidth: 1).frame(width: 12)
-                stateMark(state).frame(width: 11)
+            HStack(spacing: 6) {
+                TreeElbow(last: last).stroke(Color.primary.opacity(0.18), lineWidth: 1).frame(width: 10)
+                SidebarAgentMark(icon: provider?.icon) { stateMark(state) }
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title).font(.system(size: 12.5)).lineLimit(1)
-                    Text([s.shell ? "background" : s.kind, line].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: " · "))
+                    Text([s.shell ? "background" : s.kind, line].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: "  "))
                         .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                 }
-                Spacer(minLength: 4)
+                Spacer(minLength: 0)
             }
-            .padding(.leading, 18).padding(.trailing, 10).padding(.vertical, 3)
+            .padding(.leading, 18).padding(.trailing, 8).padding(.vertical, 3)
             .frame(minHeight: 26)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("Show in the chat")
-        .accessibilityLabel("\(s.shell ? "Background command" : "Subagent") \(title), \(state.label)")
+        .help([provider?.name, title, "Show in the chat"].compactMap { $0 }.joined(separator: "\n"))
+        .accessibilityLabel([provider?.name, s.shell ? "Background command" : "Subagent", title, state.label]
+            .compactMap { $0 }.joined(separator: ", "))
     }
 
     /// A chat. Under its agent it's indented; elsewhere (Needs you, Favorites,
@@ -860,7 +796,7 @@ struct HarnessSidebar: View {
                 .accessibilityLabel("Not finished")
             }
             HStack(spacing: 6) {
-                Text(Set(chats.compactMap { hints.hints[$0.id]?.short }).sorted().joined(separator: " · "))
+                Text(Set(chats.compactMap { hints.hints[$0.id]?.short }).sorted().joined(separator: "  "))
                     .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                 Spacer(minLength: 4)
                 Button("Archive All") {
@@ -891,7 +827,7 @@ struct HarnessSidebar: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(r.displayTitle).font(.system(size: 13, weight: selected ? .semibold : .regular)).lineLimit(1)
                             .foregroundStyle(.secondary)
-                        Text([agent?.name, r.archivedLabel].compactMap { $0 }.joined(separator: " · "))
+                        Text([agent?.name, r.archivedLabel].compactMap { $0 }.joined(separator: "  "))
                             .font(.system(size: 11)).foregroundStyle(.tertiary).lineLimit(1)
                     }
                     Spacer(minLength: 4)
@@ -928,7 +864,7 @@ struct HarnessSidebar: View {
         }
     }
 
-    /// "Archived “…” · Undo", for a few seconds after archiving.
+    /// "Archived “…”  Undo", for a few seconds after archiving.
     private func undoStrip(_ last: (id: String, title: String, ids: [String])) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "archivebox.fill").font(.system(size: 11)).foregroundStyle(.secondary)
@@ -958,40 +894,49 @@ struct HarnessSidebar: View {
 
     /// A wall agent a chat started, nested under that chat.
     private func childRow(_ t: Tile, last: Bool) -> some View {
-        Button { model.showOnWall(t.id) } label: {
-            HStack(spacing: 8) {
-                TreeElbow(last: last).stroke(Color.primary.opacity(0.18), lineWidth: 1).frame(width: 12)
-                stateMark(t.state).frame(width: 11)
+        let provider = t.agentProvider
+        return Button { model.showOnWall(t.id) } label: {
+            HStack(spacing: 6) {
+                TreeElbow(last: last).stroke(Color.primary.opacity(0.18), lineWidth: 1).frame(width: 10)
+                SidebarAgentMark(icon: provider.map(PickerIcon.agent)) { stateMark(t.state) }
                 VStack(alignment: .leading, spacing: 1) {
                     Text(t.displayName).font(.system(size: 12.5)).lineLimit(1)
-                    if let m = t.statusMessage, !m.isEmpty {
-                        Text(m).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                    if let message = t.statusMessage, !message.isEmpty {
+                        Text(message).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                    } else if let provider {
+                        Text(provider.title).font(.system(size: 11)).foregroundStyle(.secondary)
                     }
                 }
-                Spacer(minLength: 4)
+                Spacer(minLength: 0)
                 Image(systemName: "arrow.up.forward").font(.system(size: 9)).foregroundStyle(.tertiary)
             }
-            .padding(.leading, 18).padding(.trailing, 10).padding(.vertical, 3)
+            .padding(.leading, 18).padding(.trailing, 8).padding(.vertical, 3)
             .frame(minHeight: 26)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("Show on wall")
-        .accessibilityLabel("Wall agent \(t.displayName), \(t.state.label)")
+        .help([provider?.title, t.displayName, t.statusMessage, "Show on wall"].compactMap { $0 }.joined(separator: "\n"))
+        .accessibilityLabel([provider?.title, "Wall agent \(t.displayName)", t.state.label].compactMap { $0 }.joined(separator: ", "))
         .contextMenu { Button("Show on Wall") { model.showOnWall(t.id) } }
     }
 
     /// A wall agent waiting on the user, in Needs you.
     private func wallRow(_ t: Tile, from chat: HarnessSessionRecord?) -> some View {
-        Button { model.showOnWall(t.id) } label: {
+        let provider = t.agentProvider
+        let source = provider?.title ?? "On the wall"
+        return Button { model.showOnWall(t.id) } label: {
             HStack(spacing: 8) {
-                RoundedRectangle(cornerRadius: 22 * 0.3, style: .continuous).fill(Color.primary.opacity(0.08))
-                    .frame(width: 22, height: 22)
-                    .overlay(Image(systemName: "rectangle.on.rectangle.angled").font(.system(size: 10)).foregroundStyle(.secondary))
-                    .overlay(alignment: .bottomTrailing) { stateMark(t.state).offset(x: 3, y: 3) }
+                if let provider {
+                    SidebarAgentMark(icon: .agent(provider)) { stateMark(t.state) }
+                } else {
+                    RoundedRectangle(cornerRadius: 22 * 0.3, style: .continuous).fill(Color.primary.opacity(0.08))
+                        .frame(width: 22, height: 22)
+                        .overlay(Image(systemName: "rectangle.on.rectangle.angled").font(.system(size: 10)).foregroundStyle(.secondary))
+                        .overlay(alignment: .bottomTrailing) { stateMark(t.state).offset(x: 3, y: 3) }
+                }
                 VStack(alignment: .leading, spacing: 1) {
                     Text(t.displayName).font(.system(size: 13)).lineLimit(1)
-                    Text(chat.map { "On the wall · from \($0.displayTitle)" } ?? "On the wall")
+                    Text(chat.map { "\(source)  from \($0.displayTitle)" } ?? source)
                         .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 4)
@@ -1001,8 +946,8 @@ struct HarnessSidebar: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("Show on wall")
-        .accessibilityLabel("Wall agent \(t.displayName) needs you")
+        .help([provider?.title, t.displayName, t.statusMessage, "Show on wall"].compactMap { $0 }.joined(separator: "\n"))
+        .accessibilityLabel([provider?.title, "Wall agent \(t.displayName) needs you"].compactMap { $0 }.joined(separator: ", "))
     }
 }
 
@@ -1167,7 +1112,8 @@ struct ChatPane: View {
     private func installPasteMonitor() {
         guard pasteMonitor == nil else { return }
         pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
-            guard focused, e.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+            guard focused, model.settingsSection == nil, e.window === model.controller?.canvas.window,
+                  e.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
                   e.charactersIgnoringModifiers == "v",
                   let urls = Attachments.fromPasteboard(.general, chat: session.id) else { return e }
             attach(urls)
@@ -1180,6 +1126,30 @@ struct ChatPane: View {
         let d = draft.isEmpty ? nil : draft
         guard session.record != nil, session.record?.draft != d else { return }
         session.updateRecord { $0.draft = d }
+    }
+
+    /// On automatic focus, wait for the new field to acquire the shared
+    /// editor before collapsing AppKit's select-all. Leave mouse focus alone.
+    @State private var restoringDraft = false
+
+    private func focusComposer() {
+        guard !focused, model.settingsSection == nil, model.board.currentMode == .harness else { return }
+        restoringDraft = !draft.isEmpty
+        focused = true
+    }
+
+    private func restoreInsertionPoint() {
+        guard restoringDraft else { return }
+        restoringDraft = false
+        DispatchQueue.main.async {
+            guard focused, model.harness.selectedSessionID == session.id,
+                  let editor = model.controller?.canvas.window?.firstResponder as? NSTextView,
+                  editor.isFieldEditor, editor.string == draft else { return }
+            let length = editor.string.utf16.count
+            if editor.selectedRange() == NSRange(location: 0, length: length) {
+                editor.setSelectedRange(NSRange(location: length, length: 0))
+            }
+        }
     }
 
     var body: some View {
@@ -1256,8 +1226,9 @@ struct ChatPane: View {
             }
             composer(record, agent)
         }
-        .onAppear { focused = true }
-        .onChange(of: model.harnessFocusToken) { _, _ in focused = true }
+        .onAppear(perform: focusComposer)
+        .onChange(of: focused) { _, active in if active { restoreInsertionPoint() } }
+        .onChange(of: model.harnessFocusToken) { _, _ in focusComposer() }
         .onDisappear {
             saveDraft()
             session.pendingFiles = files
@@ -1302,7 +1273,7 @@ struct ChatPane: View {
             AgentAvatar(agent: a, size: 30)
             VStack(alignment: .leading, spacing: 1) {
                 Text(r?.displayTitle ?? "Chat").font(.system(size: 14, weight: .semibold)).lineLimit(1)
-                Text([a?.name, r?.cwd.map { ($0 as NSString).abbreviatingWithTildeInPath }].compactMap { $0 }.joined(separator: " · "))
+                Text([a?.name, r?.cwd.map { ($0 as NSString).abbreviatingWithTildeInPath }].compactMap { $0 }.joined(separator: "  "))
                     .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             }
             Spacer()
@@ -1337,13 +1308,17 @@ struct ChatPane: View {
                 }
                 .buttonStyle(.plain).help("Continue this conversation in a terminal on the wall")
             }
-            Button { model.loadoutOpen.toggle() } label: {
+            let showingLoadout = model.loadoutOpen && model.panel != .insights
+            Button {
+                if model.panel == .insights { model.panel = nil }
+                model.loadoutOpen = !showingLoadout
+            } label: {
                 Image(systemName: "sidebar.right").font(.system(size: 13))
-                    .foregroundStyle(model.loadoutOpen ? Color.primary : Color.secondary)
+                    .foregroundStyle(showingLoadout ? Color.primary : Color.secondary)
                     .frame(width: 28, height: 24)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(model.loadoutOpen ? 0.08 : 0)))
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(showingLoadout ? 0.08 : 0)))
             }
-            .buttonStyle(.plain).help(model.loadoutOpen ? "Hide loadout" : "Show loadout")
+            .buttonStyle(.plain).help(showingLoadout ? "Hide loadout" : "Show loadout")
             .accessibilityLabel("Loadout")
         }
         .padding(.leading, 20).padding(.trailing, 16)
@@ -1460,14 +1435,19 @@ struct ChatPane: View {
                     EnvironmentPill(session: session, root: model.board.root)
                     Spacer()
                     if shell {
-                        Text("⏎ run in \(((r?.cwd ?? "~") as NSString).lastPathComponent) · output goes to \(a?.name ?? "the agent")")
+                        Text("⏎ run in \(((r?.cwd ?? "~") as NSString).lastPathComponent)  output goes to \(a?.name ?? "the agent")")
                             .font(.system(size: 11)).foregroundStyle(pink.opacity(0.8)).lineLimit(1)
                     } else if let note = slashNote {
                         Text(note).font(.system(size: 11)).foregroundStyle(Color(ns: Theme.amberText)).lineLimit(1)
                     } else {
-                    let sent = session.items.contains { if case .user = $0.kind { return true }; return false }
-                    Text((busy ? (session.engine.kind == .codex ? "⏎ queue    ⌘⏎ steer" : "⏎ queue    ⌘⏎ interrupt") : "⏎ send    ⇧⏎ new line")
-                         + (draft.isEmpty && sent ? "    ↑ earlier" : ""))
+                        let sent = session.items.contains { if case .user = $0.kind { return true }; return false }
+                        let primary = busy ? "⏎ queue" : "⏎ send"
+                        let secondary = busy ? (session.engine.kind == .codex ? "⌘⏎ steer" : "⌘⏎ interrupt") : "⇧⏎ new line"
+                        ViewThatFits(in: .horizontal) {
+                            Text(primary + "    " + secondary + (draft.isEmpty && sent ? "    ↑ earlier" : ""))
+                            Text(primary)
+                            Color.clear.frame(width: 0, height: 0)
+                        }
                         .font(.system(size: 11)).foregroundStyle(.tertiary).lineLimit(1)
                     }
                     if busy {
@@ -1541,13 +1521,14 @@ struct ChatPane: View {
         let modelLabel = displayName.replacingOccurrences(of: "(?<=\\d)-(?=[A-Z])", with: " ", options: .regularExpression)
         let efforts = e.efforts(for: current?.id ?? model)
         let effortID = effort ?? current?.defaultEffort
-        let level = effortID.flatMap { id in efforts.firstIndex { $0.id == id } }.map { $0 + 1 }
+        let selectedEffort = efforts.first { $0.id == effortID }
+            ?? (effortID == "persistent" ? EngineOption(id: "persistent", label: "Persistent") : nil)
         let busy = session.state == .working || session.state == .waiting
         if let local = a?.local {
             // Loadout comes from the agent's local model; edit it in the agent panel.
             return AnyView(HStack(spacing: 5) {
-                Image(systemName: "desktopcomputer").font(.system(size: 10))
-                Text(local.model.isEmpty ? "No local model" : local.model.replacingOccurrences(of: ":latest", with: "")).lineLimit(1)
+                PickerIcon.ollama.image(size: 15)
+                Text(local.displayName).lineLimit(1)
             }
             .font(.system(size: 12)).padding(.horizontal, 9).frame(height: 24)
             .background(Capsule().fill(Color.primary.opacity(0.06))).foregroundStyle(.secondary)
@@ -1555,21 +1536,13 @@ struct ChatPane: View {
         }
         return AnyView(HStack(spacing: 6) {
             PickerPill {
-                Text(modelLabel).lineLimit(1)
-                if effortID == "persistent" {
-                    Text("Persistent").foregroundStyle(Color.persistentEffort).fixedSize()
-                } else if efforts.count > 5, let option = efforts.first(where: { $0.id == effortID }) {
-                    Text(option.label).foregroundStyle(.primary).fixedSize()
-                } else if let level {
-                    EffortMeter(level: level, of: efforts.count)
-                        .help("Effort: " + (efforts.first { $0.id == effortID }?.label ?? ""))
-                }
+                ModelPickerLabel(engine: e.kind, name: modelLabel, effort: selectedEffort)
             } content: { close in
                 ModelPicker(engine: e, model: model, effort: effort, resolved: session.model, busy: busy,
                             setModel: { session.setModel($0) }, setEffort: { session.setEffort($0) },
                             speed: session.chosenSpeed, setSpeed: { session.setSpeed($0) }, close: close)
             }
-            .accessibilityLabel("Model \(modelLabel)" + (effortID.map { ", effort \($0)" } ?? ""))
+            .accessibilityLabel("\(e.kind.label) model \(modelLabel)" + (selectedEffort.map { ", effort \($0.label)" } ?? ""))
             PickerPill {
                 Image(systemName: "lock.shield").font(.system(size: 10))
                 Text(e.permissionModes.first { $0.id == perm }?.label ?? perm)
@@ -2034,7 +2007,7 @@ extension ChatItemView {
     static func turnLabel(_ s: TurnSummary) -> String {
         var parts = [s.interrupted ? "Stopped" : s.seconds.map { "Done in " + ElapsedText.format(max(1, $0)) } ?? "Done"]
         if let n = s.outputTokens, n > 0 { parts.append(ActivityBar.tokens(n)) }
-        return parts.joined(separator: " · ")
+        return parts.joined(separator: "  ")
     }
 }
 
@@ -2251,7 +2224,7 @@ struct QueueTray: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Image(systemName: "clock").font(.system(size: 10, weight: .semibold))
-                Text(session.queued.count == 1 ? "Queued · sends when this turn ends" : "\(session.queued.count) queued · sent together when this turn ends")
+                Text(session.queued.count == 1 ? "Queued  sends when this turn ends" : "\(session.queued.count) queued  sent together when this turn ends")
                 Spacer()
             }
             .font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
@@ -2264,7 +2237,7 @@ struct QueueTray: View {
                         }
                         if let sh = ShellBlock.parse(parts.text) {
                             // A `!` command's output reads as the command, not its tags.
-                            Text(sh.blocks.map { "! " + $0.command }.joined(separator: " · "))
+                            Text(sh.blocks.map { "! " + $0.command }.joined(separator: "  "))
                                 .font(.system(size: 12.5, design: .monospaced)).foregroundStyle(Color(ns: Theme.shell)).lineLimit(1)
                             if !sh.text.isEmpty { Text(sh.text).font(.system(size: 13)).lineLimit(2).truncationMode(.tail) }
                         } else {

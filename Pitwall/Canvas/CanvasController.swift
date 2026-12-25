@@ -427,7 +427,7 @@ final class CanvasController: NSObject {
         return b.root ?? NSHomeDirectory()
     }
 
-    /// Starts a Claude Code agent on a task, optionally in a new worktree.
+    /// Starts an agent on a task, optionally in a new worktree.
     @discardableResult
     func newAgent(task: String, repo: String?, worktree: Bool, agent: AgentKind, at: CGPoint? = nil, parent: String? = nil, name: String? = nil,
                   images: [URL] = [], prompt: String? = nil, model: String? = nil, effort: String? = nil) -> String {
@@ -442,10 +442,13 @@ final class CanvasController: NSObject {
         t.name = name
         t.worktree = branch == nil ? nil : cwd
         t.branch = branch
+        t.agentKind = agent
         t.command = agent.command(task: prompt ?? task, images: images, model: model, effort: effort)
         if !task.isEmpty || !images.isEmpty { t.state = .working; t.stateSince = Date() }
         if agent == .claude { hookedTiles.insert(t.id) }
         let id = addTile(t, at: at)
+        WorkflowInsights.shared.record(.agents)
+        if branch != nil { WorkflowInsights.shared.record(.worktrees) }
         if let parent { addLink(from: parent, to: id, kind: .spawned) }
         return id
     }
@@ -784,7 +787,7 @@ final class CanvasController: NSObject {
 
     /// The rect a full-screen tile fills: the canvas area beside the sidebar.
     private var fullScreenRect: CGRect {
-        let left: CGFloat = 272
+        let left = (model?.sidebarWidth ?? AppModel.sidebarWidth(rail: false)) + 8
         return CGRect(x: left, y: 34, width: canvas.bounds.width - left - 10, height: canvas.bounds.height - 44)
     }
 
@@ -824,6 +827,7 @@ final class CanvasController: NSObject {
     @discardableResult
     func switchBoard(_ id: String) -> CanvasController {
         guard store.board(id) != nil, !(id == boardID && renderedBoardID == id) else { return self }
+        if id != boardID { WorkflowInsights.shared.record(.workspaceSwitches) }
         if let other = Windows.shared.showing(id), other.controller !== self {
             other.bringForward()
             return other.controller
@@ -1205,6 +1209,7 @@ final class CanvasController: NSObject {
             $0.state = s
             if let message { $0.statusMessage = message }
         }
+        if changed, s == .error, t.kind == .agent { WorkflowInsights.shared.record(.errors) }
         if changed && s == .waiting { notifyAttention(id) }
         // Agents without hooks (Codex) report to their harness chat when they stop.
         if changed, s == .done || s == .error, t.delegatedBy != nil, t.kind == .agent, !hookedTiles.contains(id),
@@ -1785,6 +1790,7 @@ final class CanvasController: NSObject {
     }
 
     func permissionResolved(_ tileID: String, _ p: ApprovalCenter.Pending, _ d: ApprovalCenter.Decision?) {
+        if let d { WorkflowInsights.shared.approval(start: p.createdAt, denied: d == .deny) }
         switch d {
         case .allow?, .allowAlways?:
             Timelines.shared.add(tileID, .approved, (d == .allowAlways ? "Always allowed: " : "Allowed: ") + p.summary)
@@ -1864,7 +1870,11 @@ final class CanvasController: NSObject {
                 }
                 // A Remote Control host runs claude too, but it's a terminal, not an agent.
                 if isAgent && t.kind == .terminal && store.findTile(t.id)?.tile.rcSpawn == nil {
-                    store.updateTile(t.id) { $0.kind = .agent; if $0.autoName == nil { $0.autoName = fg.first?.isNumber == true ? "Claude" : fg.capitalized } }
+                    store.updateTile(t.id) {
+                        $0.kind = .agent
+                        $0.agentKind = fg.first?.isNumber == true ? .claude : AgentKind(rawValue: fg)
+                        if $0.autoName == nil { $0.autoName = fg.first?.isNumber == true ? "Claude" : fg.capitalized }
+                    }
                 }
                 if let cwd = info.foregroundCwd, cwd != t.cwd { store.updateTile(t.id) { $0.cwd = cwd } }
                 // The agent quit back to the shell: it is no longer working.
@@ -2050,7 +2060,7 @@ final class CanvasController: NSObject {
 }
 
 /// Which CLI agent to start from the dispatch bar.
-enum AgentKind: String, CaseIterable, Identifiable {
+enum AgentKind: String, Codable, CaseIterable, Identifiable {
     case claude, codex, shell
     var id: String { rawValue }
     var title: String {

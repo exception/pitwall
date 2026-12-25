@@ -1,134 +1,171 @@
 import SwiftUI
 import AppKit
 
-/// The Settings window (⌘,), styled like the rest of Pitwall.
-final class SettingsWindowController: NSWindowController {
-    static let shared = SettingsWindowController()
-
-    private init() {
-        let host = NSHostingController(rootView: SettingsView(prefs: .shared))
-        let w = NSWindow(contentViewController: host)
-        w.title = "Settings"
-        w.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
-        w.titlebarAppearsTransparent = true
-        w.titleVisibility = .hidden
-        w.isMovableByWindowBackground = true
-        w.setContentSize(NSSize(width: 780, height: 580))
-        w.center()
-        super.init(window: w)
-    }
-    required init?(coder: NSCoder) { fatalError() }
-
-    func show(_ section: SettingsView.Section? = nil) {
-        if let section { NotificationCenter.default.post(name: .pitwallSettingsSection, object: section) }
-        showWindow(nil)
-        window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-    }
-}
-
-extension Notification.Name {
-    static let pitwallSettingsSection = Notification.Name("pitwall.settingsSection")
-}
-
 struct SettingsView: View {
     enum Section: String, CaseIterable, Identifiable {
-        case appearance, canvas, agents, notifications, away, macs, terminal
+        case appearance, canvas, terminal, notifications, agents, insights, data, away, macs
         var id: String { rawValue }
+
+        var group: String {
+            switch self {
+            case .appearance, .canvas, .terminal, .notifications: "General"
+            case .agents, .insights, .data: "Workspace"
+            case .away, .macs: "Connections"
+            }
+        }
+
         var title: String {
             switch self {
-            case .appearance: return "Appearance"
-            case .canvas: return "Canvas & Motion"
-            case .agents: return "Agents"
-            case .notifications: return "Notifications"
-            case .away: return "Away"
-            case .macs: return "Macs"
-            case .terminal: return "Terminal"
+            case .appearance: "Appearance"
+            case .canvas: "Canvas & motion"
+            case .agents: "Agents & models"
+            case .notifications: "Notifications"
+            case .away: "Away"
+            case .macs: "Macs"
+            case .terminal: "Terminal"
+            case .insights: "Workflow insights"
+            case .data: "Local data"
             }
         }
+
         var symbol: String {
             switch self {
-            case .appearance: return "paintbrush.fill"
-            case .canvas: return "square.grid.3x3.fill"
-            case .agents: return "sparkle"
-            case .notifications: return "bell.badge.fill"
-            case .away: return "antenna.radiowaves.left.and.right"
-            case .macs: return "laptopcomputer"
-            case .terminal: return "terminal.fill"
+            case .appearance: "paintpalette"
+            case .canvas: "square.grid.2x2"
+            case .agents: "cpu"
+            case .notifications: "bell"
+            case .away: "antenna.radiowaves.left.and.right"
+            case .macs: "laptopcomputer"
+            case .terminal: "terminal"
+            case .insights: "waveform.path.ecg"
+            case .data: "lock"
             }
         }
-        var tint: Color {
-            switch self {
-            case .appearance: return Color(red: 0.47, green: 0.36, blue: 0.86)
-            case .canvas: return Color(red: 0.15, green: 0.46, blue: 0.92)
-            case .agents: return Color(ns: Theme.amber)
-            case .notifications: return Color(red: 0.89, green: 0.27, blue: 0.33)
-            case .away: return Color(red: 0.16, green: 0.62, blue: 0.56)
-            case .macs: return Color(red: 0.36, green: 0.4, blue: 0.5)
-            case .terminal: return Color(white: 0.25)
+
+        func matches(_ search: String) -> Bool {
+            let keywords = switch self {
+            case .appearance: "theme light dark system sidebar header dither workspace rail navigation"
+            case .canvas: "grid wires snap zoom animations tiles cards"
+            case .terminal: "shell font size ghostty compatibility"
+            case .notifications: "sound dock toast alerts badge"
+            case .agents: "worktree effort reasoning claude codex prompts chat spend subagent portal"
+            case .insights: "review suggestions schedule activity ollama"
+            case .data: "privacy tracking telemetry retention recording clear history metrics"
+            case .away: "phone telegram slack approvals"
+            case .macs: "remote mesh connect pairing"
             }
+            return search.isEmpty || "\(title) \(group) \(keywords)".localizedCaseInsensitiveContains(search)
         }
     }
 
-    @ObservedObject var prefs: Prefs
+    @ObservedObject var model: AppModel
+    @ObservedObject private var prefs = Prefs.shared
     @ObservedObject private var availability = AgentAvailability.shared
-    @State private var section: Section = Section(rawValue: ProcessInfo.processInfo.environment["PITWALL_OPEN_SETTINGS"] ?? "") ?? .appearance
+    @AppStorage("sidebarHeader", store: UserDefaults.pitwall) private var header: HeaderArt = .summit
+    @AppStorage("workspaceRail", store: UserDefaults.pitwall) private var rail = true
+    @State private var query = ""
+    @FocusState private var searching: Bool
+    private var section: Section { model.settingsSection ?? .appearance }
+    private var matches: [Section] { Section.allCases.filter { $0.matches(query.trimmingCharacters(in: .whitespaces)) } }
 
     var body: some View {
         HStack(spacing: 0) {
             sidebar
-            Divider().opacity(0.5)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    Text(section.title).font(.system(size: 22, weight: .bold)).padding(.top, 4)
-                    content
+            Divider().opacity(0.6)
+            VStack(spacing: 0) {
+                HStack(spacing: 10) {
+                    Text("Settings")
+                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                    Text(section.group)
+                    Spacer()
+                    Button { model.panel = nil } label: {
+                        Image(systemName: "xmark").frame(width: 26, height: 26).contentShape(Rectangle())
+                    }.buttonStyle(.plain).help("Close settings  Esc").accessibilityLabel("Close settings")
                 }
-                .padding(.horizontal, 28)
-                .padding(.vertical, 26)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .foregroundStyle(.secondary).font(.system(size: 12))
+                .padding(.horizontal, 22).frame(height: 48)
+                Divider().opacity(0.6)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) {
+                        Text(section.title).font(.system(size: 25, weight: .bold)).tracking(-0.6)
+                        content
+                    }
+                    .frame(maxWidth: 720, alignment: .leading)
+                    .padding(.horizontal, 26).padding(.vertical, 32)
+                    .frame(maxWidth: .infinity)
+                }
+                .id(section)
             }
-            .background(Color(nsColor: .windowBackgroundColor))
+            .background(Color(ns: Theme.canvas))
         }
-        .frame(width: 780, height: 580)
-        .onReceive(NotificationCenter.default.publisher(for: .pitwallSettingsSection)) { n in
-            if let s = n.object as? Section { section = s }
-        }
+        .padding(.top, model.topShift)
+        .background(Color(ns: Theme.sidebarFill))
+        .ignoresSafeArea()
+        .onChange(of: model.settingsSearchToken) { searching = true }
+    }
+
+    private func select(_ item: Section) {
+        searching = false
+        if item == .insights { model.showInsights() }
+        else { model.panel = .settings(item) }
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Color.clear.frame(height: 30)
-            ForEach(Section.allCases) { s in
-                Button { section = s } label: {
-                    HStack(spacing: 10) {
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(s.tint.gradient)
-                            .frame(width: 24, height: 24)
-                            .overlay(Image(systemName: s.symbol).font(.system(size: 12, weight: .semibold)).foregroundStyle(.white))
-                        Text(s.title).font(.system(size: 13, weight: section == s ? .semibold : .regular))
-                        Spacer()
-                    }
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(section == s ? Color.primary.opacity(0.08) : .clear))
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-            Spacer()
+        VStack(alignment: .leading, spacing: 0) {
+            SidebarHeader(model: model, settings: true)
             HStack(spacing: 8) {
-                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 22, height: 22)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("Pitwall").font(.system(size: 12, weight: .semibold))
-                    Text("Version \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")
-                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                Image(systemName: "magnifyingglass")
+                TextField("Search settings", text: $query)
+                    .textFieldStyle(.plain).focused($searching).foregroundStyle(.primary)
+                    .onSubmit { if let first = matches.first { select(first) } }
+                if query.isEmpty { Text("⌘F").font(.caption) }
+                else {
+                    Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).accessibilityLabel("Clear search")
                 }
             }
-            .padding(10)
+            .font(.system(size: 12)).foregroundStyle(.secondary)
+            .padding(.horizontal, 10).frame(height: 32)
+            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 8))
+            .padding(.horizontal, 12).padding(.top, 14)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(["General", "Workspace", "Connections"], id: \.self) { group in
+                        let results = matches.filter { $0.group == group }
+                        if !results.isEmpty {
+                            Text(group).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                                .padding(.horizontal, 10).padding(.top, 19).padding(.bottom, 5)
+                            ForEach(results) { item in
+                                Button { select(item) } label: {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: item.symbol).frame(width: 16).foregroundStyle(.secondary)
+                                        Text(item.title).fontWeight(section == item ? .semibold : .regular)
+                                        Spacer()
+                                        if item == .insights {
+                                            Image(systemName: "sidebar.right").font(.caption).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    .padding(.horizontal, 10).frame(height: 33)
+                                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(section == item ? 0.09 : 0)))
+                                    .background(HoverFill()).contentShape(Rectangle())
+                                }.buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    if matches.isEmpty { Text("No matching settings").foregroundStyle(.secondary).padding() }
+                }
+                .padding(.horizontal, 10)
+            }
+            Button { model.panel = nil } label: {
+                HStack {
+                    Label("Back to workspace", systemImage: "arrow.left")
+                    Spacer()
+                    Text("Esc").font(.caption)
+                }
+                .padding(18).foregroundStyle(.secondary).contentShape(Rectangle())
+            }.buttonStyle(.plain)
         }
-        .padding(10)
-        .frame(width: 220)
-        .background(.regularMaterial)
+        .frame(width: 234)
     }
 
     @ViewBuilder private var content: some View {
@@ -140,22 +177,51 @@ struct SettingsView: View {
         case .away: AwaySettings(prefs: prefs)
         case .macs: MacsSettings()
         case .terminal: terminal
+        case .data: LocalDataSettings(model: model)
+        case .insights: EmptyView()
         }
     }
 
-    // MARK: Appearance
-
     private var appearance: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Card {
-                Text("Theme").font(.system(size: 13, weight: .semibold))
+        VStack(alignment: .leading, spacing: 28) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Theme").fontWeight(.semibold)
                 HStack(spacing: 14) {
                     ThemeCard(title: "Match System", mode: "system", selected: prefs.appearance == "system") { prefs.appearance = "system" }
                     ThemeCard(title: "Light", mode: "light", selected: prefs.appearance == "light") { prefs.appearance = "light" }
                     ThemeCard(title: "Dark", mode: "dark", selected: prefs.appearance == "dark") { prefs.appearance = "dark" }
                 }
-                Text("Terminals switch between Pitwall Light and Pitwall Dark with it.")
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Sidebar header").fontWeight(.semibold)
+                HStack(spacing: 12) {
+                    ForEach(HeaderArt.allCases, id: \.self) { art in
+                        Button { header = art } label: {
+                            VStack(alignment: .leading, spacing: 8) {
+                                art.preview.frame(height: 64)
+                                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                                    .overlay(RoundedRectangle(cornerRadius: 9)
+                                        .strokeBorder(header == art ? Color.accentColor : .primary.opacity(0.12),
+                                                      lineWidth: header == art ? 2 : 1))
+                                HStack(spacing: 6) {
+                                    Text(art.rawValue)
+                                    if header == art { Image(systemName: "checkmark.circle").foregroundStyle(Color.accentColor) }
+                                }.font(.system(size: 12, weight: header == art ? .semibold : .regular))
+                            }
+                        }
+                        .buttonStyle(.plain).accessibilityAddTraits(header == art ? .isSelected : [])
+                    }
+                }
+            }
+            VStack(alignment: .leading, spacing: 15) {
+                Text("Navigation").fontWeight(.semibold)
+                Row("Workspace rail", "Keep workspace shortcuts visible in Harness and Code.") {
+                    Toggle("Workspace rail", isOn: $rail).labelsHidden().toggleStyle(.switch)
+                }
+                Divider()
+                Row("Animations", "Animate mode changes, tile navigation and alerts.") {
+                    Toggle("Animations", isOn: $prefs.animations).labelsHidden().toggleStyle(.switch)
+                }
             }
         }
     }
@@ -350,12 +416,15 @@ private struct ThemeCard: View {
             VStack(spacing: 8) {
                 ZStack {
                     if mode == "system" {
-                        HStack(spacing: 0) { mini(dark: false); mini(dark: true) }
+                        mini(dark: false)
+                        mini(dark: true).mask {
+                            HStack(spacing: 0) { Color.clear; Color.black }
+                        }
                     } else {
                         mini(dark: mode == "dark")
                     }
                 }
-                .frame(width: 150, height: 96)
+                .frame(maxWidth: .infinity).frame(height: 96)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .strokeBorder(selected ? Color.accentColor : Color.primary.opacity(0.12), lineWidth: selected ? 2.5 : 1))
@@ -365,27 +434,35 @@ private struct ThemeCard: View {
         .buttonStyle(.plain)
     }
 
-    /// A tiny Pitwall canvas: dotted ground, one tile, an amber "needs you" tile.
+    /// The two halves of Match System share exactly the same layout.
     private func mini(dark: Bool) -> some View {
-        let canvas = Color(ns: dark ? Theme.hex(0x0F1012) : Theme.hex(0xE9ECEF))
-        let tile = Color(ns: dark ? Theme.hex(0x1A1C20) : Theme.hex(0xFFFFFF))
-        let line = Color(ns: dark ? Theme.hex(0x3A3D44) : Theme.hex(0xD6D9DE))
-        return ZStack(alignment: .topLeading) {
-            canvas
-            RoundedRectangle(cornerRadius: 5).fill(tile).frame(width: 52, height: 40).offset(x: 12, y: 16)
-                .overlay(alignment: .topLeading) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Circle().fill(Color(ns: Theme.green)).frame(width: 4, height: 4)
-                        RoundedRectangle(cornerRadius: 1).fill(line).frame(width: 30, height: 2)
-                        RoundedRectangle(cornerRadius: 1).fill(line).frame(width: 22, height: 2)
+        let canvas = Color(ns: dark ? Theme.hex(0x101115) : Theme.hex(0xF5F6F8))
+        let sidebar = Color(ns: dark ? Theme.hex(0x1D1F25) : Theme.hex(0xE5E7EC))
+        let line = Color(ns: dark ? Theme.hex(0x50535D) : Theme.hex(0xBEC1CA))
+        return GeometryReader { geo in
+            HStack(spacing: 0) {
+                VStack(spacing: 6) {
+                    ForEach(0..<3) { _ in
+                        Capsule().fill(line).frame(height: 4)
                     }
-                    .offset(x: 18, y: 22)
+                    Spacer()
                 }
-            RoundedRectangle(cornerRadius: 5).fill(tile).frame(width: 46, height: 36)
-                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color(ns: Theme.amber), lineWidth: 1.5))
-                .offset(x: 74, y: 44)
+                .padding(.horizontal, 9).padding(.top, 23)
+                .frame(width: geo.size.width * 0.27)
+                .background(sidebar)
+                VStack(alignment: .leading, spacing: 7) {
+                    Capsule().fill(line).frame(width: geo.size.width * 0.48, height: 5)
+                    Capsule().fill(line).frame(width: geo.size.width * 0.39, height: 4)
+                    Spacer()
+                    RoundedRectangle(cornerRadius: 5).fill(sidebar).frame(height: 20)
+                        .overlay(alignment: .trailing) {
+                            Circle().fill(Color(ns: Theme.blue)).frame(width: 8, height: 8).padding(.trailing, 7)
+                        }
+                }
+                .padding(.horizontal, 11).padding(.top, 23).padding(.bottom, 12)
+                .background(canvas)
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -396,7 +473,7 @@ private struct AgentChoice: View {
     var body: some View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: 6) {
-                Image(systemName: kind == .claude ? "sparkle" : (kind == .codex ? "chevron.left.forwardslash.chevron.right" : "terminal"))
+                PickerIcon.agent(kind).image(size: 18)
                     .font(.system(size: 16, weight: .medium))
                 Text(kind.title).font(.system(size: 12, weight: .semibold))
                 Text(kind == .claude ? "Live status, sub-agents, canvas tools" : (kind == .codex ? "OpenAI Codex CLI" : "Any command"))
@@ -484,7 +561,7 @@ private struct TerminalPreview: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text("you@mac pitwall % git status").font(font)
-            Text("On branch main · nothing to commit").font(font).foregroundStyle(.secondary)
+            Text("On branch main  nothing to commit").font(font).foregroundStyle(.secondary)
             (Text("● ").foregroundColor(Color(ns: Theme.green)) + Text("Update(slack.rs) ⎿ 18 additions")).font(font)
         }
         .padding(12)
@@ -506,27 +583,25 @@ private struct ChatDefaultRow: View {
         let current = e.models.first { $0.id == model }
         let efforts = e.efforts(for: model)
         let effort = prefs.chatEfforts[key]
-        let level = effort.flatMap { id in efforts.firstIndex { $0.id == id } }.map { $0 + 1 }
         HStack {
             Text(engine.label).font(.system(size: 13))
             Spacer()
             PickerPill {
-                Text(current?.label ?? (model ?? "Engine default"))
-                if let level { EffortMeter(level: level, of: efforts.count) }
+                ModelPickerLabel(engine: engine, name: current?.label ?? model ?? "Engine default",
+                                 effort: efforts.first { $0.id == effort })
             } content: { close in
                 VStack(alignment: .leading, spacing: 0) {
                     ModelPicker(engine: e, model: model, effort: effort, resolved: nil, busy: false,
                                 setModel: { prefs.chatModels[key] = $0 }, setEffort: { prefs.chatEfforts[key] = $0 }, close: close)
-                    if model != nil || effort != nil {
-                        Divider()
-                        Button("Use the engine's default") {
-                            prefs.chatModels[key] = nil
-                            prefs.chatEfforts[key] = nil
-                            close()
-                        }
-                        .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Color(ns: Theme.blue))
-                        .padding(12)
+                    Divider()
+                    Button("Use the engine's default") {
+                        prefs.chatModels[key] = nil
+                        prefs.chatEfforts[key] = nil
+                        close()
                     }
+                    .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Color(ns: Theme.blue))
+                    .disabled(model == nil && effort == nil)
+                    .padding(12)
                 }
             }
         }

@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import Pitwall
 
@@ -163,6 +164,37 @@ final class LoadoutTests: XCTestCase {
         XCTAssertEqual((s["docs"] as? [String: Any])?["args"] as? [String], ["-y", "docs-mcp"])
         XCTAssertEqual(((s["docs"] as? [String: Any])?["env"] as? [String: String])?["TOKEN"], "x")
         XCTAssertEqual((s["remote"] as? [String: Any])?["url"] as? String, "https://example.com/mcp")
+    }
+}
+
+@MainActor
+final class ModelPickerTests: XCTestCase {
+    func testModelAndReasoningCanBeChosenBeforeDismissal() throws {
+        var model: String?
+        var effort: String?
+        var closed = false
+        let picker = ModelPicker(
+            engine: ClaudeEngine(), model: "opus", effort: "high", resolved: nil, busy: false,
+            setModel: { model = $0 }, setEffort: { effort = $0 }, close: { closed = true })
+        // Exercise the buttons in an offscreen host without system accessibility permissions.
+        let host = NSHostingView(rootView: picker.environment(\.accessibilityEnabled, true))
+        let window = NSWindow(contentRect: CGRect(origin: .zero, size: host.fittingSize),
+                              styleMask: .titled, backing: .buffered, defer: false)
+        window.contentView = host
+        func choose(_ prefix: String) throws {
+            host.layoutSubtreeIfNeeded()
+            let buttons = (host.accessibilityChildren() ?? []) as [AnyObject]
+            let button = try XCTUnwrap(buttons.first { $0.accessibilityLabel?()?.hasPrefix(prefix) == true }, prefix)
+            XCTAssertEqual(button.accessibilityPerformPress?(), true)
+        }
+        try choose("Sonnet")
+        XCTAssertEqual(model, "sonnet")
+        XCTAssertFalse(closed)
+        try choose("Medium")
+        XCTAssertEqual(effort, "medium")
+        XCTAssertFalse(closed)
+        try choose("Done")
+        XCTAssertTrue(closed)
     }
 }
 

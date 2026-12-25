@@ -65,6 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         Mesh.shared.start()
         MiniApp.shared.sync()
         Scheduler.shared.start()
+        WorkflowInsights.shared.start()
         // Codex's current models (new ones, and each model's efforts and speeds).
         CodexModels.shared.refresh()   // quietly nothing if Codex isn't installed
         NSApp.mainMenu = buildMenu()
@@ -73,7 +74,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         first.window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         // Test/debug hook: open Settings on a section at launch.
-        if ProcessInfo.processInfo.environment["PITWALL_OPEN_SETTINGS"] != nil { SettingsWindowController.shared.show() }
+        if let section = ProcessInfo.processInfo.environment["PITWALL_OPEN_SETTINGS"] {
+            first.model.showSettings(SettingsView.Section(rawValue: section) ?? .appearance)
+        }
 
         let nc = UNUserNotificationCenter.current()
         nc.delegate = self
@@ -88,6 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     func applicationWillTerminate(_ notification: Notification) {
         if Self.isTestHost || !launched { return }
+        WorkflowInsights.shared.stop()
         Windows.shared.save()
         Store.shared.saveNow()
         MiniApp.shared.shutdown()
@@ -170,7 +174,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             NSMenuItem(title: "About Pitwall", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: ""),
             MenuAction("Check for Updates…") { Updater.shared.checkForUpdates() },
             .separator(),
-            MenuAction("Settings…", key: ",") { SettingsWindowController.shared.show() },
+            MenuAction("Settings…", key: ",") {
+                Windows.shared.active?.bringForward()
+                model.showSettings()
+            },
             MenuAction("Reload Terminal Settings") { GhosttyRuntime.shared.reloadConfig() },
             MenuAction("Install Command Line Tool…") { [weak self] in self?.installCLI() },
             .separator(),
@@ -198,7 +205,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             .separator(),
             key(MenuAction("Add Workspace…", key: "o") { model.addBoard() }, [.command, .shift]),
             .separator(),
-            MenuAction("Close Tile", key: "w") { if let id = ctl.focusedTileID { ctl.closeTile(id) } },
+            MenuAction("Close Tile", key: "w") {
+                if model.panel != nil { model.panel = nil }
+                else if let id = ctl.focusedTileID { ctl.closeTile(id) }
+            },
             key(MenuAction("Close Tab", key: "w") { Windows.shared.active?.window?.performClose(nil) }, [.command, .shift]),
             key(MenuAction("Rename Tile…", key: "r") { if let id = ctl.focusedTileID { ctl.renameTile(id) } }, [.command, .shift]),
             .separator(),
@@ -218,7 +228,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v"),
             NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"),
             .separator(),
-            MenuAction("Search Terminals…", key: "f") { [weak self] in self?.main?.showWindow(nil); model.searchOpen = true },
+            MenuAction("Search Terminals…", key: "f") { [weak self] in
+                if model.settingsSection != nil { model.settingsSearchToken += 1 }
+                else { self?.main?.showWindow(nil); model.searchOpen = true }
+            },
         ])
 
         let appearance = NSMenu(title: "Appearance")
@@ -242,6 +255,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         menu("View", [
             MenuAction("Harness", key: "1") { model.setMode(.harness) },
             MenuAction("Code", key: "2") { model.setMode(.code) },
+            MenuAction("Workflow Insights") { model.showInsights() },
             .separator(),
             MenuAction("Zoom In", key: "=") { ctl.setZoom(min(CanvasView.maxZoom, ctl.canvas.viewport.zoom * 1.25)) },
             MenuAction("Zoom Out", key: "-") { ctl.setZoom(max(CanvasView.minZoom, ctl.canvas.viewport.zoom / 1.25)) },

@@ -26,7 +26,7 @@ struct BoardActivity: Equatable {
         if done > 0 { p.append("\(done) finished") }
         if working > 0 { p.append("\(working) working") }
         if background > 0 { p.append("\(background) running in background") }
-        return p.isEmpty ? "Nothing running" : p.joined(separator: " · ")
+        return p.isEmpty ? "Nothing running" : p.joined(separator: "  ")
     }
 }
 
@@ -138,6 +138,36 @@ final class AppModel: ObservableObject {
     @Published var attentionCount = 0
     /// A tile is filling the window; canvas chrome steps aside.
     @Published var fullScreen = false
+    enum Panel: Equatable {
+        case settings(SettingsView.Section)
+        case insights
+    }
+    @Published var panel: Panel?
+    @Published var insightsTab: InsightsPanel.Tab = .suggestions
+    @Published var settingsSearchToken = 0
+
+    var settingsSection: SettingsView.Section? {
+        if case .settings(let section) = panel { return section }
+        return nil
+    }
+
+    func showSettings(_ section: SettingsView.Section = .appearance) {
+        preparePanel()
+        panel = section == .insights ? .insights : .settings(section)
+    }
+
+    func showInsights() {
+        preparePanel()
+        panel = .insights
+    }
+
+    private func preparePanel() {
+        if controller?.fullScreenTileID != nil { controller?.exitFullScreen() }
+        if inboxOpen { inboxOpen = false }
+        if searchOpen { searchOpen = false }
+        pickerPoint = nil
+    }
+
     @Published var inboxOpen = false
     /// Bumped to put the cursor in the harness composer.
     @Published var harnessFocusToken = 0
@@ -160,13 +190,20 @@ final class AppModel: ObservableObject {
     private var bag = Set<AnyCancellable>()
 
     init() {
+        Prefs.shared.$worktreeByDefault.removeDuplicates().dropFirst().assign(to: &$dispatchWorktree)
         store.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { self?.objectWillChange.send() }
         }.store(in: &bag)
     }
 
+    static func sidebarWidth(rail: Bool) -> CGFloat { rail ? 294 : 264 }
+
+    var sidebarWidth: CGFloat {
+        Self.sidebarWidth(rail: UserDefaults.pitwall.object(forKey: "workspaceRail") as? Bool ?? true)
+    }
+
     var canvasInsets: NSEdgeInsets {
-        NSEdgeInsets(top: 76, left: 290, bottom: 150, right: 30)
+        NSEdgeInsets(top: 76, left: sidebarWidth + 26, bottom: 150, right: 30)
     }
 
     var board: Board { store.board(boardID) ?? store.current }
@@ -226,6 +263,11 @@ final class AppModel: ObservableObject {
         } else if dispatchCount > 1 && !(task.isEmpty && images.isEmpty) {
             ctl.fanOut(task: task, repo: dispatchRepo ?? board.root, agent: dispatchAgent, count: dispatchCount, images: images)
         } else {
+            // Only offer to change a default the user actually overrode.
+            if !Prefs.shared.worktreeByDefault {
+                WorkflowInsights.shared.record(.dispatches)
+                if dispatchWorktree { WorkflowInsights.shared.record(.requestedWorktrees) }
+            }
             ctl.newAgent(task: task, repo: dispatchRepo ?? board.root, worktree: dispatchWorktree, agent: dispatchAgent, images: images)
         }
         dispatchText = ""

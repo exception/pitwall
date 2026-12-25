@@ -30,14 +30,16 @@ extension HarnessSession {
         t.sessionID = t.id
         t.name = r.displayTitle
         t.command = command
+        t.agentKind = engine.kind == .claude ? .claude : .codex
         if engine.kind == .claude {
             t.claudeSession = sid
             c.hookedTiles.insert(t.id)
         }
         let tid = c.addTile(t)
+        WorkflowInsights.shared.record(.handoffs)
         append(ChatItem(id: "moved-\(tid)", kind: .divider(remote
-            ? "On your phone through Remote Control (a terminal on the wall) · sending here picks it back up"
-            : "Moved to the wall as a terminal · sending here picks it back up")))
+            ? "On your phone through Remote Control (a terminal on the wall)  sending here picks it back up"
+            : "Moved to the wall as a terminal  sending here picks it back up")))
         updateRecord { $0.movedToTile = tid }
     }
 

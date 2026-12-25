@@ -121,7 +121,12 @@ final class ClaudeEngine: ChatEngine {
     func ingest(tag: Character, json o: [String: Any], session s: HarnessSession) {
         let type = o["type"] as? String
         // The engine started or stopped: no turn runs in a fresh (or dead) process.
-        if tag == "m" { turnRunning = false; s.endRunningTasks(); return }
+        if tag == "m" {
+            if o["start"] != nil { s.workflow.processStarted() }
+            turnRunning = false
+            s.endRunningTasks()
+            return
+        }
         if tag == "i" { return ingestSent(o, type: type, s) }
         // A subagent's traffic carries the id of the call that started it; its
         // steps nest under that call. Its live typing isn't shown.
@@ -318,6 +323,7 @@ final class ClaudeEngine: ChatEngine {
             let interrupted = (o["subtype"] as? String) == "error_during_execution"
             // A local model costs nothing; Claude Code's estimate for it is a guess.
             if s.agent?.local == nil, let cost = o["total_cost_usd"] as? Double {
+                s.workflow.cost(cost)
                 s.costUSD = cost
                 s.updateRecord { $0.costUSD = cost }
             }

@@ -86,6 +86,35 @@ final class PitwallTests: XCTestCase {
         XCTAssertFalse(fails("GET /api/errors-page 200"))
     }
 
+    func testDelegatedProviderSurvivesRestoreAndIgnoresParentAndTask() throws {
+        var tile = Tile(kind: .agent, frame: .zero)
+        tile.delegatedBy = "h-claude"
+        tile.name = "Review the Claude adapter"
+        tile.agentKind = .codex
+        let restored = try JSONDecoder().decode(Tile.self, from: JSONEncoder().encode(tile))
+        XCTAssertEqual(restored.agentProvider, .codex)
+        tile.agentKind = .shell
+        tile.command = "codex --version"
+        XCTAssertNil(tile.agentProvider)
+    }
+
+    func testSidebarProviderForOlderBoards() throws {
+        var tile = Tile(kind: .agent, frame: .zero)
+        tile.command = AgentKind.codex.command(task: "Review claude", model: "test", effort: "high")
+        let restored = try JSONDecoder().decode(Tile.self, from: JSONEncoder().encode(tile))
+        XCTAssertEqual(restored.agentProvider, .codex)
+        tile.command = AgentKind.claude.command(task: "Review codex")
+        XCTAssertEqual(tile.agentProvider, .claude)
+        tile.command = "/usr/local/bin/codex resume session"
+        XCTAssertEqual(tile.agentProvider, .codex)
+        tile.command = "echo 'codex and claude'"
+        XCTAssertNil(tile.agentProvider)
+        tile.claudeSession = "resumed"
+        XCTAssertEqual(tile.agentProvider, .claude)
+        tile.kind = .terminal
+        XCTAssertNil(tile.agentProvider)
+    }
+
     func testAgentProcessNames() {
         XCTAssertTrue(CanvasController.isAgentProcess("claude"))
         XCTAssertTrue(CanvasController.isAgentProcess("2.1.325"))

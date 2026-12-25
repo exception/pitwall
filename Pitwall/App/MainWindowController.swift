@@ -21,10 +21,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var dispatchHost: NSView?
     private var devHost: NSView?
     private var harnessHost: NSView?
-    private var modeBarHost: NSView?
-    private var shownMode: WorkspaceMode?
+    private var panelHost: NSView?
+    private var panelDraft: DraftFocus?
+    private var previousModeDraft: DraftFocus?
+    private var workspaceRight: NSLayoutConstraint!
+    private let inspectorWidth: CGFloat = 392
     let devStats = DevStats()
-    private var dispatchCenter: NSLayoutConstraint!
     private var bag = Set<AnyCancellable>()
     /// Constraints that move down by the tab bar's height when it shows.
     private var tabTop: [(c: NSLayoutConstraint, base: CGFloat)] = []
@@ -140,10 +142,30 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             .receive(on: RunLoop.main)
             .sink { [weak self] key in self?.updateTitle(needsYou: key.hasSuffix("\u{1}")) }
             .store(in: &bag)
+        // Reuse the same settings host when switching sections. The inspector
+        // shares the workspace on wide windows and floats above narrow ones.
+        model.$panel.dropFirst().map { $0.map { $0 == .insights } }.removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] inspector in self?.presentPanel(inspector: inspector) }
+            .store(in: &bag)
         // ⌘V with an image while typing in the dispatch bar attaches it.
         pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
-            guard let self, e.window === self.window,
-                  e.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+            guard let self, e.window === self.window else { return e }
+            let command = e.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command
+            if self.model.panel != nil {
+                if e.keyCode == 53 || (command && e.charactersIgnoringModifiers == "w") {
+                    self.model.panel = nil
+                    return nil
+                }
+                if self.model.settingsSection != nil {
+                    if command && e.charactersIgnoringModifiers == "f" {
+                        self.model.settingsSearchToken += 1
+                        return nil
+                    }
+                    return e
+                }
+            }
+            guard e.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
                   e.charactersIgnoringModifiers == "v",
                   let host = self.dispatchHost,
                   let editor = self.window?.firstResponder as? NSView, editor.isDescendant(of: host) else { return e }
@@ -173,14 +195,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             self.window?.makeFirstResponder(h)
         }.store(in: &bag)
         model.$fullScreen.dropFirst().sink { [weak self] full in
-            guard let self else { return }
+            guard let self, !self.canvas.isHidden else { return }
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.18
-                for v in [self.toolbarHost, self.trailingHost, self.dispatchHost, self.modeBarHost] { v?.animator().alphaValue = full ? 0 : 1 }
+                for v in [self.toolbarHost, self.trailingHost, self.dispatchHost] { v?.animator().alphaValue = full ? 0 : 1 }
             }
-            for v in [self.toolbarHost, self.trailingHost, self.dispatchHost, self.modeBarHost] { v?.isHidden = false }
+            for v in [self.toolbarHost, self.trailingHost, self.dispatchHost] { v?.isHidden = false }
             if full { DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                if self.model.fullScreen { [self.toolbarHost, self.trailingHost, self.dispatchHost, self.modeBarHost].forEach { $0?.isHidden = true } }
+                if self.model.fullScreen { [self.toolbarHost, self.trailingHost, self.dispatchHost].forEach { $0?.isHidden = true } }
             } }
         }.store(in: &bag)
     }
@@ -204,48 +226,123 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         toolbarHost = toolbar
         trailingHost = trailing
         dispatchHost = dispatch
-        let modeBar = host(ModeBar(model: model))
-        modeBarHost = modeBar
-        [sidebar, toolbar, trailing, dispatch, toasts, inbox, modeBar].forEach(content.addSubview)
+        [sidebar, toolbar, trailing, dispatch, toasts, inbox].forEach(content.addSubview)
 
-        dispatchCenter = dispatch.centerXAnchor.constraint(equalTo: canvas.centerXAnchor, constant: 128).withPriority(.defaultHigh)
+        workspaceRight = canvas.trailingAnchor.constraint(equalTo: content.trailingAnchor)
+        sidebar.setContentCompressionResistancePriority(.required, for: .horizontal)
+        dispatch.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let workArea = NSLayoutGuide()
+        content.addLayoutGuide(workArea)
         NSLayoutConstraint.activate([
             canvas.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            canvas.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            workspaceRight,
             canvas.topAnchor.constraint(equalTo: content.topAnchor),
             canvas.bottomAnchor.constraint(equalTo: content.bottomAnchor),
 
-            // Flush to the window's edges, like Harness mode's sidebar.
+            // One sidebar stays in place while the workspace to its right changes.
             sidebar.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             sidebar.topAnchor.constraint(equalTo: content.topAnchor),
             sidebar.bottomAnchor.constraint(equalTo: content.bottomAnchor),
 
             toolbar.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: 20).withPriority(.defaultHigh),
-            toolbar.leadingAnchor.constraint(greaterThanOrEqualTo: modeBar.trailingAnchor, constant: 16),
-
-            // Level with the traffic lights, just past them.
-            modeBar.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 80),
-            modeBar.centerYAnchor.constraint(equalTo: content.topAnchor, constant: 31).tracksTabBar(in: &tabTop),
+            toolbar.leadingAnchor.constraint(greaterThanOrEqualTo: sidebar.trailingAnchor, constant: 8),
             toolbar.topAnchor.constraint(equalTo: content.topAnchor, constant: 32).tracksTabBar(in: &tabTop),
 
-            trailing.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -18),
+            trailing.trailingAnchor.constraint(equalTo: canvas.trailingAnchor, constant: -18),
             trailing.topAnchor.constraint(equalTo: content.topAnchor, constant: 32).tracksTabBar(in: &tabTop),
 
-            inbox.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+            inbox.trailingAnchor.constraint(equalTo: canvas.trailingAnchor, constant: -16),
             inbox.topAnchor.constraint(equalTo: trailing.bottomAnchor, constant: 12),
-            toasts.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+            toasts.trailingAnchor.constraint(equalTo: canvas.trailingAnchor, constant: -16),
             toasts.topAnchor.constraint(equalTo: trailing.bottomAnchor, constant: 14),
 
             dispatch.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -24),
-            dispatchCenter,
-            dispatch.leadingAnchor.constraint(greaterThanOrEqualTo: sidebar.trailingAnchor, constant: 16).withPriority(.defaultHigh),
-            dispatch.leadingAnchor.constraint(greaterThanOrEqualTo: content.leadingAnchor, constant: 16),
+            workArea.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: 16),
+            workArea.trailingAnchor.constraint(equalTo: canvas.trailingAnchor, constant: -16),
+            workArea.topAnchor.constraint(equalTo: canvas.topAnchor),
+            workArea.bottomAnchor.constraint(equalTo: canvas.bottomAnchor),
+            dispatch.centerXAnchor.constraint(equalTo: workArea.centerXAnchor),
+            dispatch.widthAnchor.constraint(lessThanOrEqualTo: workArea.widthAnchor),
+            dispatch.widthAnchor.constraint(equalToConstant: 640).withPriority(.init(450)),
         ])
+    }
+
+    /// Refocusing a multiline SwiftUI field can select its entire draft. Keep
+    /// the range on the original editor only, never on a new chat's field.
+    private struct DraftFocus {
+        // AppKit reuses the field editor for other controls, including
+        // Settings search. Keep the original field, never the shared editor.
+        weak var field: NSTextField?
+        let selection: NSRange
+        let length: Int
+
+        init?(in host: NSView?) {
+            guard let host, let editor = host.window?.firstResponder as? NSTextView,
+                  editor.isFieldEditor, let field = editor.delegate as? NSTextField,
+                  field.isDescendant(of: host) else { return nil }
+            self.field = field
+            selection = editor.selectedRange()
+            length = editor.string.utf16.count
+        }
+
+        func restore(in host: NSView?) -> Bool {
+            guard let host, let field, field.isDescendant(of: host),
+                  !field.isHiddenOrHasHiddenAncestor, selection.location != NSNotFound,
+                  NSMaxRange(selection) <= length, field.stringValue.utf16.count == length,
+                  host.window?.makeFirstResponder(field) == true,
+                  let editor = field.currentEditor() as? NSTextView else { return false }
+            editor.setSelectedRange(selection)
+            return true
+        }
+    }
+
+    private var activeDraftHost: NSView? {
+        model.board.currentMode == .harness ? harnessHost : dispatchHost
+    }
+
+    private func presentPanel(inspector: Bool?) {
+        guard let content = window?.contentView else { return }
+        if inspector == false { panelDraft = DraftFocus(in: activeDraftHost) }
+        panelHost?.removeFromSuperview()
+        panelHost = nil
+        resizeWorkspace()
+        if inspector != false, let draft = panelDraft {
+            panelDraft = nil
+            if draft.restore(in: activeDraftHost), inspector == nil { return }
+        }
+        guard let inspector else {
+            if model.board.currentMode == .harness { model.harnessFocusToken += 1 }
+            else if let id = controller.focusedTileID { controller.focus(tileID: id, makeFirstResponder: true) }
+            return
+        }
+        let view = host(Group {
+            if inspector { InsightsPanel(model: model) }
+            else { SettingsView(model: model) }
+        })
+        view.sizingOptions = []
+        content.addSubview(view)
+        NSLayoutConstraint.activate([
+            view.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            view.topAnchor.constraint(equalTo: content.topAnchor),
+            view.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            inspector ? view.widthAnchor.constraint(equalToConstant: inspectorWidth)
+                      : view.leadingAnchor.constraint(equalTo: content.leadingAnchor)
+        ])
+        panelHost = view
+        if !inspector { window?.makeFirstResponder(view) }
+    }
+
+    private func resizeWorkspace() {
+        guard let width = window?.contentView?.bounds.width, let workspaceRight else { return }
+        let reserve = model.panel == .insights && width >= 800 + inspectorWidth
+        workspaceRight.constant = reserve ? -inspectorWidth : 0
     }
 
     private func showMode(_ mode: WorkspaceMode) {
         guard let content = window?.contentView else { return }
         let harness = mode == .harness
+        let returningDraft = previousModeDraft
+        previousModeDraft = DraftFocus(in: harness ? dispatchHost : harnessHost)
         if harness, harnessHost == nil {
             let h = NSHostingView(rootView: HarnessView(model: model))
             h.translatesAutoresizingMaskIntoConstraints = false
@@ -254,91 +351,30 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             if #available(macOS 13.0, *) { h.sizingOptions = [] }
             content.addSubview(h, positioned: .above, relativeTo: canvas)
             NSLayoutConstraint.activate([
-                h.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-                h.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+                h.leadingAnchor.constraint(equalTo: sidebarHost.trailingAnchor),
+                h.trailingAnchor.constraint(equalTo: canvas.trailingAnchor),
                 h.topAnchor.constraint(equalTo: content.topAnchor),  // pads itself under a tab bar
                 h.bottomAnchor.constraint(equalTo: content.bottomAnchor),
             ])
             harnessHost = h
             applyTabInset()
         }
-        // Crossfade: the incoming mode fades in over the outgoing one, which
-        // hides when it's covered. The first show (launch) doesn't animate.
-        let codeViews = [canvas, sidebarHost, toolbarHost, trailingHost, dispatchHost] as [NSView?]
-        let animate = shownMode != nil && shownMode != mode && Prefs.shared.motion
-        shownMode = mode
-        let hideCode = { for v in codeViews { v?.isHidden = true } }
-        let showCode = { for v in codeViews { v?.isHidden = false } }
-        if !animate {
-            harnessHost?.isHidden = !harness
-            harnessHost?.alphaValue = 1
-            if harness { hideCode() } else { showCode() }
-        } else if harness, let h = harnessHost {
-            // Harness comes in over the wall from 96%; the wall eases forward and fades.
-            h.isHidden = false
-            h.alphaValue = 1
-            Self.modeMotion(h, scale: (0.96, 1), opacity: (0, 1))
-            Self.modeMotion(canvas, scale: (1, 1.05), opacity: (1, 0), keep: true)
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.modeDuration) { [weak self] in
-                guard let self, self.shownMode == .harness else { return }
-                hideCode()
-                self.canvas.layer?.removeAnimation(forKey: "pw.mode.transform")
-                self.canvas.layer?.removeAnimation(forKey: "pw.mode.opacity")
-            }
-        } else if let h = harnessHost {
-            // The wall zooms back in from 105% as the chat fades and settles back.
-            showCode()
-            Self.modeMotion(canvas, scale: (1.05, 1), opacity: (0, 1))
-            for v in [sidebarHost, toolbarHost, trailingHost, dispatchHost] as [NSView?] {
-                if let v { Self.modeMotion(v, scale: nil, opacity: (0, 1)) }
-            }
-            Self.modeMotion(h, scale: (1, 0.96), opacity: (1, 0), keep: true)
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.modeDuration) { [weak self] in
-                guard self?.shownMode == .code else { return }
-                h.isHidden = true
-                h.layer?.removeAnimation(forKey: "pw.mode.transform")
-                h.layer?.removeAnimation(forKey: "pw.mode.opacity")
-            }
+        // Swap only the work area. Keep the rail, header, scroll position and
+        // mode control live, including during rapid keyboard switches.
+        harnessHost?.isHidden = !harness
+        canvas.isHidden = harness
+        for view in [toolbarHost, trailingHost, dispatchHost] {
+            view?.isHidden = harness || model.fullScreen
+            if !harness && !model.fullScreen { view?.alphaValue = 1 }
         }
+        guard model.settingsSection == nil else { return }
+        if harness, controller.fullScreenTileID != nil { controller.exitFullScreen(animated: false) }
+        if returningDraft?.restore(in: activeDraftHost) == true { return }
         if harness {
-            if controller.fullScreenTileID != nil { controller.exitFullScreen() }
             model.harnessFocusToken += 1
         } else if let id = controller.focusedTileID {
             controller.focus(tileID: id, makeFirstResponder: true)
         }
-    }
-
-    /// Spec motion for Harness ⇄ Code: opacity 320 ms ease, scale 420 ms ease-out.
-    static let modeDuration = 0.42
-
-    /// Animates a view's layer between scales (about its centre) and opacities. Only
-    /// the presentation moves; `keep` holds the end state until the caller removes it.
-    private static func modeMotion(_ v: NSView, scale: (CGFloat, CGFloat)?, opacity: (Float, Float), keep: Bool = false) {
-        v.wantsLayer = true
-        guard let layer = v.layer else { return }
-        func scaled(_ k: CGFloat) -> CATransform3D {
-            let b = layer.bounds
-            let dx = b.width * (0.5 - layer.anchorPoint.x), dy = b.height * (0.5 - layer.anchorPoint.y)
-            var t = CATransform3DMakeTranslation(dx, dy, 0)
-            t = CATransform3DScale(t, k, k, 1)
-            return CATransform3DTranslate(t, -dx, -dy, 0)
-        }
-        if let scale {
-            let a = CABasicAnimation(keyPath: "transform")
-            a.fromValue = scaled(scale.0)
-            a.toValue = scaled(scale.1)
-            a.duration = modeDuration
-            a.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.8, 0.2, 1)
-            if keep { a.fillMode = .forwards; a.isRemovedOnCompletion = false }
-            layer.add(a, forKey: "pw.mode.transform")
-        }
-        let o = CABasicAnimation(keyPath: "opacity")
-        o.fromValue = opacity.0
-        o.toValue = opacity.1
-        o.duration = 0.32
-        o.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1)
-        if keep { o.fillMode = .forwards; o.isRemovedOnCompletion = false }
-        layer.add(o, forKey: "pw.mode.opacity")
     }
 
     private func setDevMode(_ on: Bool) {
@@ -412,11 +448,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     func windowDidBecomeKey(_ notification: Notification) {
         Windows.shared.becameKey(self)
+        guard model.settingsSection == nil, model.board.currentMode == .code else { return }
         if let id = controller.focusedTileID { controller.focus(tileID: id, makeFirstResponder: true) }
     }
 
     func windowDidMove(_ notification: Notification) { Windows.shared.saveSoon() }
-    func windowDidResize(_ notification: Notification) { Windows.shared.saveSoon() }
+    func windowDidResize(_ notification: Notification) {
+        resizeWorkspace()
+        Windows.shared.saveSoon()
+    }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         // The last window hides (agents keep running); other tabs and windows close.

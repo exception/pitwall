@@ -47,6 +47,8 @@ struct Tile: Codable, Identifiable, Equatable {
     var cwd: String?
     /// Command the session was started with (agent tiles: the agent CLI).
     var command: String?
+    /// What this tile launched, independently of the chat that delegated to it.
+    var agentKind: AgentKind?
     /// Daemon session id (terminal/agent/logs tiles).
     var sessionID: String?
     /// File path (note/code/image/diff tiles) or URL (browser).
@@ -136,6 +138,22 @@ struct Tile: Codable, Identifiable, Equatable {
         default:
             if let t = terminalTitle, !t.isEmpty { return t }
             return cwd.map { ($0 as NSString).lastPathComponent } ?? "Terminal"
+        }
+    }
+
+    /// Older boards only saved the launch command. Check its executable,
+    /// never the task text, which can name a different provider.
+    var agentProvider: AgentKind? {
+        if kind == .remote { return .claude }
+        guard kind == .agent else { return nil }
+        if let agentKind { return agentKind == .shell ? nil : agentKind }
+        if claudeSession != nil { return .claude }
+        guard let command else { return nil }
+        let executable = command.drop(while: \.isWhitespace).prefix(while: { !$0.isWhitespace })
+        switch executable.split(separator: "/").last {
+        case "claude": return .claude
+        case "codex": return .codex
+        default: return nil
         }
     }
 

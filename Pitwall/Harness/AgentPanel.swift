@@ -89,7 +89,7 @@ struct AgentPanel: View {
                         .onSubmit(saveName)
                         .onChange(of: name) { _, _ in saveName() }
                         .accessibilityLabel("Agent name")
-                    Text(a.local != nil ? "\(a.engine.label) · on this Mac" : a.engine.label)
+                    Text(a.local != nil ? "\(a.engine.label) on this Mac" : a.engine.label)
                         .font(.system(size: 11)).foregroundStyle(.tertiary).padding(.leading, 8)
                 }
             }
@@ -142,11 +142,11 @@ struct AgentPanel: View {
 
     private func runsOn(_ a: HarnessAgent) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            choice(selected: a.local == nil, title: a.engine == .claude ? "Anthropic's models" : "OpenAI's models",
+            choice(selected: a.local == nil, icon: .engine(a.engine), title: a.engine == .claude ? "Anthropic's models" : "OpenAI's models",
                    detail: a.engine == .claude ? "Fable, Opus, Sonnet, Haiku with your Claude login" : "The GPT models with your ChatGPT login") {
                 model.updateAgent(agentID) { $0.local = nil }
             }
-            choice(selected: a.local != nil, title: "A model on this Mac",
+            choice(selected: a.local != nil, icon: .ollama, title: "A model on this Mac",
                    detail: "Through Ollama. Private and free; slower, and small models struggle with tools.") {
                 if a.local == nil { model.updateAgent(agentID) { $0.local = LocalModel(model: "") } }
             }
@@ -182,7 +182,7 @@ struct AgentPanel: View {
                         .font(.system(size: 12)).foregroundStyle(selected ? Color(ns: Theme.blue) : .secondary)
                     Text(m.name).font(.system(size: 12, weight: selected ? .semibold : .regular)).lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 4)
-                    Text([m.parameterSize, m.context.map { "\($0 / 1024)k ctx" }].compactMap { $0 }.joined(separator: " · "))
+                    Text([m.parameterSize, m.context.map { "\($0 / 1024)k ctx" }].compactMap { $0 }.joined(separator: "   "))
                         .font(.system(size: 11)).foregroundStyle(.tertiary).fixedSize()
                 }
                 .contentShape(Rectangle())
@@ -212,7 +212,8 @@ struct AgentPanel: View {
         HStack(spacing: 6) {
             let current = engine.models.first { $0.id == a.model }
             PickerPill {
-                Text(current?.label ?? "Engine default")
+                ModelPickerLabel(engine: a.engine, name: current?.label ?? a.model ?? "Engine default",
+                                 effort: engine.efforts(for: a.model).first { $0.id == a.effort })
             } content: { close in
                 ModelPicker(engine: engine, model: a.model, effort: a.effort, resolved: nil, busy: false,
                             setModel: { m in model.updateAgent(agentID) { $0.model = m } },
@@ -241,13 +242,16 @@ struct AgentPanel: View {
         }
     }
 
-    private func choice(selected: Bool, title: String, detail: String, _ pick: @escaping () -> Void) -> some View {
+    private func choice(selected: Bool, icon: PickerIcon, title: String, detail: String, _ pick: @escaping () -> Void) -> some View {
         Button(action: pick) {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: selected ? "largecircle.fill.circle" : "circle")
                     .font(.system(size: 14)).foregroundStyle(selected ? Color(ns: Theme.blue) : .secondary).padding(.top, 1)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.system(size: 13, weight: .semibold))
+                    HStack(spacing: 5) {
+                        icon.image(size: 15)
+                        Text(title).font(.system(size: 13, weight: .semibold))
+                    }
                     Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)

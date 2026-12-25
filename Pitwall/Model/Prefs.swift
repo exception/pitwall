@@ -5,7 +5,7 @@ import Combine
 /// canvas react immediately when a setting changes.
 final class Prefs: ObservableObject {
     static let shared = Prefs()
-    private let d = UserDefaults.pitwall
+    private let d: UserDefaults
 
     private func bool(_ k: String, _ def: Bool) -> Bool { d.object(forKey: k) as? Bool ?? def }
     private func double(_ k: String, _ def: Double) -> Double { d.object(forKey: k) as? Double ?? def }
@@ -75,8 +75,8 @@ final class Prefs: ObservableObject {
     @Published var compatTerm: Bool { didSet { d.set(compatTerm, forKey: "compatTerm"); NotificationCenter.default.post(name: .pitwallTerminalConfig, object: nil) } }
     @Published var fontSize: Double { didSet { d.set(fontSize, forKey: "fontSize"); NotificationCenter.default.post(name: .pitwallTerminalConfig, object: nil) } }
 
-    private init() {
-        let d = UserDefaults.pitwall
+    init(defaults d: UserDefaults = .pitwall) {
+        self.d = d
         func b(_ k: String, _ v: Bool) -> Bool { d.object(forKey: k) as? Bool ?? v }
         appearance = d.string(forKey: "appearance") ?? "system"
         defaultAgent = d.string(forKey: "defaultAgent") ?? "claude"
