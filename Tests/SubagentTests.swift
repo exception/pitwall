@@ -237,4 +237,143 @@ final class SubagentTests: XCTestCase {
             XCTAssertNil(HeadlessAgent.detect(c), c)
         }
     }
+
+    private func tool(_ id: String, parent: String? = nil) -> ChatItem {
+        ChatItem(id: id, kind: .tool(ToolCall(name: "Bash", summary: id)), parent: parent)
+    }
+    private func ask(_ id: String, tool: String, _ answer: PermissionAsk.Answer? = nil) -> ChatItem {
+        ChatItem(id: id, kind: .ask(PermissionAsk(requestID: id, toolUseID: tool, tool: "Bash", summary: "", raw: [:], canAlways: false, answer: answer)))
+    }
+
+    func testStepsAndApprovalsFollowTheTranscript() {
+        let s = session(ClaudeEngine())
+        s.append(tool("a")); s.append(tool("b"))
+        s.append(tool("a1", parent: "a")); s.append(tool("b1", parent: "b")); s.append(tool("a2", parent: "a"))
+        XCTAssertEqual(s.children(of: "a").map(\.id), ["a1", "a2"])
+        XCTAssertNil(s.ask(forTool: "a1"))
+        XCTAssertFalse(s.needsAnswer(under: "a"))
+
+        s.append(ask("q1", tool: "a1"))
+        XCTAssertTrue(s.needsAnswer(under: "a"))
+        XCTAssertFalse(s.needsAnswer(under: "b"))
+        s.update("q1") { $0 = self.ask("q1", tool: "a1", .allow) }
+        XCTAssertFalse(s.needsAnswer(under: "a"))
+        s.append(ask("q2", tool: "a1"))
+        XCTAssertEqual(s.ask(forTool: "a1")?.requestID, "q2", "the latest approval wins")
+
+        // Replacing an item keeps its place; one that moves, moves in order.
+        s.append(tool("a1", parent: "a"))
+        XCTAssertEqual(s.children(of: "a").map(\.id), ["a1", "a2"])
+        s.append(tool("b1", parent: "a"))
+        XCTAssertEqual(s.children(of: "a").map(\.id), ["a1", "b1", "a2"])
+        XCTAssertEqual(s.children(of: "b"), [])
+    }
+
+    /// Pitwall hung for seconds per update in a chat like this one.
+    func testRowsStayCheapInALongChat() {
+        let s = session(ClaudeEngine())
+        for a in 0..<30 {
+            s.append(tool("s\(a)"))
+            for i in 0..<120 { s.append(tool("s\(a)-\(i)", parent: "s\(a)")) }
+        }
+        let start = Date()
+        for a in 0..<30 {
+            XCTAssertEqual(s.children(of: "s\(a)").count, 120)
+            XCTAssertFalse(s.needsAnswer(under: "s\(a)"))
+        }
+        // Walking the transcript per step took seconds here; this takes a few ms.
+        XCTAssertLessThan(Date().timeIntervalSince(start), 0.25)
+    }
+
+    func testStreamedTextShowsInBatchesAndNeverAfterItsMessage() {
+        let s = session(ClaudeEngine())
+        func delta(_ t: String) {
+            feed(s, "o", ["type": "stream_event", "event": ["type": "content_block_delta", "delta": ["type": "text_delta", "text": t]]])
+        }
+        var published = 0
+        let watch = s.$liveText.dropFirst().sink { _ in published += 1 }
+        defer { watch.cancel() }
+        delta("a")
+        XCTAssertEqual(s.liveText, "a", "the first words show right away")
+        for _ in 0..<200 { delta("b") }
+        let shown = expectation(description: "batch")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { shown.fulfill() }
+        wait(for: [shown], timeout: 3)
+        XCTAssertEqual(s.liveText, "a" + String(repeating: "b", count: 200), "nothing is lost")
+        XCTAssertLessThan(published, 20)
+
+        // The finished message replaces the live text; a late batch must not bring it back.
+        delta("c"); delta("d")
+        feed(s, "o", ["type": "assistant", "uuid": "m", "message": ["content": [["type": "text", "text": "done"]]]])
+        let settled = expectation(description: "settled")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { settled.fulfill() }
+        wait(for: [settled], timeout: 3)
+        XCTAssertEqual(s.liveText, "")
+    }
+
+    /// Shaped like the request Codex sent when Computer Use wanted Chrome.
+    private func elicit(_ s: HarnessSession, _ id: Int, properties: [String: Any] = [:]) {
+        feed(s, "o", ["method": "mcpServer/elicitation/request", "id": id, "params": [
+            "threadId": "main", "turnId": "t1", "serverName": "cua_repl", "mode": "form",
+            "_meta": ["connector_name": "Computer Use", "persist": ["session", "always"], "subtitle": "Risky.",
+                      "tool_params_display": [["display_name": "App", "name": "app", "value": "Google Chrome"]]],
+            "message": "Allow Computer Use to use \"Google Chrome\"?",
+            "requestedSchema": ["type": "object", "properties": properties]]])
+    }
+
+    func testAllowingComputerUseReachesCodex() throws {
+        let s = codexWithChild()
+        for (id, answer) in [(1, PermissionAsk.Answer.allow), (2, .allowAlways), (3, .deny)] {
+            elicit(s, id)
+            let ask = try XCTUnwrap(s.openAsks.first)
+            XCTAssertEqual(ask.tool, "Computer Use")
+            XCTAssertEqual(ask.detail, "Risky.")
+            XCTAssertTrue(ask.canAlways)
+            sent = []
+            s.answer(ask.requestID, answer)
+            let reply = try XCTUnwrap(sent.first)
+            XCTAssertNil(reply["error"])
+            XCTAssertEqual(reply["id"] as? Int, id)
+            let result = try XCTUnwrap(reply["result"] as? [String: Any])
+            XCTAssertEqual(result["action"] as? String, answer == .deny ? "decline" : "accept")
+            XCTAssertEqual((result["_meta"] as? [String: Any])?["persist"] as? String, answer == .allowAlways ? "session" : nil)
+            feed(s, "i", reply)
+            XCTAssertTrue(s.openAsks.isEmpty)
+            guard case .ask(let done)? = s.item("ask-\(id)")?.kind else { return XCTFail("no ask") }
+            XCTAssertEqual(done.answer, answer)
+        }
+    }
+
+    func testRequestsPitwallCantAnswerAreDeclinedNotOffered() {
+        let s = codexWithChild()
+        s.handle(.attached(alive: true, created: false, pid: 1, replayLines: 0))
+        s.handle(.caughtUp)
+        sent = []
+        elicit(s, 7, properties: ["email": ["type": "string"]])
+        XCTAssertTrue(s.openAsks.isEmpty)
+        XCTAssertEqual((sent.first?["result"] as? [String: Any])?["action"] as? String, "decline")
+        guard case .notice(let t, true)? = s.item("no-7")?.kind else { return XCTFail("the user is told") }
+        XCTAssertTrue(t.contains("Google Chrome"))
+    }
+
+    func testBrowserDirectivesAreNotShownRaw() {
+        let s = codexWithChild()
+        let raw = "::browser-complete{title=\"Checked Google report access\"}"
+        note(s, "item/started", "main", ["item": ["type": "agentMessage", "id": "m"]])
+        for c in raw { note(s, "item/agentMessage/delta", "main", ["delta": String(c)]) }
+        XCTAssertEqual(s.liveText, "")
+        note(s, "item/completed", "main", ["item": ["type": "agentMessage", "id": "m", "text": raw]])
+        XCTAssertNil(s.item("m"))
+        XCTAssertEqual(s.item("m-d0")?.kind, .notice("Checked Google report access", isError: false))
+
+        XCTAssertEqual(CodexEngine.splitDirectives("Done.\n" + raw).text, "Done.")
+        let css = "Use `::before{content:''}` here"
+        XCTAssertEqual(CodexEngine.splitDirectives(css).text, css)
+        note(s, "item/started", "main", ["item": ["type": "agentMessage", "id": "n"]])
+        note(s, "item/agentMessage/delta", "main", ["delta": "::before is CSS"])
+        let shown = expectation(description: "batch")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { shown.fulfill() }
+        wait(for: [shown], timeout: 3)
+        XCTAssertEqual(s.liveText, "::before is CSS")
+    }
 }

@@ -242,11 +242,21 @@ final class CodexEngine: ChatEngine {
         }
     }
 
+    /// The start of a message that may turn out to be a directive.
+    private var heldBack = ""
+
     private func streamed(_ d: String, thinking: Bool, _ s: HarnessSession) {
         if s.liveThinking != thinking { s.liveThinking = thinking; s.liveText = "" }
-        s.liveText += d
         streamedChars += d.count
-        s.turnTokens = max(s.turnTokens, totalOutput - outputAtTurnStart + streamedChars / 4)
+        // Don't flash a directive while it streams in.
+        var show: String? = d
+        if !thinking, !heldBack.isEmpty || (s.liveText.isEmpty && d.hasPrefix(":")) {
+            heldBack += d
+            let mark = "::browser-complete{"
+            if mark.hasPrefix(heldBack) || heldBack.hasPrefix(mark) && !heldBack.contains("\n") { show = nil }
+            else { show = Self.splitDirectives(heldBack).text; heldBack = "" }
+        }
+        s.stream(show, tokens: totalOutput - outputAtTurnStart + streamedChars / 4)
         if s.state != .waiting { s.setState(.working) }
     }
 
@@ -307,7 +317,7 @@ final class CodexEngine: ChatEngine {
         if subagentItem(item, s) { return }
         switch item["type"] as? String {
         case "agentMessage":
-            s.liveThinking = false; s.liveText = ""; streamedChars = 0
+            s.liveThinking = false; s.liveText = ""; streamedChars = 0; heldBack = ""
         case "reasoning":
             s.liveThinking = true; s.liveText = ""
         default:
@@ -323,9 +333,9 @@ final class CodexEngine: ChatEngine {
         case "userMessage":
             break // Shown from what we sent.
         case "agentMessage":
-            let text = item["text"] as? String ?? ""
-            if !text.isEmpty { s.append(ChatItem(id: id, kind: .assistant(text))) }
+            appendMessage(item["text"] as? String ?? "", id: id, s)
             s.liveText = ""
+            heldBack = ""
         case "reasoning":
             let summary = (item["summary"] as? [Any] ?? []).compactMap { $0 as? String ?? ($0 as? [String: Any])?["text"] as? String }
             if !summary.isEmpty { s.append(ChatItem(id: id, kind: .thinking(summary.joined(separator: "\n\n")))) }
@@ -450,7 +460,7 @@ final class CodexEngine: ChatEngine {
         case "item/completed":
             guard let item = p["item"] as? [String: Any], let id = item["id"] as? String, !subagentItem(item, s) else { return }
             if item["type"] as? String == "agentMessage" {
-                if let text = item["text"] as? String, !text.isEmpty { s.append(ChatItem(id: id, kind: .assistant(text), parent: parent)) }
+                appendMessage(item["text"] as? String ?? "", id: id, parent: parent, s)
             } else if let call = Self.finishedCall(item, was: s.item(id)) {
                 s.append(ChatItem(id: id, kind: .tool(call), parent: parent))
             }
@@ -598,11 +608,70 @@ final class CodexEngine: ChatEngine {
             }.joined(separator: "\n\n")
             s.append(ChatItem(id: "q-" + key, kind: .assistant(text)))
             s.setState(.waiting)
+        case "mcpServer/elicitation/request" where Self.isApproval(p):
+            // A tool server asking for a yes or no (Computer Use wanting an app).
+            let meta = p["_meta"] as? [String: Any] ?? [:]
+            let message = p["message"] as? String ?? "Wants your approval"
+            var detail = (meta["tool_params_display"] as? [[String: Any]] ?? []).compactMap { d -> String? in
+                guard let v = d["value"].map({ "\($0)" }), !message.contains(v) else { return nil }
+                return "\(d["display_name"] as? String ?? d["name"] as? String ?? ""): \(v)"
+            }
+            if let risk = meta["subtitle"] as? String { detail.append(risk) }
+            ask(ChatItem(id: "ask-" + key, kind: .ask(PermissionAsk(requestID: key, toolUseID: nil,
+                                                                    tool: meta["connector_name"] as? String ?? p["serverName"] as? String ?? "Codex",
+                                                                    summary: message, detail: detail.isEmpty ? nil : detail.joined(separator: "\n"),
+                                                                    raw: raw, canAlways: Self.persistence(meta) != nil))), s)
         default:
-            // Something Pitwall doesn't know: the user can only say no, which unblocks the turn.
+            // Something Pitwall can't answer. Offering Allow would be a lie: say
+            // no right away, which unblocks the turn, and tell the user.
+            if s.loaded {
+                let what = p["message"] as? String ?? method
+                s.append(ChatItem(id: "no-" + key, kind: .notice("Codex asked for something Pitwall can't answer yet, so it was declined: \(what)", isError: true)))
+                s.deliver([refusal(method, id: id)])
+                return
+            }
+            // Still reading the log back: it may have been answered already.
             ask(ChatItem(id: "ask-" + key, kind: .ask(PermissionAsk(requestID: key, toolUseID: nil, tool: "Codex",
                                                                     summary: method, detail: "Pitwall can't answer this request yet; deny it to let Codex continue.",
                                                                     raw: raw, canAlways: false))), s)
+        }
+    }
+
+    /// An elicitation that only wants a yes or no: a form without fields.
+    static func isApproval(_ p: [String: Any]) -> Bool {
+        guard p["mode"] as? String == "form", let schema = p["requestedSchema"] as? [String: Any] else { return false }
+        return (schema["properties"] as? [String: Any] ?? [:]).isEmpty && (schema["required"] as? [Any] ?? []).isEmpty
+    }
+
+    /// How long "Always allow" lasts, where offered: the session, as with
+    /// Codex's other approvals, else for good.
+    static func persistence(_ meta: [String: Any]) -> String? {
+        let offered = meta["persist"] as? [String] ?? (meta["persist"] as? String).map { [$0] } ?? []
+        return offered.contains("session") ? "session" : offered.contains("always") ? "always" : nil
+    }
+
+    private func refusal(_ method: String, id: Any) -> Data {
+        method == "mcpServer/elicitation/request" ? line(["id": id, "result": ["action": "decline"]])
+            : line(["id": id, "error": ["code": -32601, "message": "Pitwall can't answer \(method)."]])
+    }
+
+    private static let directive = try! NSRegularExpression(pattern: #"^[ \t]*::browser-complete\{(?:title="((?:[^"\\]|\\.)*)")?[^\n]*\}[ \t]*$"#, options: .anchorsMatchLines)
+
+    /// Codex writes `::browser-complete{title="…"}` for its own app to draw.
+    /// Takes those lines out of a message and returns their titles.
+    static func splitDirectives(_ text: String) -> (text: String, titles: [String]) {
+        let all = NSRange(text.startIndex..., in: text)
+        let hits = directive.matches(in: text, range: all)
+        guard !hits.isEmpty else { return (text, []) }
+        let titles = hits.compactMap { Range($0.range(at: 1), in: text).map { text[$0].replacingOccurrences(of: "\\\"", with: "\"") } }
+        return (directive.stringByReplacingMatches(in: text, range: all, withTemplate: "").trimmingCharacters(in: .whitespacesAndNewlines), titles)
+    }
+
+    private func appendMessage(_ text: String, id: String, parent: String? = nil, _ s: HarnessSession) {
+        let (words, titles) = Self.splitDirectives(text)
+        if !words.isEmpty { s.append(ChatItem(id: id, kind: .assistant(words), parent: parent)) }
+        for (n, t) in titles.enumerated() where !t.isEmpty {
+            s.append(ChatItem(id: "\(id)-d\(n)", kind: .notice(t, isError: false), parent: parent))
         }
     }
 
@@ -678,6 +747,8 @@ final class CodexEngine: ChatEngine {
             answer = d == "accept" ? .allow : d == "acceptForSession" ? .allowAlways : .deny
         } else if decision is [String: Any] {
             answer = .allowAlways
+        } else if let action = result?["action"] as? String {
+            answer = action != "accept" ? .deny : (result?["_meta"] as? [String: Any])?["persist"] != nil ? .allowAlways : .allow
         } else if let perms = result?["permissions"] as? [String: Any] {
             answer = perms.isEmpty ? .deny : (result?["scope"] as? String == "session" ? .allowAlways : .allow)
         } else {
@@ -781,10 +852,20 @@ final class CodexEngine: ChatEngine {
             // Skipped: no answers, so Codex carries on without them.
             return [line(["id": idObj, "result": ["answers": [String: Any]()]])]
         }
+        if method == "mcpServer/elicitation/request" {
+            guard case .object(let p)? = ask.raw["params"], let data = try? JSONEncoder().encode(p),
+                  let params = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  Self.isApproval(params), answer == .allow || answer == .allowAlways else { return [refusal(method, id: idObj)] }
+            var result: [String: Any] = ["action": "accept", "content": [String: Any]()]
+            if answer == .allowAlways, let scope = Self.persistence(params["_meta"] as? [String: Any] ?? [:]) {
+                result["_meta"] = ["persist": scope]
+            }
+            return [line(["id": idObj, "result": result])]
+        }
         let known = ["item/commandExecution/requestApproval", "execCommandApproval", "item/fileChange/requestApproval",
                      "applyPatchApproval", "item/permissions/requestApproval"]
         if !known.contains(method) {
-            return [line(["id": idObj, "error": ["code": -32601, "message": "Pitwall can't answer \(method)."]])]
+            return [refusal(method, id: idObj)]
         }
         let result: [String: Any]
         if method == "item/permissions/requestApproval" {

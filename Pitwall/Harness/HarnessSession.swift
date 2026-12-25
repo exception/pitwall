@@ -221,7 +221,7 @@ final class HarnessSession: ObservableObject, Identifiable {
     let boardID: String
     @Published private(set) var items: [ChatItem] = []
     /// Text (or thinking) still streaming in, shown after the items.
-    @Published var liveText = ""
+    @Published var liveText = "" { didSet { if liveText.isEmpty { pendingText = "" } } }
     /// Messages waiting for the turn to end (engines that take one turn at a time).
     @Published var queued: [String] = []
     /// Files picked for the next message, kept while you look at another chat.
@@ -236,7 +236,7 @@ final class HarnessSession: ObservableObject, Identifiable {
     /// When the current turn began, and output tokens so far in it.
     @Published var turnStartedAt: Date?
     private(set) var turnEffort: String?
-    @Published var turnTokens = 0
+    @Published var turnTokens = 0 { didSet { pendingTokens = 0 } }
     /// `!` commands run from the composer whose output hasn't gone to the agent yet.
     @Published private(set) var shellRuns: [ShellRun] = []
 
@@ -254,6 +254,11 @@ final class HarnessSession: ObservableObject, Identifiable {
     /// The engine should be started once the current connection settles.
     private var wantsStart = false
     private var index: [String: Int] = [:]
+    /// Where each subagent's steps sit, and the latest approval for each tool
+    /// call. Every row asks for these on every update (each streamed token),
+    /// so finding them can't mean walking the transcript.
+    private var childrenAt: [String: [Int]] = [:]
+    private var askAt: [String: Int] = [:]
     /// Where an item sits in the chat.
     func position(of id: String) -> Int? { index[id] }
 
@@ -679,6 +684,36 @@ final class HarnessSession: ObservableObject, Identifiable {
 
     // MARK: Used by engines
 
+    private var pendingText = ""
+    private var pendingTokens = 0
+    private var streamedAt = Date.distantPast
+    private var streamQueued = false
+    static let streamInterval: TimeInterval = 0.1
+
+    /// Streamed text (nil: only the token estimate moved). The whole chat
+    /// updates each time this publishes, which in a long chat takes longer
+    /// than the gap between tokens, so what arrives close together shows together.
+    func stream(_ text: String?, tokens: Int) {
+        pendingText += text ?? ""
+        pendingTokens = max(pendingTokens, tokens)
+        guard !streamQueued else { return }
+        let wait = Self.streamInterval - Date().timeIntervalSince(streamedAt)
+        if wait <= 0 { showStreamed(); return }
+        streamQueued = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + min(wait, Self.streamInterval)) { [weak self] in
+            self?.streamQueued = false
+            self?.showStreamed()
+        }
+    }
+
+    private func showStreamed() {
+        let text = pendingText, tokens = pendingTokens
+        pendingText = ""
+        streamedAt = Date()
+        if !text.isEmpty { liveText += text }
+        if tokens > turnTokens { turnTokens = tokens }
+    }
+
     @Published private(set) var connectors: [ConnectorUse] = []
     @Published var revealTool: String?
     private var activeCalls: [String: ConnectorUse] = [:]
@@ -731,9 +766,16 @@ final class HarnessSession: ObservableObject, Identifiable {
         if case .user(let text) = item.kind, text.contains("; report ") { acknowledgeReports(in: text) }
         if workflow.live, index[item.id].map(runningTool(at:)) ?? true { workflow.received(item.kind) }
         track(item)
-        if let i = index[item.id] { items[i] = item; noteSubagents(items[i], at: i); return }
+        if let i = index[item.id] {
+            let parent = items[i].parent
+            items[i] = item
+            noteLinks(at: i, was: parent)
+            noteSubagents(items[i], at: i)
+            return
+        }
         index[item.id] = items.count
         items.append(item)
+        noteLinks(at: items.count - 1, was: nil)
         noteSubagents(item, at: items.count - 1)
         // A message passed on to a subagent shows among its steps too.
         if case .user(let text) = item.kind, item.parent == nil,
@@ -746,10 +788,26 @@ final class HarnessSession: ObservableObject, Identifiable {
     func update(_ id: String, _ change: (inout ChatItem) -> Void) {
         guard let i = index[id] else { return }
         let running = workflow.live && runningTool(at: i)
+        let parent = items[i].parent
         change(&items[i])
+        noteLinks(at: i, was: parent)
         if running { workflow.received(items[i].kind) }
         track(items[i])
         noteSubagents(items[i], at: i)
+    }
+
+    /// Keeps `childrenAt` and `askAt` right after the item at `i` is added or changed.
+    private func noteLinks(at i: Int, was old: String?) {
+        let item = items[i]
+        if item.parent != old {
+            if let old { childrenAt[old]?.removeAll { $0 == i } }
+            if let p = item.parent {
+                var at = childrenAt[p] ?? []
+                at.insert(i, at: at.lastIndex { $0 < i }.map { $0 + 1 } ?? 0)
+                childrenAt[p] = at
+            }
+        }
+        if case .ask(let a) = item.kind, let t = a.toolUseID { askAt[t] = max(askAt[t] ?? i, i) }
     }
 
     // MARK: Subagents for the sidebar
@@ -804,7 +862,12 @@ final class HarnessSession: ObservableObject, Identifiable {
     func item(_ id: String) -> ChatItem? { index[id].map { items[$0] } }
 
     /// A subagent's own steps, in order.
-    func children(of id: String) -> [ChatItem] { items.filter { $0.parent == id } }
+    func children(of id: String) -> [ChatItem] { childrenAt[id]?.map { items[$0] } ?? [] }
+
+    /// Whether one of a subagent's steps is waiting for the user's OK.
+    func needsAnswer(under id: String) -> Bool {
+        childrenAt[id]?.contains { i in ask(forTool: items[i].id).map { $0.answer == nil } ?? false } ?? false
+    }
 
     /// The engine started or stopped: nothing the old process ran is still
     /// going, and those tasks never report back.
@@ -833,10 +896,8 @@ final class HarnessSession: ObservableObject, Identifiable {
 
     /// The approval attached to a tool call, if there is one.
     func ask(forTool id: String) -> PermissionAsk? {
-        for i in items.reversed() {
-            if case .ask(let a) = i.kind, a.toolUseID == id { return a }
-        }
-        return nil
+        guard let i = askAt[id], case .ask(let a) = items[i].kind, a.toolUseID == id else { return nil }
+        return a
     }
 
     /// Whether an approval shows inside its tool row rather than on its own.

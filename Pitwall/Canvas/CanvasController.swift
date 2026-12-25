@@ -1859,7 +1859,9 @@ final class CanvasController: NSObject {
         let pollStart = CACurrentMediaTime()
         defer { DevStats.pollMillis = (CACurrentMediaTime() - pollStart) * 1000 }
         pollRuns()
-        let listed = Sessions.listResult()
+        // This waits on the main thread: a stalled daemon must not freeze the
+        // app. No answer in time counts as "didn't hear back".
+        let listed = Sessions.listResult(timeout: 1)
         let infos = listed ?? []
         DevStats.daemonSessions = infos.count
         var byID: [String: SessionInfo] = [:]

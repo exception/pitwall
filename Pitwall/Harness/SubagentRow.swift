@@ -10,12 +10,13 @@ struct SubagentRow: View {
     @State private var open = false
 
     private var sub: Subagent { call.sub ?? Subagent(kind: "agent", description: call.summary) }
-    private var steps: [ChatItem] { session.children(of: id) }
-    private var needsYou: Bool { steps.contains { session.ask(forTool: $0.id).map { $0.answer == nil } ?? false } }
     private var running: Bool { sub.status == .running }
 
     var body: some View {
-        let steps = steps
+        // Once per update: a chat can hold hundreds of these, and all of them
+        // update with every streamed token.
+        let steps = session.children(of: id)
+        let needsYou = session.needsAnswer(under: id)
         let expanded = open || needsYou
         VStack(alignment: .leading, spacing: 0) {
             Button {
@@ -34,7 +35,7 @@ struct SubagentRow: View {
                                 .background(Capsule().fill(Color.primary.opacity(0.07)))
                                 .foregroundStyle(.secondary)
                         }
-                        status(steps)
+                        status(steps, needsYou: needsYou)
                     }
                     Spacer(minLength: 8)
                     trailing
@@ -83,7 +84,7 @@ struct SubagentRow: View {
         }
     }
 
-    @ViewBuilder private func status(_ steps: [ChatItem]) -> some View {
+    @ViewBuilder private func status(_ steps: [ChatItem], needsYou: Bool) -> some View {
         if needsYou {
             Text("A step needs your OK").font(.system(size: 12, weight: .medium)).foregroundStyle(Color(ns: Theme.amberText))
         } else if running {

@@ -229,10 +229,9 @@ final class ClaudeEngine: ChatEngine {
                 let d = ev["delta"] as? [String: Any]
                 let t = d?["text"] as? String ?? d?["thinking"] as? String ?? (d?["partial_json"] as? String)
                 if let t {
-                    if d?["partial_json"] == nil { s.liveText += t }
                     // Usage only comes at the end of a call; ~4 characters a token until then.
                     streamedChars += t.count
-                    s.turnTokens = max(s.turnTokens, tokenBase + streamedChars / 4)
+                    s.stream(d?["partial_json"] == nil ? t : nil, tokens: tokenBase + streamedChars / 4)
                 }
             default: break
             }
