@@ -347,6 +347,7 @@ final class HarnessSession: ObservableObject, Identifiable {
 
     private func connectionFailed(_ message: String) {
         loaded = true
+        finishReplay()
         connecting = false
         link = nil
         lastError = message
@@ -359,9 +360,10 @@ final class HarnessSession: ObservableObject, Identifiable {
         }
     }
 
-    private func handle(_ e: ChatLink.Event) {
+    func handle(_ e: ChatLink.Event) {
         switch e {
         case .attached(let alive, let created, let pid, let count):
+            replaying = true
             if !loaded, let count, count > 0 {
                 replayTotal = lines + count
                 replayProgress = Double(lines) / Double(replayTotal)
@@ -381,6 +383,7 @@ final class HarnessSession: ObservableObject, Identifiable {
                 persistState(state, review: false)
             }
             loaded = true
+            finishReplay()
             replayProgress = nil
             deliverReports()
         case .line(let tag, let json):
@@ -763,6 +766,15 @@ final class HarnessSession: ObservableObject, Identifiable {
     private var subagentCalls: [String] = []
     /// Where the latest message from the user sits.
     private var lastUserAt = -1
+    /// The log is being replayed: agents that finished long ago would flash by
+    /// as running, so the sidebar's list waits for the end of it.
+    private var replaying = false
+
+    private func finishReplay() {
+        guard replaying else { return }
+        replaying = false
+        refreshSidebarSubagents()
+    }
 
     private func noteSubagents(_ item: ChatItem, at i: Int) {
         switch item.kind {
@@ -775,6 +787,10 @@ final class HarnessSession: ObservableObject, Identifiable {
         default:
             return
         }
+        if !replaying { refreshSidebarSubagents() }
+    }
+
+    private func refreshSidebarSubagents() {
         let now: [SubagentEntry] = subagentCalls.compactMap { id in
             guard let i = index[id], case .tool(let t) = items[i].kind, let sub = t.sub else { return nil }
             let show = sub.shell ? sub.status == .running : i > lastUserAt || sub.status == .running

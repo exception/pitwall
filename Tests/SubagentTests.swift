@@ -195,6 +195,35 @@ final class SubagentTests: XCTestCase {
 
     // MARK: Headless agents
 
+    /// Reopening Pitwall replays each chat's log: agents that finished long ago
+    /// must not pass through the sidebar, and one still running shows at the end.
+    func testReplayedSubagentsDontFlashInTheSidebar() {
+        let s = session(ClaudeEngine())
+        func line(_ tag: Character, _ o: [String: Any]) {
+            s.handle(.line(tag: tag, json: o))
+            XCTAssertTrue(s.sidebarSubagents.isEmpty, "nothing shows while history loads")
+        }
+        func start(_ id: String) {
+            line("i", ["type": "user", "message": ["role": "user", "content": "go \(id)"]])
+            line("o", ["type": "assistant", "message": ["content": [["type": "tool_use", "id": id, "name": "Agent",
+                                                                     "input": ["description": id, "prompt": "Look"]]]]])
+            line("o", ["type": "system", "subtype": "task_started", "task_id": "t-\(id)", "tool_use_id": id,
+                       "description": id, "task_type": "local_agent"])
+        }
+        s.handle(.attached(alive: true, created: false, pid: 1, replayLines: 7))
+        start("old")
+        line("o", ["type": "system", "subtype": "task_notification", "task_id": "t-old", "tool_use_id": "old", "status": "completed"])
+        start("current")
+        s.handle(.caughtUp)
+        XCTAssertEqual(s.sidebarSubagents.map(\.id), ["current"])
+
+        s.handle(.line(tag: "o", json: ["type": "assistant", "message": ["content": [
+            ["type": "tool_use", "id": "live", "name": "Agent", "input": ["description": "live", "prompt": "Look"]]]]]))
+        s.handle(.line(tag: "o", json: ["type": "system", "subtype": "task_started", "task_id": "t-live", "tool_use_id": "live",
+                                        "description": "live", "task_type": "local_agent"]))
+        XCTAssertEqual(s.sidebarSubagents.map(\.id), ["current", "live"], "new ones show right away")
+    }
+
     func testHeadlessAgentsAreSpotted() {
         for c in ["codex exec 'do it'",
                   "cat > /tmp/d.md <<'EOF'\nBuild it; don't stop.\nEOF\ncd ~/x && codex exec -C . -s workspace-write \"$(cat /tmp/d.md)\" > /tmp/d.log 2>&1",
