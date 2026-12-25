@@ -78,7 +78,9 @@ final class LoadoutTests: XCTestCase {
         session.editLoadout(.session, restart: false) { $0.budgetUSD = 5; $0.fallbackModel = "sonnet" }
         let argv = ClaudeEngine.loadoutFlags(session, skills: skills, integrations: integrations)
         let settings = try XCTUnwrap(argv.firstIndex(of: "--settings").map { argv[$0 + 1] })
-        XCTAssertEqual(settings, #"{"skillOverrides":{"spec":"off"}}"#)
+        let set = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(settings.utf8)) as? [String: Any])
+        XCTAssertEqual(set["skillOverrides"] as? [String: String], ["spec": "off"])
+        XCTAssertTrue(settings.contains(" guard\""), "headless agents are turned away")
         XCTAssertTrue(argv.contains("--strict-mcp-config"))
         let file = try XCTUnwrap(argv.firstIndex(of: "--mcp-config").map { argv[$0 + 1] })
         let servers = try XCTUnwrap((try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: file))) as? [String: Any])?["mcpServers"] as? [String: Any])

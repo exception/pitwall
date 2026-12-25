@@ -182,6 +182,8 @@ final class AppModel: ObservableObject {
     @Published var loadoutOpen = UserDefaults.standard.object(forKey: "loadoutOpen") as? Bool ?? true {
         didSet { UserDefaults.standard.set(loadoutOpen, forKey: "loadoutOpen") }
     }
+    /// The subagent or background command open in place of its chat.
+    @Published var openSubagent: SubagentRef?
     @Published var searchOpen = false
     let search = SearchModel()
     @Published var inboxSelection: String?

@@ -188,6 +188,19 @@ func runHook(_ args: [String]) -> Int32 {
     return 0
 }
 
+/// PreToolUse hook of harness chats: turns away agents started from the shell,
+/// which nobody could watch or answer. Must never fail the agent.
+func runGuard() -> Int32 {
+    alarm(4)
+    guard let o = try? JSONSerialization.jsonObject(with: FileHandle.standardInput.readDataToEndOfFile()) as? [String: Any],
+          let command = (o["tool_input"] as? [String: Any])?["command"] as? String,
+          let agent = HeadlessAgent.detect(command) else { return 0 }
+    let out: [String: Any] = ["hookSpecificOutput": ["hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                                     "permissionDecisionReason": HeadlessAgent.advice(agent)]]
+    if let d = try? JSONSerialization.data(withJSONObject: out) { print(String(decoding: d, as: UTF8.self)) }
+    return 0
+}
+
 /// Claude Code statusLine command: report usage to Pitwall, then show the
 /// user's own status line (if they have one) so Pitwall doesn't replace it.
 func runStatusLine() -> Int32 {
@@ -252,6 +265,8 @@ case "pty-exec":
     exit(PtyExec.run(rest))
 case "hook":
     exit(runHook(rest))
+case "guard":
+    exit(runGuard())
 case "statusline":
     exit(runStatusLine())
 case "tile":

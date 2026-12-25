@@ -32,7 +32,7 @@ struct Subagent: Equatable {
     var tokens: Int?
     var startedAt = Date()
     var endedAt: Date?
-    /// The engine's id for it (Claude's stop_task takes it).
+    /// The engine's id for it (Claude's stop_task takes it; Codex's path, "/root/name").
     var taskID: String?
     /// A background shell command (Claude's run_in_background Bash), not an
     /// agent: it doesn't keep the chat working after the turn ends.
@@ -40,6 +40,10 @@ struct Subagent: Equatable {
     /// Started in the background (run_in_background): it outlives its call
     /// and the turn. A foreground command is just a slow tool call.
     var background = false
+    /// Where a background command's output goes, to read it live.
+    var outputFile: String?
+    /// The Codex thread it runs in.
+    var threadID: String?
 }
 
 struct ToolCall: Equatable {
@@ -58,6 +62,8 @@ struct ToolCall: Equatable {
     var sub: Subagent?
     /// What an edit changed, file by file.
     var diffs: [FileDiff]?
+    /// The task a subagent was given, in full.
+    var prompt: String?
 
     func imageURL(cwd: String?) -> URL? {
         guard status == .done, name == "Read", let readPath, !readPath.isEmpty,
@@ -160,6 +166,8 @@ protocol ChatEngine: AnyObject {
     func steer(_ text: String, session s: HarnessSession) -> [Data]?
     /// Answers a question ask: picks by question id.
     func answerQuestions(_ ask: PermissionAsk, _ answers: [String: [String]], session s: HarnessSession) -> [Data]
+    /// Stops one subagent or background command, leaving the turn alone.
+    func stop(_ sub: Subagent, session s: HarnessSession) -> [Data]
     var models: [ModelOption] { get }
     /// Efforts for models that don't list their own.
     var efforts: [EngineOption] { get }
@@ -659,6 +667,12 @@ final class HarnessSession: ObservableObject, Identifiable {
         index[item.id] = items.count
         items.append(item)
         noteSubagents(item, at: items.count - 1)
+        // A message passed on to a subagent shows among its steps too.
+        if case .user(let text) = item.kind, item.parent == nil,
+           let id = subagentCalls.last(where: { subagent($0).map { text.hasPrefix(Self.relayHeader($0.sub)) } ?? false }),
+           let sub = subagent(id)?.sub {
+            append(ChatItem(id: item.id + "-relay", kind: .user(String(text.dropFirst(Self.relayHeader(sub).count))), parent: id))
+        }
     }
 
     func update(_ id: String, _ change: (inout ChatItem) -> Void) {

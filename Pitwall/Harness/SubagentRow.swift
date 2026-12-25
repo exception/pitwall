@@ -17,7 +17,11 @@ struct SubagentRow: View {
         let steps = steps
         let expanded = open || needsYou
         VStack(alignment: .leading, spacing: 0) {
-            Button { withAnimation(Motion.when(Motion.ease(0.26))) { open.toggle() } } label: {
+            Button {
+                // Nothing to unfold (a command, or no steps yet): open it instead.
+                if steps.isEmpty { AppModel.current?.showSubagent(id, in: session.id) }
+                else { withAnimation(Motion.when(Motion.ease(0.26))) { open.toggle() } }
+            } label: {
                 HStack(alignment: .top, spacing: 10) {
                     glyph.padding(.top, 1)
                     VStack(alignment: .leading, spacing: 3) {
@@ -33,15 +37,22 @@ struct SubagentRow: View {
                     }
                     Spacer(minLength: 8)
                     trailing
-                    Chevron(open: expanded).foregroundStyle(.tertiary).padding(.top, 4)
+                    if steps.isEmpty {
+                        Image(systemName: "arrow.up.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(.tertiary).padding(.top, 4)
+                    } else {
+                        Chevron(open: expanded).foregroundStyle(.tertiary).padding(.top, 4)
+                    }
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .contextMenu { Button("Open") { AppModel.current?.showSubagent(id, in: session.id) } }
             .accessibilityLabel("\(sub.shell ? "Background command" : "Subagent"): \(sub.description). \(statusWords)")
             if expanded && !steps.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(steps) { step in stepView(step) }
+                    Button("Open") { AppModel.current?.showSubagent(id, in: session.id) }.buttonStyle(.action(.secondary))
+                        .help("Everything it did, with a message box")
                 }
                 .padding(.leading, 12)
                 .overlay(alignment: .leading) {

@@ -483,6 +483,17 @@ final class ControlServer {
                 }
                 if !msg.isEmpty { s.send(msg) }
                 return ok(.string(s.id))
+            case "subagent":
+                // Tests: "open" the open chat's latest subagent or background command,
+                // "say <text>" to it, "stop" it, or "close" its pane.
+                guard let s = model.selectedSession,
+                      let id = s.items.last(where: { i in s.subagent(i.id).map { !$0.sub.shell || $0.sub.background } ?? false })?.id
+                else { return fail("no subagent") }
+                if text.hasPrefix("say ") { s.messageSubagent(id, String(text.dropFirst(4))) }
+                else if text == "stop" { s.stopSubagent(id) }
+                else if text == "close" { model.closeSubagent() }
+                else { model.showSubagent(id, in: s.id) }
+                return ok(.string(id))
             case "answer":
                 // Tests: answer the open chat's first pending approval: allow|always|deny.
                 guard let s = model.selectedSession,

@@ -182,6 +182,7 @@ extension AppModel {
     }
 
     func selectSession(_ id: String) {
+        openSubagent = nil
         store.update(boardID) { b in
             b.harness?.selectedSessionID = id
             // Opening a finished chat is seeing it.
@@ -240,7 +241,11 @@ struct HarnessView: View {
     var body: some View {
         HStack(spacing: 0) {
             if let s = model.selectedSession {
-                ChatPane(model: model, session: s).id(s.id)
+                if let sub = model.openSubagent, sub.chat == s.id {
+                    SubagentPane(model: model, session: s, id: sub.id).id(sub.id)
+                } else {
+                    ChatPane(model: model, session: s).id(s.id)
+                }
                 if model.loadoutOpen && model.panel != .insights {
                     Divider().opacity(0.6)
                     LoadoutPanel(model: model, session: s).id(s.id)
@@ -581,7 +586,7 @@ struct HarnessSidebar: View {
         let kids = started[r.id] ?? []
         let children = nested[r.id] ?? []
         let subs = chats.existing(r.id)?.sidebarSubagents ?? []
-        row(r, agent: agent, selected: model.harness.selectedSessionID == r.id, avatar: avatar,
+        row(r, agent: agent, selected: model.harness.selectedSessionID == r.id && model.openSubagent == nil, avatar: avatar,
             children: kids.count + children.count + subs.count, folded: collapsed.contains(r.id), lastChild: lastChild)
         if !collapsed.contains(r.id) {
             ForEach(Array(subs.enumerated()), id: \.element.id) { i, e in
@@ -599,7 +604,7 @@ struct HarnessSidebar: View {
     }
 
     /// A subagent the chat's agent started (Claude's Agent tool), nested under
-    /// the chat. Clicking it opens the chat at its card.
+    /// the chat. Clicking it opens it: its steps or output, Stop, and a message box.
     private func subagentRow(_ e: HarnessSession.SubagentEntry, chat: String, agent: HarnessAgent?, last: Bool) -> some View {
         let s = e.sub
         let provider = s.sidebarProvider(for: agent)
@@ -617,8 +622,7 @@ struct HarnessSidebar: View {
         case .stopped: "Stopped"
         }
         return Button {
-            model.selectSession(chat)
-            chats.existing(chat)?.revealTool = e.id
+            model.showSubagent(e.id, in: chat)
         } label: {
             HStack(spacing: 6) {
                 TreeElbow(last: last).stroke(Color.primary.opacity(0.18), lineWidth: 1).frame(width: 10)
@@ -632,10 +636,12 @@ struct HarnessSidebar: View {
             }
             .padding(.leading, 18).padding(.trailing, 8).padding(.vertical, 3)
             .frame(minHeight: 26)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(model.openSubagent == SubagentRef(chat: chat, id: e.id) ? 0.09 : 0)))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help([provider?.name, title, "Show in the chat"].compactMap { $0 }.joined(separator: "\n"))
+        .help([provider?.name, title, s.shell ? "Open its output" : "Open"].compactMap { $0 }.joined(separator: "\n"))
         .accessibilityLabel([provider?.name, s.shell ? "Background command" : "Subagent", title, state.label]
             .compactMap { $0 }.joined(separator: ", "))
     }

@@ -407,6 +407,69 @@ scenario_drafts() {
   stop_app
 }
 
+scenario_subagents() {
+  echo "subagents: what a chat starts can be opened, read, messaged and stopped"
+  reset
+  local FAKE=$PWD/$OUT/fake-bin LOG=$PWD/$OUT/headless.log ID
+  mkdir -p $FAKE
+  for e in claude codex; do
+    print -r -- "#!/bin/zsh
+exec python3 $PWD/scripts/fake-engine.py $FAKE/sub-$e.jsonl \"\$@\"" > $FAKE/$e
+    chmod +x $FAKE/$e
+  done
+  print "Reading additional input from stdin..." > $LOG
+  python3 - $FAKE $LOG <<'PY'
+import json, sys
+fake, log = sys.argv[1:]
+def write(name, rows):
+    open(f"{fake}/{name}", "w").write("".join(json.dumps({"dir": d, "msg": m}) + "\n" for d, m in rows))
+user = ("send", {"type": "user"})
+write("sub-claude.jsonl", [user,
+    ("recv", {"type": "assistant", "uuid": "a", "message": {"content": [{"type": "tool_use", "id": "c1", "name": "Bash", "input": {
+        "command": f"cd ~/torre && long-build --all > {log} 2>&1", "description": "Build three directions", "run_in_background": True}}]}}),
+    ("recv", {"type": "system", "subtype": "task_started", "task_id": "b1", "tool_use_id": "c1", "description": "Build three directions", "task_type": "local_bash", "is_backgrounded": True}),
+    ("recv", {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "c1", "content": "Command running in background with ID: b1. Output is being written to: /nonexistent/b1.output. You will be notified."}]}}),
+    ("recv", {"type": "result", "subtype": "success", "result": "Started."}),
+    ("send", {"type": "control_request"}),
+    ("recv", {"type": "system", "subtype": "task_notification", "task_id": "b1", "tool_use_id": "c1", "status": "stopped"})])
+def note(m, t, **p): return ("recv", {"method": m, "params": {"threadId": t, **p}})
+kid = {"type": "subAgentActivity", "id": "call_1", "kind": "started", "model": "gpt-6.3-astra", "agentThreadId": "kid", "agentPath": "/root/crypto_economics"}
+ls = {"type": "commandExecution", "id": "x1", "command": "/bin/zsh -lc 'rg -n fees docs'"}
+write("sub-codex.jsonl", [
+    ("send", {"method": "thread/start", "id": 1}), ("recv", {"id": 1, "result": {"thread": {"id": "main"}}}),
+    ("send", {"method": "turn/start", "id": 2}), ("recv", {"id": 2, "result": {}}),
+    note("turn/started", "main", turn={"id": "t1"}),
+    note("item/started", "main", item=kid), note("item/completed", "main", item=kid),
+    note("turn/started", "kid", turn={"id": "k1"}),
+    note("item/completed", "kid", item={"type": "agentMessage", "id": "m1", "text": "I'll check the fee schedule against the docs first."}),
+    note("item/started", "kid", item=ls), note("item/completed", "kid", item={**ls, "exitCode": 0, "aggregatedOutput": "docs/fees.md:12"}),
+    note("item/started", "kid", item={**ls, "id": "x2", "command": "/bin/zsh -lc 'python3 replay.py --fees'"}),
+    ("send", {"method": "turn/interrupt", "id": 3}), ("recv", {"id": 3, "result": {}}),
+    note("turn/completed", "kid", turn={"id": "k1", "status": "interrupted"})])
+PY
+  export PITWALL_CLAUDE_BIN=$FAKE/claude PITWALL_CODEX_BIN=$FAKE/codex
+  start_app
+  $H ui mode harness >/dev/null; $H ui window 1100x720 >/dev/null
+
+  ID=$($H ui chat "--agent claude Build the directions"); wait_chat done 20
+  touch $LOG; $H ui subagent open >/dev/null; sleep 1.5
+  $H ui snapshot $PWD/$OUT/subagent-command.png >/dev/null
+  $H ui subagent stop >/dev/null; sleep 1
+  check "Stop reached the background command" 'grep -q "\"subtype\":\"stop_task\"" $PITWALL_HOME/chats/$ID.log'
+
+  ID=$($H ui chat "--agent codex Research the fees"); sleep 2.5
+  $H ui subagent open >/dev/null; $H ui subagent "say Also check maker rebates" >/dev/null; sleep 1
+  $H ui snapshot $PWD/$OUT/subagent-codex.png >/dev/null
+  check "a message goes to the subagent through its parent" 'grep "turn.*/steer" $PITWALL_HOME/chats/$ID.log | grep -q "maker rebates"'
+  $H ui subagent stop >/dev/null; sleep 1.5
+  check "Stop interrupts the subagent's own turn" 'grep "turn.*/interrupt" $PITWALL_HOME/chats/$ID.log | grep -q "\"threadId\":\"kid\""'
+  check "the chat itself is still working" '$H ui chatstate | grep -q "^working"'
+  $H ui subagent close >/dev/null; sleep 0.8
+  $H ui snapshot $PWD/$OUT/subagent-row.png >/dev/null
+  unset PITWALL_CLAUDE_BIN PITWALL_CODEX_BIN
+  stop_app
+}
+
 scenario_harness() {
   echo "harness: chats replay recorded engines (no network, no cost): approvals, questions, Codex"
   reset
@@ -1077,7 +1140,7 @@ scenario_remote() {
   stop_app
 }
 
-if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal drafts harness archive away miniapp phone tabs mesh remote); fi
+if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal drafts subagents harness archive away miniapp phone tabs mesh remote); fi
 for s in $scenarios; do scenario_$s; done
 reset
 echo; [[ $FAILED == 0 ]] && echo "All UI scenarios passed. Screenshots: $OUT/" || { echo "Some UI scenarios FAILED. See $OUT/"; exit 1; }

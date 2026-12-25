@@ -102,6 +102,11 @@ final class ClaudeEngine: ChatEngine {
             let denied = integrations.filter { !onNames.contains($0.name) && $0.kind != .chrome && $0.source != "Codex config" }
             if !denied.isEmpty { settings["deniedMcpServers"] = denied.map { ["serverName": $0.claudeName] } }
         }
+        // An agent started from the shell can't be watched or answered: the
+        // helper turns those away and points at start_agent.
+        settings["hooks"] = ["PreToolUse": [["matcher": "Bash", "hooks": [
+            ["type": "command", "command": "\(shellQuote(Sessions.helperPath)) guard", "timeout": 5],
+        ]]]]
         if !settings.isEmpty, let d = try? JSONSerialization.data(withJSONObject: settings, options: .sortedKeys) {
             argv += ["--settings", String(decoding: d, as: UTF8.self)]
         }
@@ -144,6 +149,8 @@ final class ClaudeEngine: ChatEngine {
                 sub.taskID = o["task_id"] as? String
                 sub.shell = o["task_type"] as? String == "local_bash"
                 sub.background = o["is_backgrounded"] as? Bool ?? false
+                // When it really started, also when this is a replay of the log.
+                if let at = Self.written(o) { sub.startedAt = at }
                 s.update(tid) { i in if case .tool(var t) = i.kind { t.sub = sub; t.status = .running; i.kind = .tool(t) } }
             case "task_progress":
                 guard let tid = o["tool_use_id"] as? String ?? (o["task_id"] as? String).flatMap({ taskTools[$0] }) else { break }
@@ -157,6 +164,11 @@ final class ClaudeEngine: ChatEngine {
                 }
             case "task_updated", "task_notification":
                 let patch = o["patch"] as? [String: Any] ?? o
+                // A slow command Claude Code moved to the background partway.
+                if patch["is_backgrounded"] as? Bool == true,
+                   let tid = o["tool_use_id"] as? String ?? (o["task_id"] as? String).flatMap({ taskTools[$0] }) {
+                    s.update(tid) { i in if case .tool(var t) = i.kind, t.sub != nil { t.sub?.background = true; i.kind = .tool(t) } }
+                }
                 guard let raw = patch["status"] as? String,
                       let tid = o["tool_use_id"] as? String ?? (o["task_id"] as? String).flatMap({ taskTools[$0] }) else { break }
                 let status: Subagent.Status = switch raw {
@@ -168,7 +180,8 @@ final class ClaudeEngine: ChatEngine {
                 guard status != .running else { break }
                 s.update(tid) { i in
                     guard case .tool(var t) = i.kind, t.sub != nil else { return }
-                    if t.sub?.status == .running { t.sub?.endedAt = Date() }
+                    if t.sub?.status == .running { t.sub?.endedAt = Self.written(o) ?? Date() }
+                    if let f = o["output_file"] as? String, !f.isEmpty { t.sub?.outputFile = f }
                     t.sub?.status = status
                     t.sub?.doing = nil
                     t.status = status == .completed ? .done : .failed
@@ -250,7 +263,8 @@ final class ClaudeEngine: ChatEngine {
                     s.append(ChatItem(id: tid, kind: .tool(ToolCall(name: name, summary: Self.summary(name, input),
                                                                     detail: input["description"] as? String,
                                                                     readPath: name == "Read" ? input["file_path"] as? String : nil,
-                                                                    diffs: FileDiff.claude(tool: name, input: input)))))
+                                                                    diffs: FileDiff.claude(tool: name, input: input),
+                                                                    prompt: input["subagent_type"] != nil || name == "Agent" || name == "Task" ? input["prompt"] as? String : nil))))
                     s.liveText = ""
                 default: break
                 }
@@ -268,6 +282,10 @@ final class ClaudeEngine: ChatEngine {
                 s.update(tid) { item in
                     guard case .tool(var t) = item.kind else { return }
                     t.result = text
+                    if t.sub?.shell == true, let f = Self.outputFile(in: text) {
+                        t.sub?.outputFile = f
+                        t.sub?.background = true
+                    }
                     if let patch, blocks.count == 1 { t.diffs = patch }
                     // A failed edit changed nothing.
                     if isError { t.diffs = nil }
@@ -462,6 +480,10 @@ final class ClaudeEngine: ChatEngine {
         return tasks.map { control(["subtype": "stop_task", "task_id": $0]) }
     }
 
+    func stop(_ sub: Subagent, session s: HarnessSession) -> [Data] {
+        sub.taskID.map { [control(["subtype": "stop_task", "task_id": $0])] } ?? []
+    }
+
     func answer(_ ask: PermissionAsk, _ answer: PermissionAsk.Answer, session s: HarnessSession) -> [Data] {
         let raw = (try? JSONEncoder().encode(ask.raw)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
         var response: [String: Any]
@@ -510,6 +532,21 @@ final class ClaudeEngine: ChatEngine {
     }
 
     // MARK: Helpers
+
+    private static let isoDate: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    /// When Claude Code wrote this line.
+    static func written(_ o: [String: Any]) -> Date? { (o["written_at"] as? String).flatMap(isoDate.date) }
+
+    /// The file a background command's result says its output goes to.
+    static func outputFile(in result: String) -> String? {
+        guard let r = result.range(of: #"(?<=Output is being written to: )/.+?\.output"#, options: .regularExpression) else { return nil }
+        return String(result[r])
+    }
 
     static func text(of content: Any?) -> String {
         if let s = content as? String { return s }

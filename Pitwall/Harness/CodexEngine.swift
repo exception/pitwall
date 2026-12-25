@@ -47,6 +47,12 @@ final class CodexEngine: ChatEngine {
     private var totalOutput = 0
     private var streamedChars = 0
 
+    // Subagents: threads of their own on this same connection.
+    /// Their threads, to the item in this chat that stands for each.
+    private var children: [String: String] = [:]
+    /// The turn each is in, while it works.
+    private var childTurns: [String: String] = [:]
+
     // MARK: Launch
 
     /// These plugins deliver notifications to Warp. Its Claude hook can return
@@ -124,7 +130,12 @@ final class CodexEngine: ChatEngine {
 
     func ingest(tag: Character, json o: [String: Any], session s: HarnessSession) {
         if tag == "i" { return ingestSent(o, s) }
-        if tag == "m" { return }
+        if tag == "m" {
+            // A process started or stopped: no subagent runs on in it.
+            childTurns = [:]
+            s.endRunningTasks()
+            return
+        }
         let method = o["method"] as? String
         let params = o["params"] as? [String: Any] ?? [:]
         // A reply to one of our requests.
@@ -135,9 +146,15 @@ final class CodexEngine: ChatEngine {
         if let method, o["id"] != nil {
             return serverRequest(method, id: o["id"]!, params: params, s)
         }
+        // Every thread of this server reports here. A subagent's traffic goes
+        // under its own item: its turn ending isn't this chat's turn ending.
+        if let method, let t = params["threadId"] as? String, let mine = threadID, t != mine {
+            return ingestChild(method, params, thread: t, s)
+        }
         switch method {
         case "thread/started":
-            if let t = params["thread"] as? [String: Any], let id = t["id"] as? String { gotThread(id, s) }
+            if let t = params["thread"] as? [String: Any], let id = t["id"] as? String,
+               t["parentThreadId"] as? String == nil, children[id] == nil { gotThread(id, s) }
         case "turn/started":
             let turn = params["turn"] as? [String: Any]
             turnID = turn?["id"] as? String
@@ -267,6 +284,7 @@ final class CodexEngine: ChatEngine {
 
     private func itemStarted(_ item: [String: Any], _ s: HarnessSession) {
         guard let id = item["id"] as? String else { return }
+        if subagentItem(item, s) { return }
         switch item["type"] as? String {
         case "agentMessage":
             s.liveThinking = false; s.liveText = ""; streamedChars = 0
@@ -280,6 +298,7 @@ final class CodexEngine: ChatEngine {
 
     private func itemCompleted(_ item: [String: Any], _ s: HarnessSession) {
         guard let id = item["id"] as? String else { return }
+        if subagentItem(item, s) { return }
         switch item["type"] as? String {
         case "userMessage":
             break // Shown from what we sent.
@@ -296,18 +315,146 @@ final class CodexEngine: ChatEngine {
         case "plan":
             if let t = item["text"] as? String, !t.isEmpty { s.append(ChatItem(id: id, kind: .assistant(t))) }
         default:
-            guard var call = Self.toolCall(item) else { return }
-            let status = item["status"] as? String
-            call.status = switch status {
-            case "failed": .failed
-            case "declined": .denied
-            default: .done
-            }
-            if let exit = item["exitCode"] as? Int, exit != 0 { call.status = .failed }
-            call.result = Self.result(item)
-            if case .tool(let old)? = s.item(id)?.kind { call.startedAt = old.startedAt }
+            guard let call = Self.finishedCall(item, was: s.item(id)) else { return }
             s.append(ChatItem(id: id, kind: .tool(call)))
         }
+    }
+
+    private static func finishedCall(_ item: [String: Any], was old: ChatItem?) -> ToolCall? {
+        guard var call = toolCall(item) else { return nil }
+        call.status = switch item["status"] as? String {
+        case "failed": .failed
+        case "declined": .denied
+        default: .done
+        }
+        if let exit = item["exitCode"] as? Int, exit != 0 { call.status = .failed }
+        call.result = result(item)
+        if case .tool(let old)? = old?.kind { call.startedAt = old.startedAt }
+        return call
+    }
+
+    // MARK: Subagents
+
+    /// Items about other agents: a new one becomes a subagent of this chat, the
+    /// rest is bookkeeping. False for anything else.
+    private func subagentItem(_ item: [String: Any], _ s: HarnessSession) -> Bool {
+        guard let id = item["id"] as? String else { return false }
+        let started = (item["startedAtMs"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) }
+        switch item["type"] as? String {
+        case "subAgentActivity":
+            guard let thread = item["agentThreadId"] as? String, thread != threadID else { return true }
+            switch item["kind"] as? String {
+            case "started": addChild(thread, item: id, name: item["agentPath"] as? String, prompt: nil, model: item["model"] as? String, at: started, s)
+            case "completed": endChild(thread, .completed, s)
+            case "interrupted": endChild(thread, .stopped, s)
+            default: break
+            }
+            return true
+        case "collabAgentToolCall":
+            guard item["tool"] as? String == "spawnAgent" else { return item["tool"] as? String != "wait" }
+            // The new thread's id comes once it exists.
+            for thread in item["receiverThreadIds"] as? [String] ?? [] {
+                addChild(thread, item: id, name: nil, prompt: item["prompt"] as? String, model: item["model"] as? String, at: started, s)
+            }
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func addChild(_ thread: String, item: String, name path: String?, prompt: String?, model: String?, at: Date?, _ s: HarnessSession) {
+        guard children[thread] == nil else { return }
+        // One call can start several agents.
+        let id = s.item(item) == nil ? item : item + "-" + thread
+        children[thread] = id
+        let name = path?.split(separator: "/").last.map { $0.replacingOccurrences(of: "_", with: " ") }
+            ?? prompt.map { ClaudeIntegration.name(fromTask: $0) } ?? "Subagent"
+        var sub = Subagent(kind: model ?? "agent", description: name.prefix(1).uppercased() + name.dropFirst())
+        sub.background = true
+        sub.threadID = thread
+        sub.taskID = path
+        if let at { sub.startedAt = at }
+        s.append(ChatItem(id: id, kind: .tool(ToolCall(name: "Agent", summary: sub.description, startedAt: sub.startedAt, sub: sub, prompt: prompt))))
+    }
+
+    private func updateChild(_ thread: String, _ s: HarnessSession, _ change: (inout ToolCall) -> Void) {
+        guard let id = children[thread] else { return }
+        s.update(id) { i in
+            guard case .tool(var t) = i.kind, t.sub != nil else { return }
+            change(&t)
+            i.kind = .tool(t)
+        }
+    }
+
+    private func endChild(_ thread: String, _ status: Subagent.Status, _ s: HarnessSession) {
+        updateChild(thread, s) { t in
+            guard t.sub?.status == .running else { return }
+            t.sub?.status = status
+            t.sub?.endedAt = Date()
+            t.sub?.doing = nil
+            t.status = status == .completed ? .done : .failed
+        }
+    }
+
+    /// What a subagent's thread reports. Threads that aren't one of this
+    /// chat's agents (Codex's own reviewer) aren't shown.
+    private func ingestChild(_ method: String, _ p: [String: Any], thread: String, _ s: HarnessSession) {
+        guard let parent = children[thread] else { return }
+        switch method {
+        case "turn/started":
+            let turn = p["turn"] as? [String: Any]
+            childTurns[thread] = turn?["id"] as? String
+            updateChild(thread, s) { t in
+                // Woken for another turn: it's working again.
+                if t.sub?.status != .running { t.sub?.startedAt = (turn?["startedAt"] as? TimeInterval).map(Date.init(timeIntervalSince1970:)) ?? Date() }
+                t.sub?.status = .running
+                t.sub?.endedAt = nil
+                t.status = .running
+            }
+        case "turn/completed":
+            childTurns[thread] = nil
+            let turn = p["turn"] as? [String: Any] ?? [:]
+            let status = turn["status"] as? String
+            if status == "failed", let e = (turn["error"] as? [String: Any])?["message"] as? String {
+                s.append(ChatItem(id: "err-" + (turn["id"] as? String ?? UUID().uuidString), kind: .notice(e, isError: true), parent: parent))
+            }
+            let end: Subagent.Status = status == "failed" ? .failed : status == "interrupted" ? .stopped : .completed
+            endChild(thread, end, s)
+            if let at = turn["completedAt"] as? TimeInterval { updateChild(thread, s) { $0.sub?.endedAt = Date(timeIntervalSince1970: at) } }
+        case "item/started":
+            guard let item = p["item"] as? [String: Any], let id = item["id"] as? String, !subagentItem(item, s),
+                  let call = Self.toolCall(item) else { return }
+            s.append(ChatItem(id: id, kind: .tool(call), parent: parent))
+            let doing = Activity.verb(forTool: call.name) + (call.summary.isEmpty ? "" : " " + call.summary)
+            updateChild(thread, s) { $0.sub?.doing = String(doing.prefix(120)) }
+        case "item/completed":
+            guard let item = p["item"] as? [String: Any], let id = item["id"] as? String, !subagentItem(item, s) else { return }
+            if item["type"] as? String == "agentMessage" {
+                if let text = item["text"] as? String, !text.isEmpty { s.append(ChatItem(id: id, kind: .assistant(text), parent: parent)) }
+            } else if let call = Self.finishedCall(item, was: s.item(id)) {
+                s.append(ChatItem(id: id, kind: .tool(call), parent: parent))
+            }
+        case "thread/tokenUsage/updated":
+            if let n = ((p["tokenUsage"] as? [String: Any])?["total"] as? [String: Any])?["totalTokens"] as? Int {
+                updateChild(thread, s) { $0.sub?.tokens = n }
+            }
+        case "serverRequest/resolved":
+            if let rid = p["requestId"] { resolveAsk(Self.key(rid), answer: nil, s) }
+        case "error":
+            if let e = (p["error"] as? [String: Any])?["message"] as? String, p["willRetry"] as? Bool != true {
+                s.append(ChatItem(id: "err-\(s.items.count)", kind: .notice(e, isError: true), parent: parent))
+            }
+        default:
+            break
+        }
+    }
+
+    func stop(_ sub: Subagent, session s: HarnessSession) -> [Data] {
+        guard let thread = sub.threadID, let turn = childTurns[thread] else { return [] }
+        let out = [request("turn/interrupt", ["threadId": thread, "turnId": turn])]
+        // The agent that started it would go on waiting for it.
+        let word = "I stopped your subagent “\(sub.description)”\(sub.taskID.map { " (\($0))" } ?? ""). Don’t wait for it."
+        return out + (steer(word, session: s) ?? [])
     }
 
     /// A Codex item as a tool row, named so the activity bar finds a verb.
@@ -329,8 +476,8 @@ final class CodexEngine: ChatEngine {
             return ToolCall(name: item["tool"] as? String ?? "Tool", summary: item["namespace"] as? String ?? "", namespace: item["namespace"] as? String)
         case "webSearch":
             return ToolCall(name: "WebSearch", summary: item["query"] as? String ?? "")
-        case "collabAgentToolCall", "subAgentActivity":
-            return ToolCall(name: "Agent", summary: (item["prompt"] as? String).map { String($0.prefix(120)) } ?? "")
+        case "collabAgentToolCall":
+            return ToolCall(name: "Wait", summary: "for its agents")
         case "sleep":
             let ms = item["durationMs"] as? Int ?? 0
             return ToolCall(name: "Wait", summary: "\(ms / 1000)s")
@@ -462,8 +609,8 @@ final class CodexEngine: ChatEngine {
     /// What this app sent, as the log recorded it.
     private func ingestSent(_ o: [String: Any], _ s: HarnessSession) {
         if let method = o["method"] as? String {
-            if let id = o["id"] as? Int { pending[id] = method }
             let params = o["params"] as? [String: Any] ?? [:]
+            if let id = o["id"] as? Int { pending[id] = method }
             switch method {
             case "turn/start", "turn/steer":
                 let input = params["input"] as? [[String: Any]] ?? []
