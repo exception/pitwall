@@ -49,6 +49,53 @@ final class ChatLinkTests: XCTestCase {
         XCTAssertEqual(b[0].harness?.linkedChats(of: "h-b").map(\.id), ["h-a"])
     }
 
+    func testDelegationKeepsSelectionAndProviderAcrossRestart() throws {
+        var h = try XCTUnwrap(boards(linked: false)[0].harness)
+        h.selectedSessionID = "h-b"
+        h.agents.append(HarnessAgent(name: "Local", engine: .codex, local: LocalModel(model: "local")))
+        let id = try XCTUnwrap(h.delegate(from: "h-a", engine: .codex, task: "Audit the build",
+                                          cwd: "/repo/.worktrees/audit", branch: "pw/audit", model: "gpt-6-luna", effort: "high"))
+        let restored = try JSONDecoder().decode(HarnessData.self, from: JSONEncoder().encode(h))
+        let child = try XCTUnwrap(restored.session(id))
+        let agent = try XCTUnwrap(restored.agent(child.agentID))
+        XCTAssertEqual(restored.selectedSessionID, "h-b")
+        XCTAssertEqual(agent.engine, .codex)
+        XCTAssertNil(agent.local)
+        XCTAssertNil(agent.model)
+        XCTAssertEqual(child.model, "gpt-6-luna")
+        XCTAssertEqual(child.effort, "high")
+        XCTAssertEqual(child.cwd, "/repo/.worktrees/audit")
+        XCTAssertEqual(child.delegation?.branch, "pw/audit")
+        XCTAssertEqual(restored.relation(from: "h-a", to: child), "started")
+        XCTAssertEqual(restored.relation(from: id, to: try XCTUnwrap(restored.session("h-a"))), "started you")
+        XCTAssertEqual(restored.relation(from: "h-b", to: child), "workspace")
+        XCTAssertFalse(restored.chatsLinked("h-a", id))
+    }
+
+    func testDelegationSidebarAndParentRemoval() throws {
+        var h = try XCTUnwrap(boards(linked: false)[0].harness)
+        let id = try XCTUnwrap(h.delegate(from: "h-a", engine: .claude, task: "Check logs",
+                                          cwd: "/repo", branch: nil, model: nil, effort: nil))
+        XCTAssertEqual(h.agents.count, 1)
+        let i = try XCTUnwrap(h.sessions.firstIndex { $0.id == id })
+        XCTAssertEqual(h.sidebarChildren["h-a"]?.map(\.id), [id])
+        h.sessions[i].state = .waiting
+        XCTAssertNil(h.sidebarChildren["h-a"], "Shown in Needs you")
+        XCTAssertEqual(h.children(of: "h-a").map(\.id), [id])
+        h.sessions[i].state = .done
+        h.sessions[i].favorite = true
+        XCTAssertNil(h.sidebarChildren["h-a"], "Shown in Favorites")
+        h.sessions[i].favorite = nil
+        h.sessions[0].archivedAt = Date()
+        XCTAssertNil(h.sidebarChildren["h-a"], "A hidden parent must not hide its children")
+        h.sessions.removeFirst()
+        h.dropChatLinks("h-a")
+        XCTAssertNotNil(h.session(id))
+        XCTAssertNil(h.session(id)?.delegation)
+        XCTAssertNil(h.delegate(from: "h-a", engine: .codex, task: "no parent",
+                                cwd: "/repo", branch: nil, model: nil, effort: nil))
+    }
+
     func testExistingPermissionsStay() {
         let b = boards(linked: true)
         // A chat of another workspace, and itself: refused.

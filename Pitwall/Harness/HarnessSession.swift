@@ -231,6 +231,7 @@ final class HarnessSession: ObservableObject, Identifiable {
     let engine: ChatEngine
     private var link: ChatLink?
     private var lines = 0
+    private let delegated: Bool
     private var connecting = false
     private var outbox: [Data] = []
     /// The engine should be started once the current connection settles.
@@ -243,6 +244,7 @@ final class HarnessSession: ObservableObject, Identifiable {
         id = record.id
         self.boardID = boardID
         self.engine = engine
+        delegated = record.delegation != nil
         costUSD = record.costUSD
         contextPct = record.contextPct
         model = record.model
@@ -306,7 +308,7 @@ final class HarnessSession: ObservableObject, Identifiable {
     private var generation = 0
 
     private func open(spawn: ChatLink.Start?) {
-        if Self.daemonIsOld { lastError = Self.oldDaemonMessage; loaded = true; return }
+        if Self.daemonIsOld { connectionFailed(Self.oldDaemonMessage); return }
         connecting = true
         workflow.live = false
         generation += 1
@@ -316,7 +318,21 @@ final class HarnessSession: ObservableObject, Identifiable {
             guard let self, gen == self.generation else { return }
             self.handle(e)
         }
-        if link == nil { connecting = false; loaded = true; lastError = "Couldn't reach the session daemon." }
+        if link == nil { connectionFailed("Couldn't reach the session daemon.") }
+    }
+
+    private func connectionFailed(_ message: String) {
+        loaded = true
+        connecting = false
+        link = nil
+        lastError = message
+        if delegated, record?.state == .working {
+            // A failed spawn can be followed by .closed. Don't retry it in a loop.
+            wantsStart = false
+            outbox.removeAll()
+            setState(.error)
+            reportDelegatedTurn(message, failed: true)
+        }
     }
 
     private func handle(_ e: ChatLink.Event) {
@@ -345,10 +361,7 @@ final class HarnessSession: ObservableObject, Identifiable {
             }
             engine.ingest(tag: tag, json: obj, session: self)
         case .failed(let err):
-            loaded = true
-            connecting = false
-            link = nil
-            lastError = err
+            connectionFailed(err)
         case .closed:
             connecting = false
             link = nil
@@ -392,10 +405,43 @@ final class HarnessSession: ObservableObject, Identifiable {
             if case .tool(var t) = items[i].kind, t.status == .running { t.status = .failed; items[i].kind = .tool(t) }
         }
         liveText = ""
-        if state == .working || state == .waiting { setState(code == 0 ? .idle : .error) }
+        if state == .working || state == .waiting || (delegated && state == .idle && record?.state == .working) {
+            setState(code == 0 ? .idle : .error)
+            reportDelegatedTurn("The engine exited before finishing (exit \(code)).", failed: true)
+        }
         if code != 0 && code != 143 && code != 137 {
             let tail = stderr?.split(separator: "\n").suffix(3).joined(separator: "\n") ?? ""
             append(ChatItem(id: "exit-\(lines)", kind: .notice("The engine stopped (exit \(code)). " + tail, isError: true)))
+        }
+    }
+
+    /// Only the top-level answer to this turn. A failed or empty turn must
+    /// never report a previous answer, private reasoning or a tool's output.
+    var currentAnswer: String? {
+        for item in items.reversed() where item.parent == nil {
+            switch item.kind {
+            case .user: return nil
+            case .assistant(let text): return text
+            default: continue
+            }
+        }
+        return nil
+    }
+
+    /// A replay can include a turn that ended while Pitwall was closed.
+    /// Checkpoint by daemon log line so it is delivered only once.
+    func reportDelegatedTurn(_ answer: String?, failed: Bool) {
+        guard delegated, let r = record, let d = r.delegation, lines > d.reportedThrough,
+              let parent = Store.shared.board(boardID)?.harness?.session(d.parentID),
+              let ctl = Windows.shared.controller(forBoard: boardID) else { return }
+        let through = lines
+        updateRecord { $0.delegation?.reportedThrough = through }
+        var message = "Harness agent \"\(r.displayTitle)\" (chat \(id)) \(failed ? "stopped with an error" : "finished its turn")."
+        if let branch = d.branch { message += " Its work is on branch \(branch)\(r.cwd.map { " in \($0)" } ?? "")." }
+        let text = answer?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        message += text.isEmpty ? " It left no final message." : " Its result:\n\n" + String(text.suffix(4000))
+        if case .failure(let err) = ctl.sendMessage(from: id, to: parent.id, text: message) {
+            ctl.model?.toast(.init(kind: .error, title: "Couldn't report back", body: err.message, chatBoardID: boardID, chatSessionID: id))
         }
     }
 

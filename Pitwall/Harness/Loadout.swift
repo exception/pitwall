@@ -95,13 +95,16 @@ extension HarnessSession {
 
     /// Instructions add up: the workspace's, then the agent's, then this chat's.
     var combinedInstructions: String? {
-        let parts = loadoutLevels().reversed().compactMap { $0.1.instructions?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        var parts = loadoutLevels().reversed().compactMap { $0.1.instructions?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+        if let parent = record?.delegation?.parentID {
+            parts.append("Pitwall sends your final answer back to the Harness chat that started you (\(parent)) automatically. To ask it a question, use pitwall send_message with tile_id \(parent).")
+        }
         return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
     }
 
     /// Pitwall's own MCP server (the canvas tools): every harness chat gets it,
-    /// told which chat it serves so wall agents it starts report back here,
+    /// told which chat it serves so delegated agents report back here,
     /// and which app to talk to: Codex starts MCP servers with almost no
     /// environment, so without the socket a test instance's chats reached the
     /// real app.

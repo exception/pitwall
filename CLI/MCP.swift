@@ -11,7 +11,7 @@ final class MCPServer {
     }
 
     /// A harness chat gets the canvas tools that make sense without a tile of
-    /// its own, plus start_agent to hand work to wall agents.
+    /// its own, plus start_agent to delegate work to child chats.
     private static let chatTools: Set<String> = [
         "start_agent", "list_tiles", "list_boards", "list_links", "send_message", "read_tile", "open",
         "open_terminal", "watch_command", "wait_for", "follow_pr", "search_terminals", "close_tile", "send_to_phone",
@@ -37,11 +37,13 @@ final class MCPServer {
 
     private static let remoteInstructions = "Pitwall is a Mac app where the user runs AI coding agents (Claude Code, Codex) as terminal tiles on boards (one per project). You reach it remotely. Use list_boards and list_tiles to see what's going on, read_tile to read a terminal or agent, search_terminals to find output. Depending on what the user allowed: send_message gives an agent on the wall a message (it can reply; read replies with read_messages), and start_agent starts a new agent on a board (pass board; cwd is a path on the user's Mac). Paths are on the Mac, not on your machine."
 
-    private static let chatInstructions = "You are a Pitwall harness agent. Pitwall also has a canvas (the wall) of terminals and agents. To hand off a substantial, separable piece of work, call start_agent: it starts a Claude Code or Codex agent on the wall (whichever the user asks for, even if it isn't you: 'have Codex design it' means agent codex; pass model and effort too when named), in its own git worktree by default, and Pitwall sends you its result as a new message when it finishes a turn. Then end your turn instead of polling. Talk to agents you started with send_message, check them with list_links and read_tile. list_links also lists the other harness chats in this workspace (kind \"harness\"); message any of them with send_message and its id. Paired true means the user paired that chat with yours to work together. Harness chats aren't tiles, so list_tiles never shows them. Use open to show the user files or dev servers on the wall, and wait_for for CI, deploys or rollouts (end your turn; the result comes back as a message)."
+    private static let chatInstructions = "You are a Pitwall harness agent. Pitwall also has a canvas (the wall) of terminals and agents. To hand off a substantial, separable piece of work, call start_agent: it starts a Claude Code or Codex child chat in this workspace (whichever the user asks for, even if it isn't you: 'have Codex design it' means agent codex; pass model and effort too when named), in its own git worktree by default, and Pitwall sends you its result as a new message when it finishes a turn. Then end your turn instead of polling. Talk to agents you started with send_message, check their status with list_links. list_links also lists the other harness chats in this workspace (kind \"harness\"); message any of them with send_message and its id. Paired true means the user paired that chat with yours to work together. Harness chats aren't tiles, so list_tiles never shows them. Use open to show the user files or dev servers on the wall, and wait_for for CI, deploys or rollouts (end your turn; the result comes back as a message)."
 
     private lazy var tools: [Tool] = [
         Tool(name: "start_agent",
-             description: "Start an agent on the Pitwall wall to do a task in parallel: Claude Code or Codex, in a fresh git worktree of the repo by default. It works on its own; when it finishes a turn (or fails), Pitwall sends you its status and the end of its output as a new message, so end your turn after starting it. Reply or give it more work with send_message. Returns the tile id.",
+             description: Control.remoteID != nil
+                ? "Start a Claude Code or Codex agent on a Pitwall board, in a new worktree by default. Returns the tile id for read_tile and send_message."
+                : "Delegate a task to a new Claude Code or Codex child chat in this workspace, in a new git worktree by default. Returns a chat id for send_message and list_links. End your turn after starting it. Pitwall sends you its final answer or failure as a new message.",
              schema: ["type": "object", "properties": [
                 "task": ["type": "string", "description": "The complete task: what to do, where, and what done looks like. The agent doesn't see this conversation."],
                 "agent": ["type": "string", "enum": ["claude", "codex"], "description": "Which agent (default claude). When the user asks for Codex (or Claude) by name, use that one."],
@@ -52,15 +54,17 @@ final class MCPServer {
                 "board": ["type": "string", "description": "Board id or name to start it on (remote agents: see list_boards). Its folder is the default cwd."],
              ], "required": ["task"]]) { a in
             var args: [String: String] = ["task": a["task"] as? String ?? "",
-                                          "cwd": a["cwd"] as? String ?? FileManager.default.currentDirectoryPath,
+                                          "cwd": a["cwd"] as? String ?? "",
                                           "agent": a["agent"] as? String ?? "claude"]
             args["worktree"] = (a["worktree"] as? Bool ?? true) ? "1" : "0"
             if let b = a["board"] as? String, !b.isEmpty { args["board"] = b }
             for k in ["model", "effort"] { if let v = a[k] as? String, !v.isEmpty { args[k] = v } }
-            if Control.remoteID != nil, a["cwd"] == nil { args["cwd"] = "" }
             let id = try self.call("agent.new", args: args)
             if Control.remoteID != nil { return "Started wall agent in tile \(id). Check on it with read_tile; it can message you, and you read that with read_messages." }
-            return "Started wall agent in tile \(id). Pitwall sends you its result when it finishes a turn; end your turn now instead of polling."
+            if id.hasPrefix("h-") {
+                return "Started Harness chat \(id). Pitwall will send its final answer here. End your turn now."
+            }
+            return "Started wall agent in tile \(id). Pitwall will send its result here."
         },
         Tool(name: "list_tiles",
              description: "List the tiles on the Pitwall canvas board this agent runs in (or another board): id, kind, title, cwd, agent status, branch.",
@@ -178,12 +182,12 @@ final class MCPServer {
                                                  "message": a["message"] as? String ?? ""])
         },
         Tool(name: "list_links",
-             description: "List the tiles this agent is connected to on the canvas (its parent, the agents it spawned, and tiles the user linked by hand), and agents on other boards connected through a portal (relation \"portal\"). For a harness chat: the wall agents it started, and every other harness chat in its workspace (kind \"harness\"; relation \"paired\" with paired true if the user paired it with yours to work together, else \"workspace\"). Linked agents, and chats of one workspace, can message each other.",
+             description: "List the tiles this agent is connected to on the canvas (its parent, the agents it spawned, and tiles the user linked by hand), and agents on other boards connected through a portal (relation \"portal\"). For Harness, lists delegated chats (relation \"started\"), the chat that started you (\"started you\"), other chats in your workspace (\"paired\" or \"workspace\"), and tiles you started. Linked agents, and chats of one workspace, can message each other.",
              schema: ["type": "object", "properties": [:]]) { _ in
             try self.call("link.list")
         },
         Tool(name: "send_message",
-             description: "Send a message to a connected tile's agent. If it is idle it receives the message as a new prompt; if it is busy it receives it as soon as it finishes its current turn. Use list_links to find tile ids.",
+             description: "Send a message to a Harness chat or a connected tile's agent. If it is idle it receives the message as a new prompt; if it is busy it receives it as soon as it finishes its current turn. Use list_links to find chat or tile ids.",
              schema: ["type": "object", "properties": [
                 "tile_id": ["type": "string", "description": "A linked or portal-connected tile id, or the id (h-…) of a harness chat in your workspace. Returns delivered, or queued if it isn't running."],
                 "text": ["type": "string"],

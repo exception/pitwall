@@ -253,6 +253,7 @@ final class ControlServer {
 
         case "agent.new":
             let agent = AgentKind(rawValue: args["agent"] ?? "claude") ?? .claude
+            if from?.hasPrefix("h-") == true, chat == nil { return fail("The calling chat no longer exists.") }
             if let n = Int(args["count"] ?? ""), n > 1 {
                 let ids = onCallerBoard { ctl.fanOut(task: args["task"] ?? "", repo: args["cwd"], agent: agent, count: min(n, 5)) }
                 return ok(.string(ids.joined(separator: ",")))
@@ -278,14 +279,34 @@ final class ControlServer {
                 return ok(.string(id))
             }
             if let chat {
-                // Started by a harness agent: it gets the results, the tile says who asked.
-                guard !(args["task"] ?? "").isEmpty else { return fail("task required") }
-                let who = chat.agent?.name ?? "a harness agent"
-                let prompt = (args["task"] ?? "") + "\n\n(Started by Pitwall harness agent \"\(who)\". When you finish, your final message is sent back to it automatically; to ask it something, use the pitwall send_message tool with tile_id \(chat.chat.id).)"
+                guard let task = args["task"], !task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return fail("task required") }
+                let cwd = args["cwd"].flatMap { $0.isEmpty ? nil : $0 } ?? chat.chat.cwd ?? chat.board.root ?? NSHomeDirectory()
+                // Follow the caller, even if the user has switched tabs or modes
+                // since sending the request. A shell command still needs a terminal.
+                if let engine = EngineKind(rawValue: agent.rawValue) {
+                    var worktree: (path: String, branch: String)?
+                    if args["worktree"] == "1", Git.toplevel(cwd) != nil {
+                        guard let wt = ctl.makeWorktree(task: task, in: cwd) else { return fail("Could not create an isolated worktree.") }
+                        worktree = wt
+                    }
+                    var childID: String?
+                    store.update(chat.board.id) {
+                        childID = $0.harness?.delegate(from: chat.chat.id, engine: engine, task: task,
+                                                       cwd: worktree?.path ?? cwd, branch: worktree?.branch,
+                                                       model: args["model"], effort: args["effort"])
+                    }
+                    guard let id = childID, let child = HarnessSessions.shared.session(id, boardID: chat.board.id) else {
+                        return fail("Could not start the child chat.")
+                    }
+                    if let error = child.lastError { return fail(error) }
+                    WorkflowInsights.shared.record(.agents)
+                    if worktree != nil { WorkflowInsights.shared.record(.worktrees) }
+                    child.recordChatStart()
+                    child.send(task)
+                    return ok(.string(id))
+                }
                 let id = onCallerBoard {
-                    ctl.newAgent(task: args["task"] ?? "", repo: args["cwd"], worktree: args["worktree"] == "1",
-                                 agent: agent, at: nil, parent: nil, prompt: agent == .shell ? nil : prompt,
-                                 model: args["model"], effort: args["effort"])
+                    ctl.newAgent(task: task, repo: cwd, worktree: args["worktree"] == "1", agent: agent)
                 }
                 adopt(id)
                 return ok(.string(id))
@@ -1166,11 +1187,12 @@ final class ControlServer {
                     let a = h?.agent(r.agentID)
                     let paired = h?.chatsLinked(chat.chat.id, r.id) == true
                     var o: [String: JSONValue] = ["id": .string(r.id), "kind": .string("harness"),
-                                                  "relation": .string(paired ? "paired" : "workspace"), "paired": .bool(paired),
+                                                  "relation": .string(h?.relation(from: chat.chat.id, to: r) ?? "workspace"), "paired": .bool(paired),
                                                   "title": .string((a?.name ?? "Harness agent") + ": " + r.displayTitle),
                                                   "agent_state": .string(r.state.rawValue)]
                     if let e = a?.engine.rawValue { o["engine"] = .string(e) }
                     if let c = r.cwd { o["cwd"] = .string(c) }
+                    if let branch = r.delegation?.branch { o["branch"] = .string(branch) }
                     return .object(o)
                 }
                 return ok(.array(started + peers))

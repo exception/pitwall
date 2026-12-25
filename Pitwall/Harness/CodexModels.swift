@@ -49,11 +49,12 @@ final class CodexModels: ObservableObject {
         let bin = HarnessSessions.binary("codex")
         if bin.hasPrefix("/") {
             p.executableURL = URL(fileURLWithPath: bin)
-            p.arguments = ["app-server"]
+            p.arguments = CodexEngine.serverArguments
         } else {
             let shell = ProcessInfo.processInfo.environment["SHELL"].flatMap { $0.isEmpty ? nil : $0 } ?? "/bin/zsh"
             p.executableURL = URL(fileURLWithPath: shell)
-            p.arguments = ["-l", "-c", "exec \(bin) app-server"]
+            let command = ([bin] + CodexEngine.serverArguments).map(shellQuote).joined(separator: " ")
+            p.arguments = ["-l", "-c", "exec " + command]
         }
         let input = Pipe(), output = Pipe()
         p.standardInput = input

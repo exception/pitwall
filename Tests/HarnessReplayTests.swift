@@ -83,9 +83,20 @@ final class HarnessReplayTests: XCTestCase {
         XCTAssertTrue(claude.contains(" --model 'opus'") || claude.contains(" --model opus"), claude)
         XCTAssertTrue(claude.contains("--effort"), claude)
         let codex = AgentKind.codex.command(task: "t", model: "gpt-5.5", effort: "high") ?? ""
-        XCTAssertTrue(codex.hasPrefix("codex -m "), codex)
+        XCTAssertTrue(codex.hasPrefix(CodexEngine.terminalCommand + " -m "), codex)
         XCTAssertTrue(codex.contains("model_reasoning_effort=high"), codex)
-        XCTAssertEqual(AgentKind.codex.command(task: "t"), "codex t")
+        XCTAssertEqual(AgentKind.codex.command(task: "t"), CodexEngine.terminalCommand + " t")
+    }
+
+    func testCodexNotificationOverridesAreLimitedToWarp() {
+        let s = session(CodexEngine())
+        let argv = s.engine.launch(s, resume: false).argv
+        let overrides = ["-c", "plugins.warp@claude-code-warp.enabled=false",
+                         "-c", "plugins.warp@codex-warp.enabled=false"]
+        XCTAssertEqual(Array(argv.dropFirst()), ["app-server"] + overrides)
+        XCTAssertEqual(CodexEngine.terminalCommand, (["codex"] + overrides).joined(separator: " "))
+        XCTAssertFalse(AgentKind.claude.command(task: "check")?.contains("plugins.warp") == true)
+        XCTAssertEqual(AgentKind.shell.command(task: "echo ok"), "echo ok")
     }
 
     func testClaudePermissionWaitsThenAnswers() throws {

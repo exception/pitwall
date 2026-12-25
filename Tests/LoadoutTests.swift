@@ -125,6 +125,19 @@ final class LoadoutTests: XCTestCase {
         XCTAssertEqual(((c["skills"] as? [String: Any])?["config"] as? [[String: Any]])?.first?["name"] as? String, "spec")
     }
 
+    func testDelegatedCodexWorktreesDoNotGrantProjectTrust() {
+        let cwd = "/repo/.worktrees/pw-audit"
+        func config() -> [String: Any] { CodexEngine.threadConfig(session, skills: [], integrations: []) }
+        session.updateRecord { $0.cwd = cwd }
+        XCTAssertNil(config()["projects"])
+        session.updateRecord { $0.delegation = ChatDelegation(parentID: "h-parent", branch: nil) }
+        XCTAssertNil(config()["projects"])
+        session.updateRecord { $0.delegation = ChatDelegation(parentID: "h-parent", branch: "pw/audit") }
+        XCTAssertEqual(config()["projects"] as? [String: [String: String]], [cwd: ["trust_level": "untrusted"]])
+        XCTAssertEqual(CodexEngine.policy(nil)["approvalPolicy"] as? String, "untrusted")
+        XCTAssertEqual(CodexEngine.policy(nil)["approvalsReviewer"] as? String, "user")
+    }
+
     func testChangesShareOneDivider() {
         session.append(ChatItem(id: "u1", kind: .user("hi")))
         session.editLoadout(.session, restart: true, note: ("mcp-sentry", "sentry off")) { $0.integrations = ["sentry": false] }
@@ -132,6 +145,16 @@ final class LoadoutTests: XCTestCase {
         session.editLoadout(.session, restart: true, note: ("mcp-sentry", "sentry on")) { $0.integrations = ["sentry": true] }
         let dividers = session.items.compactMap { i -> String? in if case .divider(let t) = i.kind { return t }; return nil }
         XCTAssertEqual(dividers, ["spec on · sentry on"])
+    }
+
+    func testDelegationUsesOnlyTheCurrentTurnsOwnAnswer() {
+        session.append(.init(id: "first", kind: .assistant("Previous answer")))
+        session.append(.init(id: "second", kind: .user("New task")))
+        session.append(.init(id: "sub", kind: .assistant("Internal result"), parent: "tool"))
+        session.append(.init(id: "think", kind: .thinking("Internal reasoning")))
+        XCTAssertNil(session.currentAnswer)
+        session.append(.init(id: "answer", kind: .assistant("Final result")))
+        XCTAssertEqual(session.currentAnswer, "Final result")
     }
 
     func testTokenCapStopsSending() {
@@ -203,9 +226,19 @@ final class WallMessageTests: XCTestCase {
         let raw = "[Pitwall message from \"Fix login\" (tile t-1a2b3c4d); reply with the pitwall send_message tool] Wall agent \"Fix login\" (tile t-1a2b3c4d) finished its turn. Its work is on branch pw/fix-login-ab12 in /r/wt. Its result:\n\nFixed it."
         let m = try XCTUnwrap(WallMessage(raw))
         XCTAssertEqual(m.from, "Fix login")
-        XCTAssertEqual(m.tileID, "t-1a2b3c4d")
+        XCTAssertEqual(m.sourceID, "t-1a2b3c4d")
         XCTAssertEqual(m.shown, "Fixed it.\n\nIts work is on branch pw/fix-login-ab12 in /r/wt.")
         XCTAssertFalse(m.failed)
+    }
+
+    func testHarnessReportsHaveAChatDestination() throws {
+        let message = AgentMessage(from: "h-1a2b3c4d", fromName: "Codex",
+                                   text: "Harness agent \"Audit\" (chat h-1a2b3c4d) stopped with an error. Its result:\n\nBuild failed.")
+        let report = try XCTUnwrap(WallMessage(CanvasController.format(message)))
+        XCTAssertTrue(report.isChat)
+        XCTAssertEqual(report.sourceID, "h-1a2b3c4d")
+        XCTAssertEqual(report.shown, "Build failed.")
+        XCTAssertTrue(report.failed)
     }
 
     func testPlainMessagesStayPlain() {

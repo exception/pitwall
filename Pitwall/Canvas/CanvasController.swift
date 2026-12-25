@@ -1090,7 +1090,10 @@ final class CanvasController: NSObject {
                 msg = AgentMessage(from: from, fromName: src.displayName, text: text)
                 if [.logs, .pr, .run].contains(src.kind) { msg.noReply = true }
             }
-            s.send(Self.format(msg))
+            // A Codex question consumes the next user answer. A report from
+            // another agent should wait for the turn, never answer for them.
+            if s.state == .waiting { s.queued.append(Self.format(msg)) }
+            else { s.send(Self.format(msg)) }
             return .success(.delivered)
         }
         guard let (b, target) = store.findTile(to) else { return .failure(PortalError("No such tile")) }
@@ -1192,8 +1195,9 @@ final class CanvasController: NSObject {
     }
 
     static func format(_ m: AgentMessage) -> String {
-        if m.noReply == true { return "[Pitwall message from \"\(m.fromName)\" (tile \(m.from))] \(m.text)" }
-        return "[Pitwall message from \"\(m.fromName)\" (tile \(m.from)); reply with the pitwall send_message tool] \(m.text)"
+        let kind = m.from.hasPrefix("h-") ? "chat" : "tile"
+        let reply = m.noReply == true ? "" : "; reply with the pitwall send_message tool"
+        return "[Pitwall message from \"\(m.fromName)\" (\(kind) \(m.from))\(reply)] \(m.text)"
     }
 
     // MARK: Agent status
@@ -1920,7 +1924,7 @@ final class CanvasController: NSObject {
     /// Prompts that block on the user, recognized from the end of the output.
     /// These appear before (or without) hooks, e.g. Claude's folder-trust check.
     static let blockingPrompts: [(pattern: String, message: String)] = [
-        ("trust this folder|trust the files in this folder|Quick safety check", "Asking you to trust this folder"),
+        ("trust this folder|trust the files in this folder|trust the contents of this (directory|folder)|trust this (directory|project)|Quick safety check", "Asking you to trust this folder"),
         ("Do you want to proceed\\?|Do you want to make this edit|Do you want to create|Do you want to allow", "Waiting for your permission"),
         ("Allow command\\?|Approve this command|\\[y/N\\]|\\(y/n\\)", "Waiting for your approval"),
     ]
@@ -2077,7 +2081,7 @@ enum AgentKind: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .claude: return ClaudeIntegration.command(task: task, images: images, model: model, effort: effort)
         case .codex:
-            var cmd = "codex"
+            var cmd = CodexEngine.terminalCommand
             if let model, !model.isEmpty { cmd += " -m " + shellQuote(model) }
             if let effort, !effort.isEmpty { cmd += " -c " + shellQuote("model_reasoning_effort=" + effort) }
             for i in images { cmd += " --image " + shellQuote(i.path) }
@@ -2102,7 +2106,7 @@ enum AgentKind: String, Codable, CaseIterable, Identifiable {
         if t.claudeSession != nil || program == "claude" {
             return ClaudeIntegration.resumeCommand(launchedWith: t.command, session: t.claudeSession, transcript: t.claudeTranscript)
         }
-        return program == "codex" ? "codex resume" : nil
+        return program == "codex" ? CodexEngine.terminalCommand + " resume" : nil
     }
 }
 

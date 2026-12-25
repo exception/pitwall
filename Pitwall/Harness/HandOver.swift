@@ -16,7 +16,7 @@ extension HarnessSession {
         var command: String
         switch engine.kind {
         case .claude: command = ClaudeIntegration.resumeCommand(launchedWith: nil, session: sid, transcript: nil)
-        case .codex: command = "codex resume " + shellQuote(sid)
+        case .codex: command = CodexEngine.terminalCommand + " resume " + shellQuote(sid)
         }
         if remote, engine.kind == .claude { command += " --remote-control " + shellQuote(r.displayTitle) }
         // The chat's engine stops; the next message here resumes it again.

@@ -530,6 +530,36 @@ PITWALL_FAKE_ARGV_LOG=$PWD/$OUT/argv.log exec python3 $PWD/scripts/fake-engine.p
   check "accept went to Codex and the turn finished" 'grep -q "\"decision\":\"accept\"" $PITWALL_HOME/chats/$ID.log && $H ui chatstate | grep -q "^done"'
   $H ui snapshot $PWD/$OUT/harness-codex.png >/dev/null
 
+  # 4. Real start_agent requests through MCP, with both engines replaying fixtures.
+  # A new child stays in Harness, keeps the caller selected and can report back.
+  local BEFORE=$($H tile list | python3 -c 'import json,sys; print([t["id"] for t in json.load(sys.stdin)])')
+  local DELEGATOR=$($H ui chat "--agent claude Coordinate a review")
+  wait_chat waiting 10; $H ui pick Blue >/dev/null; wait_chat done 10
+  local CHILD=$(as_chat $DELEGATOR start_agent '{"agent":"codex","model":"gpt-6-luna","effort":"high","task":"Review changes","worktree":false}' | grep -o 'h-[0-9a-f]\{8\}' | head -1)
+  sleep 2
+  check "Claude delegated to a Codex chat without changing selection" '[[ $CHILD == h-* && $($H ui chat "--same " | tr -d "\"") == $DELEGATOR ]]'
+  check "parent and child can find one another" '[[ $(relation $DELEGATOR $CHILD) == started && $(relation $CHILD $DELEGATOR) == "started you" ]]'
+  $H ui snapshot $PWD/$OUT/harness-child-waiting.png >/dev/null
+  $H ui chat "--open $CHILD" >/dev/null
+  wait_chat waiting 10
+  check "child approval waits in Harness" '$H ui chatstate | grep -q "^waiting"'
+  check "child uses the requested model and effort" 'grep "turn.*start" $PITWALL_HOME/chats/$CHILD.log | grep gpt-6-luna | grep -q high'
+  $H ui answer allow >/dev/null
+  wait_chat done 10; sleep 1
+  $H ui snapshot $PWD/$OUT/harness-child.png >/dev/null
+  check "Codex result delivered to Claude once" '[[ $(grep -c "chat $CHILD.*Ran .*cx_accept.txt" $PITWALL_HOME/chats/$DELEGATOR.log) == 1 ]]'
+  $H ui chat "--open $DELEGATOR" >/dev/null; sleep 0.6
+  $H ui snapshot $PWD/$OUT/harness-report.png >/dev/null
+  local REVERSE=$(as_chat $ID start_agent '{"agent":"claude","task":"Choose a colour","worktree":false}' | grep -o 'h-[0-9a-f]\{8\}' | head -1)
+  $H ui chat "--open $REVERSE" >/dev/null
+  wait_chat waiting 10; $H ui pick Blue >/dev/null; wait_chat done 10; sleep 1
+  check "Claude result delivered to Codex" '[[ $REVERSE == h-* ]] && grep -q "chat $REVERSE.*Blue" $PITWALL_HOME/chats/$ID.log'
+  local AFTER=$($H tile list | python3 -c 'import json,sys; print([t["id"] for t in json.load(sys.stdin)])')
+  check "neither provider creates a tile or switches to Code" '[[ $BEFORE == $AFTER ]] && $H ui windows | grep -q "\"mode\":\"harness\""'
+  stop_app; start_app
+  $H ui chat "--open $CHILD" >/dev/null; sleep 1
+  check "opening a child after restart does not resend its answer" '[[ $(grep -c "chat $CHILD.*Ran .*cx_accept.txt" $PITWALL_HOME/chats/$DELEGATOR.log) == 1 ]]'
+
   unset PITWALL_CLAUDE_BIN PITWALL_CODEX_BIN
   stop_app
 }

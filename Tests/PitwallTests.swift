@@ -207,7 +207,7 @@ final class PitwallTests: XCTestCase {
     func testRelaunchOfOtherTiles() {
         var t = Tile(kind: .agent, frame: .zero)
         t.command = AgentKind.codex.command(task: "fix this")
-        XCTAssertEqual(AgentKind.relaunchCommand(for: t), "codex resume")
+        XCTAssertEqual(AgentKind.relaunchCommand(for: t), CodexEngine.terminalCommand + " resume")
         t.command = "aider --message 'fix this'"
         XCTAssertNil(AgentKind.relaunchCommand(for: t))
         t.command = nil

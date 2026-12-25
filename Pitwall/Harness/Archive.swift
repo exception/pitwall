@@ -238,12 +238,13 @@ final class ArchiveHints: ObservableObject {
         var next: [String: ArchiveHint] = [:]
         for b in store.boards {
             guard let h = b.harness else { continue }
+            let busyParents = Set(h.activeSessions.filter(ArchiveHeuristics.busy).compactMap { $0.delegation?.parentID })
             let started = Dictionary(grouping: b.tiles.filter { $0.delegatedBy != nil }, by: { $0.delegatedBy! })
             for r in h.sessions where !r.isArchived && r.favorite != true && !ArchiveHeuristics.busy(r) {
                 guard now.timeIntervalSince(r.lastActiveAt) >= ArchiveHeuristics.settle else { continue }
                 var sig = ArchiveHeuristics.Signals()
                 let kids = started[r.id] ?? []
-                sig.busyWork = kids.contains { $0.kind == .agent && ($0.state == .working || $0.state == .waiting) }
+                sig.busyWork = busyParents.contains(r.id) || kids.contains { $0.kind == .agent && ($0.state == .working || $0.state == .waiting) }
                 if let live = HarnessSessions.shared.existing(r.id), AppModel.liveBusy(live) { sig.busyWork = true }
                 // A PR it followed on the wall.
                 if let t = kids.last(where: { $0.kind == .pr }), let st = ArchiveHeuristics.prState(fromTileStatus: t.statusMessage) {

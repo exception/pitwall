@@ -49,11 +49,21 @@ final class CodexEngine: ChatEngine {
 
     // MARK: Launch
 
+    /// These plugins deliver notifications to Warp. Its Claude hook can return
+    /// terminalSequence, which is not valid Codex hook output. Only override
+    /// them in Pitwall processes, leaving all other integrations and hooks alone.
+    static let launchOptions = [
+        "-c", "plugins.warp@claude-code-warp.enabled=false",
+        "-c", "plugins.warp@codex-warp.enabled=false",
+    ]
+    static var terminalCommand: String { (["codex"] + launchOptions).map(shellQuote).joined(separator: " ") }
+    static var serverArguments: [String] { ["app-server"] + launchOptions }
+
     func launch(_ s: HarnessSession, resume: Bool) -> ChatLink.Start {
         // A fresh process knows no turn; replayed state is history.
         turnID = nil
         pending = [:]
-        return ChatLink.Start(argv: [HarnessSessions.binary("codex"), "app-server"], cwd: s.record?.cwd, env: s.agent?.env ?? [:])
+        return ChatLink.Start(argv: [HarnessSessions.binary("codex")] + Self.serverArguments, cwd: s.record?.cwd, env: s.agent?.env ?? [:])
     }
 
     func handshake(_ s: HarnessSession) -> [Data] {
@@ -151,10 +161,10 @@ final class CodexEngine: ChatEngine {
                                                          outputTokens: totalOutput - outputAtTurnStart))))
             s.liveText = ""
             s.setState(status == "failed" ? .error : status == "interrupted" ? .idle : .done)
-            if let last = s.items.last(where: { if case .assistant = $0.kind { return true }; return false }),
-               case .assistant(let text) = last.kind {
-                s.updateRecord { $0.preview = String(text.prefix(140)) }
-            }
+            let failed = status == "failed" || status == "interrupted"
+            let answer = failed ? (t["error"] as? [String: Any])?["message"] as? String : s.currentAnswer
+            s.reportDelegatedTurn(answer, failed: failed)
+            if let answer { s.updateRecord { $0.preview = String(answer.prefix(140)) } }
             flushQueue(s)
         case "item/started":
             itemStarted(params["item"] as? [String: Any] ?? [:], s)
@@ -222,7 +232,10 @@ final class CodexEngine: ChatEngine {
                 needsThread = true
             } else if method != "model/list" && method != "skills/list" {
                 s.append(ChatItem(id: "err-\(id)", kind: .notice(msg, isError: true)))
-                if method == "turn/start" || method == "turn/steer" { s.setState(.error) }
+                if method == "turn/start" || method == "turn/steer" || method == "thread/start" {
+                    s.setState(.error)
+                    if method != "turn/steer" { s.reportDelegatedTurn(msg, failed: true) }
+                }
             }
             return
         }
@@ -656,6 +669,12 @@ final class CodexEngine: ChatEngine {
             }
         }
         var config: [String: Any] = ["mcp_servers": servers, "features": ["apps": false]]
+        // Starting a writable app-server thread can otherwise persist trust
+        // for the entire repository. A worktree created by an agent gets no
+        // implicit trust in its local configuration. Keep this thread-scoped.
+        if let record = s.record, record.delegation?.branch != nil, let cwd = record.cwd {
+            config["projects"] = [cwd: ["trust_level": "untrusted"]]
+        }
         let off = s.skillsOff(in: skills)
         if !off.isEmpty { config["skills"] = ["config": off.map { ["name": $0, "enabled": false] }] }
         return config

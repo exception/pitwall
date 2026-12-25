@@ -19,7 +19,7 @@ struct HarnessData: Codable, Equatable {
     /// The workspace's loadout defaults for its agents.
     var defaults: LoadoutFields?
     /// Sidebar sections ("favorites", "recent", "agents") and chats whose
-    /// wall agents are folded away.
+    /// delegated work is folded away.
     var collapsed: [String]?
     /// Chats the user linked so their agents can see and message each other.
     var chatLinks: [ChatPair]?
@@ -89,6 +89,8 @@ struct HarnessSessionRecord: Codable, Identifiable, Equatable {
     var tokensUsed: Int?
     /// Started as a copy of another chat's conversation (through one of its turns).
     var forkedFrom: ForkPoint?
+    /// A task started by another Harness chat in this workspace.
+    var delegation: ChatDelegation?
     /// Moved to a terminal tile on the wall (its id).
     var movedToTile: String?
     /// The paired channel that sent the latest chat message.
@@ -110,7 +112,65 @@ struct HarnessSessionRecord: Codable, Identifiable, Equatable {
     var isArchived: Bool { archivedAt != nil }
 }
 
+struct ChatDelegation: Codable, Equatable {
+    let parentID: String
+    let branch: String?
+    /// The daemon log is replayed on reconnect. Only newer results go back.
+    var reportedThrough = -1
+}
+
 extension HarnessData {
+    @discardableResult
+    mutating func addAgent(engine: EngineKind) -> String {
+        let base = engine == .claude ? "Claude" : "Codex"
+        let taken = Set(agents.map(\.name))
+        var name = base
+        var n = 2
+        while taken.contains(name) { name = "\(base) \(n)"; n += 1 }
+        let used = Set(agents.map(\.colorIndex))
+        let color = (1..<Theme.boardColors.count).first { !used.contains($0) } ?? agents.count
+        let a = HarnessAgent(name: name, engine: engine, colorIndex: color)
+        agents.append(a)
+        return a.id
+    }
+
+    /// Use the requested provider, even if the workspace also has a local
+    /// agent. Per-task choices belong to the child, never the shared agent.
+    mutating func delegate(from parent: String, engine: EngineKind, task: String,
+                           cwd: String, branch: String?, model: String?, effort: String?) -> String? {
+        guard session(parent) != nil else { return nil }
+        let agentID = agents.first { $0.engine == engine && $0.local == nil }?.id ?? addAgent(engine: engine)
+        var child = HarnessSessionRecord(agentID: agentID, title: ClaudeIntegration.name(fromTask: task),
+                                         cwd: cwd, model: model, effort: effort, state: .working)
+        child.delegation = ChatDelegation(parentID: parent, branch: branch)
+        sessions.append(child)
+        return child.id
+    }
+
+    func children(of parent: String) -> [HarnessSessionRecord] {
+        sessions.filter { !$0.isArchived && $0.delegation?.parentID == parent }
+    }
+
+    /// Favorites and requests for input already have their own sections.
+    /// If a parent is archived, its active children stay visible as normal chats.
+    var sidebarChildren: [String: [HarnessSessionRecord]] {
+        let active = activeSessions
+        let ids = Set(active.map(\.id))
+        var nested: [String: [HarnessSessionRecord]] = [:]
+        for chat in active where chat.favorite != true && chat.needsYou != true && chat.state != .waiting {
+            if let parent = chat.delegation?.parentID, ids.contains(parent) {
+                nested[parent, default: []].append(chat)
+            }
+        }
+        return nested
+    }
+
+    func relation(from id: String, to peer: HarnessSessionRecord) -> String {
+        if peer.delegation?.parentID == id { return "started" }
+        if session(id)?.delegation?.parentID == peer.id { return "started you" }
+        return chatsLinked(id, peer.id) ? "paired" : "workspace"
+    }
+
     func agent(_ id: String) -> HarnessAgent? { agents.first { $0.id == id } }
     func session(_ id: String) -> HarnessSessionRecord? { sessions.first { $0.id == id } }
 
@@ -135,8 +195,11 @@ extension HarnessData {
         return nil
     }
 
-    /// Forgets a deleted chat's links.
+    /// Keep child conversations accessible when their parent is deleted.
     mutating func dropChatLinks(_ id: String) {
+        for i in sessions.indices where sessions[i].delegation?.parentID == id {
+            sessions[i].delegation = nil
+        }
         let l = (chatLinks ?? []).filter { !$0.involves(id) }
         chatLinks = l.isEmpty ? nil : l
     }

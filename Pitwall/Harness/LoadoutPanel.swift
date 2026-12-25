@@ -131,10 +131,10 @@ struct LoadoutPanel: View {
     }
 
     private var workSummary: String {
-        let tiles = model.store.delegated(by: session.id)
-        let busy = tiles.filter { $0.state == .working }.count
-        if tiles.isEmpty { return "None" }
-        return busy > 0 ? "\(busy) working  \(tiles.count) linked" : "\(tiles.count) linked"
+        let states = model.store.delegated(by: session.id).map(\.state) + model.harness.children(of: session.id).map(\.state)
+        let busy = states.filter { $0 == .working }.count
+        if states.isEmpty { return "None" }
+        return busy > 0 ? "\(busy) working  \(states.count) linked" : "\(states.count) linked"
     }
 
     // MARK: Model, effort, permissions

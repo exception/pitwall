@@ -1,28 +1,26 @@
 import SwiftUI
 
-/// A message a wall tile sent a harness chat, as Pitwall typed it:
-/// `[Pitwall message from "Name" (tile t-…)…] text`.
+/// A message from a tile or another Harness chat, as Pitwall sent it.
 struct WallMessage {
     var from: String
-    var tileID: String
+    var sourceID: String
     var text: String
+    var isChat: Bool { sourceID.hasPrefix("h-") }
 
     init?(_ raw: String) {
-        guard raw.hasPrefix("[Pitwall message from \""),
-              let m = raw.range(of: #"^\[Pitwall message from "(.*?)" \(tile (t-[0-9a-z]+)\)[^\]]*\] ?"#, options: .regularExpression)
+        guard let match = raw.firstMatch(of: #/^\[Pitwall message from "(.*?)" \((?:tile|chat) ([th]-[0-9a-z]+)\)[^\]]*\] ?/#)
         else { return nil }
-        let head = String(raw[m])
-        guard let q1 = head.range(of: "\""), let q2 = head.range(of: "\" (tile ", range: q1.upperBound..<head.endIndex),
-              let t = head.range(of: "t-[0-9a-z]+", options: .regularExpression, range: q2.upperBound..<head.endIndex) else { return nil }
-        from = String(head[q1.upperBound..<q2.lowerBound])
-        tileID = String(head[t])
-        text = String(raw[m.upperBound...])
+        from = String(match.1)
+        sourceID = String(match.2)
+        text = String(raw[match.range.upperBound...])
     }
+
+    private var isReport: Bool { text.hasPrefix("Wall agent \"") || text.hasPrefix("Harness agent \"") }
 
     /// What the card shows: a report's result without the line the model needs
     /// ("Wall agent "X" (tile …) finished its turn."), which the header says.
     var shown: String {
-        guard text.hasPrefix("Wall agent \"") else { return text }
+        guard isReport else { return text }
         if let r = text.range(of: " Its result:\n\n") {
             let note = text[..<r.lowerBound].range(of: " Its work is on branch ").map { String(text[$0.lowerBound..<r.lowerBound]).trimmingCharacters(in: .whitespaces) }
             return String(text[r.upperBound...]) + (note.map { "\n\n" + $0 } ?? "")
@@ -30,25 +28,36 @@ struct WallMessage {
         return text
     }
 
-    var failed: Bool { text.hasPrefix("Wall agent \"") && text.contains(") stopped with an error.") }
+    var failed: Bool { isReport && text.contains(") stopped with an error.") }
 }
 
-/// A wall agent's report in the chat: who it's from, what it said, a way to it.
+/// An agent report with a shortcut to the original conversation or tile.
 struct WallMessageCard: View {
     let message: WallMessage
     @State private var open = false
 
     var body: some View {
-        let tile = Store.shared.findTile(message.tileID)?.tile
+        let tile = Store.shared.findTile(message.sourceID)?.tile
+        let chat = Store.shared.findChat(message.sourceID)
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Image(systemName: "rectangle.on.rectangle.angled").font(.system(size: 12)).foregroundStyle(.secondary)
-                Text(message.failed ? "Wall agent failed" : "From the wall").font(.system(size: 12, weight: .semibold))
-                Text(message.from).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
-                if let s = tile?.state { WorkDot(state: s) }
+                if let agent = chat?.agent {
+                    PickerIcon.engine(agent.engine).image(size: 15)
+                } else {
+                    Image(systemName: message.isChat ? "bubble.left" : "rectangle.on.rectangle.angled")
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                }
+                Text(message.failed ? "Agent failed" : chat?.agent?.name ?? (message.isChat ? "From chat" : "From the wall"))
+                    .font(.system(size: 12, weight: .semibold))
+                Text(chat?.chat.displayTitle ?? message.from)
+                    .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+                if let s = tile?.state ?? chat?.chat.state { WorkDot(state: s) }
                 Spacer(minLength: 0)
-                if tile != nil {
-                    Button("Show on wall") { AppModel.current?.showOnWall(message.tileID) }.buttonStyle(.action(.secondary))
+                if let chat {
+                    Button("Open chat") { AppModel.current?.openChat(board: chat.board.id, session: chat.chat.id) }
+                        .buttonStyle(.action(.secondary))
+                } else if tile != nil {
+                    Button("Show on wall") { AppModel.current?.showOnWall(message.sourceID) }.buttonStyle(.action(.secondary))
                 }
             }
             Text(message.shown).font(.system(size: 13)).foregroundStyle(.primary.opacity(0.85))
@@ -81,17 +90,31 @@ struct WorkDot: View {
     }
 }
 
-/// The tiles a chat started (wall agents, waits, previews), for the loadout panel.
+/// Delegated chats and wall tools in the loadout panel.
 struct WorkList: View {
     let chatID: String
     @ObservedObject var model: AppModel
 
     var body: some View {
         let tiles = model.store.delegated(by: chatID)
+        let children = model.harness.children(of: chatID)
         VStack(alignment: .leading, spacing: 6) {
-            if tiles.isEmpty {
-                Text("Nothing on the wall yet. Ask this agent to hand work off and it starts wall agents with start_agent; their results come back here.")
+            if tiles.isEmpty && children.isEmpty {
+                Text("Delegated chats and tools opened on the wall will appear here.")
                     .font(.system(size: 12)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(children) { child in
+                Button { model.selectSession(child.id) } label: {
+                    HStack(spacing: 8) {
+                        if let agent = model.harness.agent(child.agentID) { PickerIcon.engine(agent.engine).image(size: 15) }
+                        Text(child.displayTitle).font(.system(size: 12.5, weight: .medium)).lineLimit(1)
+                        Spacer(minLength: 0)
+                        WorkDot(state: child.state)
+                    }
+                    .padding(.vertical, 4).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Open chat")
             }
             ForEach(tiles) { t in
                 Button { model.showOnWall(t.id) } label: {
@@ -117,6 +140,6 @@ struct WorkList: View {
         if let m = t.statusMessage, !m.isEmpty { parts.append(m) }
         else { parts.append(t.state == .working ? "Working" : t.state == .done ? "Done" : t.state == .error ? "Failed" : t.state == .waiting ? "Needs you" : "Idle") }
         if let b = t.branch { parts.append(b) }
-        return parts.joined(separator: " · ")
+        return parts.joined(separator: "  ")
     }
 }
