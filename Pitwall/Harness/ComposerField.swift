@@ -266,13 +266,17 @@ final class ChipLayout: NSLayoutManager {
         for (range, engine) in chips where NSMaxRange(range) <= length {
             let g = glyphRange(forCharacterRange: range, actualCharacterRange: nil)
             guard NSIntersectionRange(g, shown).length > 0 else { continue }
-            var r = boundingRect(forGlyphRange: g, in: c).offsetBy(dx: origin.x, dy: origin.y)
-            r.size.height = lineFragmentUsedRect(forGlyphAt: g.location, effectiveRange: nil).height - ComposerField.Coordinator.lineSpacing
-            let box = r.insetBy(dx: 0.5, dy: -1)
+            let r = boundingRect(forGlyphRange: g, in: c).offsetBy(dx: origin.x, dy: origin.y)
+            // Centred on the capitals, not the line: a line has more room above its letters than below.
+            let font = textStorage?.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont ?? .systemFont(ofSize: 14)
+            let baseline = lineFragmentRect(forGlyphAt: g.location, effectiveRange: nil).minY + location(forGlyphAt: g.location).y + origin.y
+            let middle = baseline - font.capHeight / 2
+            let high = ceil(font.pointSize * 1.32)
+            let box = NSRect(x: r.minX + 0.5, y: middle - high / 2, width: r.width - 1, height: high)
             NSColor.labelColor.withAlphaComponent(0.1).setFill()
             NSBezierPath(roundedRect: box, xRadius: 5, yRadius: 5).fill()
             let side: CGFloat = 13
-            let spot = NSRect(x: box.minX + 5, y: box.midY - side / 2, width: side, height: side)
+            let spot = NSRect(x: box.minX + 5.5, y: middle - side / 2, width: side, height: side)
             let logo = ModelMention.logo(engine)
             if engine == .codex {
                 NSImage(size: spot.size, flipped: false) { b in
