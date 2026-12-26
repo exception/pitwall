@@ -258,6 +258,13 @@ enum LoadoutCatalog {
     /// servers, the folder's `.mcp.json`, enabled plugins' servers, and Codex's
     /// own. The first definition of a name wins.
     static func integrations(cwd: String?, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [IntegrationInfo] {
+        var seen = Set<String>()
+        return configuredIntegrations(cwd: cwd, home: home).filter { seen.insert($0.name).inserted }
+    }
+
+    /// Settings needs both registrations when the agents share a server name.
+    /// Only the chat loadout resolves those to one definition.
+    static func configuredIntegrations(cwd: String?, home: URL) -> [IntegrationInfo] {
         var out: [IntegrationInfo] = []
         func add(_ servers: Any?, _ source: String, kind: IntegrationInfo.Kind = .server) {
             guard let servers = servers as? [String: Any] else { return }
@@ -304,8 +311,7 @@ enum LoadoutCatalog {
         for name in (claudeConfig["claudeAiMcpEverConnected"] as? [String] ?? []).sorted() where name != "claude.ai Claude Code Remote" {
             out.append(IntegrationInfo(name: name, source: "claude.ai", spec: [:], kind: .connector, defaultOn: true))
         }
-        var seen = Set<String>()
-        return out.filter { seen.insert($0.name).inserted }
+        return out
     }
 
     /// `[mcp_servers.<name>]` tables in `~/.codex/config.toml`: the keys

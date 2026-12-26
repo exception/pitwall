@@ -3,13 +3,13 @@ import AppKit
 
 struct SettingsView: View {
     enum Section: String, CaseIterable, Identifiable {
-        case workspace, workflows, appearance, canvas, terminal, notifications, agents, insights, data, away, macs
+        case workspace, workflows, appearance, canvas, terminal, notifications, agents, tools, insights, data, away, macs
         var id: String { rawValue }
 
         var group: String {
             switch self {
             case .appearance, .canvas, .terminal, .notifications: "General"
-            case .agents, .insights, .data: "Pitwall"
+            case .agents, .tools, .insights, .data: "Pitwall"
             case .workspace, .workflows: "Workspace"
             case .away, .macs: "Connections"
             }
@@ -22,6 +22,7 @@ struct SettingsView: View {
             case .appearance: "Appearance"
             case .canvas: "Canvas & motion"
             case .agents: "Agents & models"
+            case .tools: "MCP & tools"
             case .notifications: "Notifications"
             case .away: "Away"
             case .macs: "Macs"
@@ -38,6 +39,7 @@ struct SettingsView: View {
             case .appearance: "paintpalette"
             case .canvas: "square.grid.2x2"
             case .agents: "cpu"
+            case .tools: "puzzlepiece.extension"
             case .notifications: "bell"
             case .away: "antenna.radiowaves.left.and.right"
             case .macs: "laptopcomputer"
@@ -56,6 +58,7 @@ struct SettingsView: View {
             case .terminal: "shell font size ghostty compatibility"
             case .notifications: "sound dock toast alerts badge"
             case .agents: "worktree effort reasoning claude codex prompts chat spend subagent portal"
+            case .tools: "servers integrations connectors claude codex login sign in authentication status health"
             case .insights: "review suggestions schedule activity ollama"
             case .data: "privacy tracking telemetry retention recording clear history metrics"
             case .away: "phone telegram slack approvals"
@@ -182,6 +185,7 @@ struct SettingsView: View {
         case .appearance: appearance
         case .canvas: canvas
         case .agents: agents
+        case .tools: ToolsSettings(board: model.board).id(model.boardID)
         case .notifications: notifications
         case .away: AwaySettings(prefs: prefs)
         case .macs: MacsSettings()

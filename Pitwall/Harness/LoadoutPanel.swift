@@ -334,9 +334,11 @@ struct LoadoutPanel: View {
                     .font(.system(size: 12)).foregroundStyle(.tertiary)
             }
             Text(isClaude
-                 ? "Only what's on here loads. Connectors from your Claude account don't load in harness chats."
+                 ? "Only what's on here loads."
                  : "Only what's on here loads. ChatGPT apps don't load in harness chats.")
                 .font(.system(size: 11)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+            Button("Check MCP servers…") { model.showSettings(.tools) }
+                .buttonStyle(.link).font(.system(size: 12))
         }
     }
 

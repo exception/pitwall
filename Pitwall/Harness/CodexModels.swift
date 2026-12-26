@@ -42,54 +42,8 @@ final class CodexModels: ObservableObject {
         }
     }
 
-    /// One short-lived app-server: initialize, model/list, done. Through a
-    /// login shell, so it finds the same `codex` as the user's terminal.
     private static func fetch() -> [[String: Any]]? {
-        let p = Process()
-        let bin = HarnessSessions.binary("codex")
-        if bin.hasPrefix("/") {
-            p.executableURL = URL(fileURLWithPath: bin)
-            p.arguments = CodexEngine.serverArguments
-        } else {
-            let shell = ProcessInfo.processInfo.environment["SHELL"].flatMap { $0.isEmpty ? nil : $0 } ?? "/bin/zsh"
-            p.executableURL = URL(fileURLWithPath: shell)
-            let command = ([bin] + CodexEngine.serverArguments).map(shellQuote).joined(separator: " ")
-            p.arguments = ["-l", "-c", "exec " + command]
-        }
-        let input = Pipe(), output = Pipe()
-        p.standardInput = input
-        p.standardOutput = output
-        p.standardError = FileHandle.nullDevice
-        do { try p.run() } catch { return nil }
-        defer { if p.isRunning { p.terminate() } }
-        let lines: [[String: Any]] = [
-            ["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["clientInfo": ["name": "pitwall", "version": CodexEngine.appVersion]]],
-            ["jsonrpc": "2.0", "method": "initialized"],
-            ["jsonrpc": "2.0", "id": 2, "method": "model/list", "params": [String: Any]()],
-        ]
-        for l in lines {
-            guard let d = try? JSONSerialization.data(withJSONObject: l) else { return nil }
-            input.fileHandleForWriting.write(d + Data("\n".utf8))
-        }
-        // Read until the model/list reply, for at most 20 seconds.
-        let deadline = Date().addingTimeInterval(20)
-        var buffer = Data()
-        let fd = output.fileHandleForReading.fileDescriptor
-        var chunk = [UInt8](repeating: 0, count: 65536)
-        while Date() < deadline {
-            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            guard poll(&pfd, 1, 500) >= 0 else { return nil }
-            if pfd.revents == 0 { continue }
-            let n = read(fd, &chunk, chunk.count)
-            if n <= 0 { return nil }
-            buffer.append(contentsOf: chunk[0..<n])
-            while let nl = buffer.firstIndex(of: 0x0A) {
-                let line = buffer[buffer.startIndex..<nl]
-                buffer.removeSubrange(buffer.startIndex...nl)
-                guard let o = try? JSONSerialization.jsonObject(with: line) as? [String: Any], o["id"] as? Int == 2 else { continue }
-                return (o["result"] as? [String: Any])?["data"] as? [[String: Any]]
-            }
-        }
-        return nil
+        try? AgentProbe(.codex, arguments: CodexEngine.serverArguments, cwd: nil, timeout: .seconds(20),
+                        usesStdin: true).codexList("model/list")
     }
 }
