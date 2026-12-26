@@ -285,13 +285,62 @@ final class SubagentTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(start), 0.25)
     }
 
+    func testTranscriptRowsKeepStandaloneApprovalsUntilTheirToolArrives() {
+        let s = session(ClaudeEngine())
+        s.append(tool("parent"))
+        s.append(ask("request", tool: "step"))
+        XCTAssertEqual(s.transcriptRows.map(\.id), ["parent", "request"])
+
+        s.append(tool("step", parent: "parent"))
+        XCTAssertEqual(s.transcriptRows.map(\.id), ["parent"])
+        XCTAssertTrue(s.needsAnswer(under: "parent"))
+        s.append(tool("step"))
+        XCTAssertEqual(s.transcriptRows.map(\.id), ["parent", "step"])
+        XCTAssertEqual(s.ask(forTool: "step")?.requestID, "request")
+    }
+
+    func testStreamingLeavesTranscriptObserversIdleUntilAStepChanges() {
+        let s = session(ClaudeEngine())
+        s.setState(.working)
+        s.append(tool("parent"))
+        var transcriptChanges = 0
+        var liveChanges = 0
+        let transcript = s.objectWillChange.sink { transcriptChanges += 1 }
+        let live = s.live.objectWillChange.sink { liveChanges += 1 }
+        defer { transcript.cancel(); live.cancel() }
+
+        s.liveThinking = true
+        s.stream("Planning", tokens: 2)
+        XCTAssertEqual(s.live.text, "Planning")
+        XCTAssertEqual(s.live.tokens, 2)
+        XCTAssertEqual(s.activity?.phase, .thinking)
+        s.liveThinking = false
+        s.liveText = "Reply"
+        XCTAssertEqual(s.activity?.phase, .writing)
+        let beforeTokens = liveChanges
+        s.turnTokens = 10
+        XCTAssertGreaterThan(liveChanges, beforeTokens)
+        XCTAssertEqual(transcriptChanges, 0, "Streaming should not wake the historical rows")
+
+        s.append(tool("step", parent: "parent"))
+        XCTAssertGreaterThan(transcriptChanges, 0)
+        let beforeAsk = transcriptChanges
+        s.append(ask("request", tool: "step"))
+        XCTAssertGreaterThan(transcriptChanges, beforeAsk)
+        XCTAssertTrue(s.needsAnswer(under: "parent"))
+        let beforeAnswer = transcriptChanges
+        s.update("request") { $0 = self.ask("request", tool: "step", .allow) }
+        XCTAssertGreaterThan(transcriptChanges, beforeAnswer)
+        XCTAssertFalse(s.needsAnswer(under: "parent"))
+    }
+
     func testStreamedTextShowsInBatchesAndNeverAfterItsMessage() {
         let s = session(ClaudeEngine())
         func delta(_ t: String) {
             feed(s, "o", ["type": "stream_event", "event": ["type": "content_block_delta", "delta": ["type": "text_delta", "text": t]]])
         }
         var published = 0
-        let watch = s.$liveText.dropFirst().sink { _ in published += 1 }
+        let watch = s.live.$text.dropFirst().sink { _ in published += 1 }
         defer { watch.cancel() }
         delta("a")
         XCTAssertEqual(s.liveText, "a", "the first words show right away")

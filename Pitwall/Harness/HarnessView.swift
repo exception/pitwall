@@ -1159,6 +1159,48 @@ struct DeleteChatAlert: ViewModifier {
 
 // MARK: Chat
 
+struct LiveReply: View {
+    @ObservedObject var output: HarnessSession.LiveOutput
+    var preview = false
+
+    var body: some View {
+        if !output.text.isEmpty {
+            if preview {
+                if !output.thinking { Text(output.text).textSelection(.enabled) }
+            } else if output.thinking {
+                ThinkingView(text: output.text, live: true)
+            } else {
+                MessageText(text: output.text, streaming: true)
+            }
+        }
+    }
+}
+
+/// Keep following even when the live row is offscreen in the lazy stack.
+private struct FollowLiveReply: ViewModifier {
+    @ObservedObject var output: HarnessSession.LiveOutput
+    let follow: () -> Void
+
+    func body(content: Content) -> some View {
+        content.onChange(of: output.text.count / 40) { _, _ in follow() }
+    }
+}
+
+private struct ChatActivity: View {
+    @ObservedObject var session: HarnessSession
+    @ObservedObject var output: HarnessSession.LiveOutput
+    let tint: Color
+
+    var body: some View {
+        if let activity = session.activity {
+            ActivityBar(activity: activity, tint: tint, tokens: output.tokens,
+                        persistent: session.turnEffort == "persistent", connectors: session.connectors,
+                        jump: { session.revealTool = $0 })
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+}
+
 struct ChatPane: View {
     @ObservedObject var model: AppModel
     @ObservedObject var session: HarnessSession
@@ -1236,9 +1278,12 @@ struct ChatPane: View {
                                         .disabled(model.harness.session(transfer.source) == nil)
                                 }.foregroundStyle(.secondary)
                             }
-                            // Subagents' steps nest under the call that started them.
-                            ForEach(session.items.filter { $0.parent == nil }) { item in
-                                ChatItemView(item: item, session: session, annotated: { _, copy in attach([copy]) })
+                            ForEach(session.transcriptRows) { item in
+                                // Give LazyVStack one child per ID. Otherwise scrollTo
+                                // evaluates every message to count the conditional views.
+                                VStack(alignment: .leading, spacing: 0) {
+                                    ChatItemView(item: item, session: session, annotated: { _, copy in attach([copy]) })
+                                }
                                     .contextMenu {
                                         if case .assistant(let text) = item.kind {
                                             Button("Quote in reply") {
@@ -1260,10 +1305,7 @@ struct ChatPane: View {
                             ForEach(session.shellRuns) { run in
                                 ShellRunCard(run: run, session: session, agentName: agent?.name ?? "the agent").id(run.id)
                             }
-                            if !session.liveText.isEmpty {
-                                (session.liveThinking ? AnyView(ThinkingView(text: session.liveText, live: true)) : AnyView(MessageText(text: session.liveText, streaming: true)))
-                                    .id("live")
-                            }
+                            LiveReply(output: session.live).id("live")
                             Color.clear.frame(height: 8).id("bottom")
                         }
                         .padding(.horizontal, 28).padding(.vertical, 20)
@@ -1287,9 +1329,9 @@ struct ChatPane: View {
                     atBottom = true
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
-                .onChange(of: session.liveText.count / 40) { _, _ in
+                .modifier(FollowLiveReply(output: session.live) {
                     if session.loaded && atBottom { proxy.scrollTo("bottom", anchor: .bottom) }
-                }
+                })
                 .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
                 .onChange(of: session.revealTool, initial: true) { _, target in
                     guard let target else { return }
@@ -1411,11 +1453,8 @@ struct ChatPane: View {
         let pink = Color(ns: Theme.shell)
         return VStack(spacing: 4) {
             if session.loaded { ChildRequests(model: model, parent: session.id) }
-            if session.loaded, let act = session.activity {
-                ActivityBar(activity: act, tint: AgentAvatar.color(a), tokens: session.turnTokens,
-                            persistent: session.turnEffort == "persistent", connectors: session.connectors,
-                            jump: { session.revealTool = $0 })
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            if busy {
+                ChatActivity(session: session, output: session.live, tint: AgentAvatar.color(a))
             }
             if session.loaded, let err = session.lastError {
                 errorTab(err).zIndex(0)
@@ -1519,7 +1558,7 @@ struct ChatPane: View {
             .zIndex(1)
         }
         .padding(.horizontal, composerWidth < 450 ? 12 : 28).padding(.bottom, 18).padding(.top, 6)
-        .animation(.spring(duration: 0.3, bounce: 0.15), value: session.activity == nil)
+        .animation(.spring(duration: 0.3, bounce: 0.15), value: busy)
         .animation(Motion.when(.spring(duration: 0.35, bounce: 0.18)), value: session.lastError)
         .animation(Motion.when(.spring(duration: 0.3, bounce: 0.12)), value: session.queued)
         .frame(maxWidth: 876)

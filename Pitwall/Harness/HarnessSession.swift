@@ -220,13 +220,30 @@ final class HarnessSession: ObservableObject, Identifiable {
     let id: String
     let boardID: String
     @Published private(set) var items: [ChatItem] = []
-    /// Text (or thinking) still streaming in, shown after the items.
-    @Published var liveText = "" { didSet { if liveText.isEmpty { pendingText = "" } } }
+    /// Only the live reply, scroll follower and activity bar need every batch.
+    /// Publishing these on the session also wakes every historical message,
+    /// tool and subagent row, even when only the token estimate changed.
+    final class LiveOutput: ObservableObject {
+        @Published fileprivate(set) var text = ""
+        @Published fileprivate(set) var thinking = false
+        @Published fileprivate(set) var tokens = 0
+    }
+    let live = LiveOutput()
+    var liveText: String {
+        get { live.text }
+        set {
+            live.text = newValue
+            if newValue.isEmpty { pendingText = "" }
+        }
+    }
+    var liveThinking: Bool {
+        get { live.thinking }
+        set { live.thinking = newValue }
+    }
     /// Messages waiting for the turn to end (engines that take one turn at a time).
     @Published var queued: [String] = []
     /// Files picked for the next message, kept while you look at another chat.
     var pendingFiles: [URL] = []
-    @Published var liveThinking = false
     @Published var state: AgentState = .idle
     @Published var running = false
     @Published var costUSD: Double?
@@ -236,7 +253,10 @@ final class HarnessSession: ObservableObject, Identifiable {
     /// When the current turn began, and output tokens so far in it.
     @Published var turnStartedAt: Date?
     private(set) var turnEffort: String?
-    @Published var turnTokens = 0 { didSet { pendingTokens = 0 } }
+    var turnTokens: Int {
+        get { live.tokens }
+        set { live.tokens = newValue; pendingTokens = 0 }
+    }
     /// `!` commands run from the composer whose output hasn't gone to the agent yet.
     @Published private(set) var shellRuns: [ShellRun] = []
 
@@ -255,8 +275,7 @@ final class HarnessSession: ObservableObject, Identifiable {
     private var wantsStart = false
     private var index: [String: Int] = [:]
     /// Where each subagent's steps sit, and the latest approval for each tool
-    /// call. Every row asks for these on every update (each streamed token),
-    /// so finding them can't mean walking the transcript.
+    /// call. A transcript change can update hundreds of rows at once.
     private var childrenAt: [String: [Int]] = [:]
     private var askAt: [String: Int] = [:]
     /// Where an item sits in the chat.
@@ -690,9 +709,8 @@ final class HarnessSession: ObservableObject, Identifiable {
     private var streamQueued = false
     static let streamInterval: TimeInterval = 0.1
 
-    /// Streamed text (nil: only the token estimate moved). The whole chat
-    /// updates each time this publishes, which in a long chat takes longer
-    /// than the gap between tokens, so what arrives close together shows together.
+    /// Batch nearby deltas to limit how often we lay out the in-progress reply.
+    /// The text is nil when only the token estimate moved.
     func stream(_ text: String?, tokens: Int) {
         pendingText += text ?? ""
         pendingTokens = max(pendingTokens, tokens)
@@ -710,7 +728,7 @@ final class HarnessSession: ObservableObject, Identifiable {
         let text = pendingText, tokens = pendingTokens
         pendingText = ""
         streamedAt = Date()
-        if !text.isEmpty { liveText += text }
+        if !text.isEmpty { live.text += text }
         if tokens > turnTokens { turnTokens = tokens }
     }
 
@@ -904,6 +922,16 @@ final class HarnessSession: ObservableObject, Identifiable {
     func isInline(_ a: PermissionAsk) -> Bool {
         guard let t = a.toolUseID, let i = item(t), case .tool = i.kind else { return false }
         return true
+    }
+
+    /// Steps and inline approvals already appear in the tool row. Exclude
+    /// them before layout so each entry takes exactly one row in the stack.
+    var transcriptRows: [ChatItem] {
+        items.filter { item in
+            guard item.parent == nil else { return false }
+            if case .ask(let ask) = item.kind { return !isInline(ask) }
+            return true
+        }
     }
 
     /// Called by engines when a user message reaches the engine.

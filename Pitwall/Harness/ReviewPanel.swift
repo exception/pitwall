@@ -223,10 +223,12 @@ struct ReviewPanel: View {
             ScrollView {
                 if session.loaded {
                     LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(session.items.filter { $0.parent == nil }) { item in
-                            ChatItemView(item: item, session: session)
+                        ForEach(session.transcriptRows) { item in
+                            VStack(alignment: .leading, spacing: 0) {
+                                ChatItemView(item: item, session: session)
+                            }
                         }
-                        if !session.liveText.isEmpty && !session.liveThinking { Text(session.liveText).textSelection(.enabled) }
+                        LiveReply(output: session.live, preview: true)
                         Color.clear.frame(height: 1).id("end")
                     }.padding(12)
                 }

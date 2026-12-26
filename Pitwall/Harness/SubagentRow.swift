@@ -13,8 +13,7 @@ struct SubagentRow: View {
     private var running: Bool { sub.status == .running }
 
     var body: some View {
-        // Once per update: a chat can hold hundreds of these, and all of them
-        // update with every streamed token.
+        // Read once per transcript update. A chat can hold hundreds of these.
         let steps = session.children(of: id)
         let needsYou = session.needsAnswer(under: id)
         let expanded = open || needsYou
