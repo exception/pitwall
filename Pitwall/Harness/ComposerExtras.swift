@@ -2,64 +2,13 @@ import SwiftUI
 import AVFoundation
 import Speech
 
-struct ComposerMentions: View {
-    let session: HarnessSession
-    let board: Board
-    @Binding var draft: String
-    @State private var files: [String] = []
-
-    static func query(_ draft: String) -> String? {
-        guard !draft.hasPrefix("!"), let word = draft.split(whereSeparator: \.isWhitespace).last,
-              word.first == "@", draft.last?.isWhitespace == false else { return nil }
-        return String(word.dropFirst())
-    }
-
+/// "@codex do this" as a whole message goes straight to a new chat, without the
+/// current agent. Mentions anywhere else are for the agent to act on.
+enum ComposerMentions {
     static func destination(_ draft: String) -> (EngineKind, String)? {
         let parts = draft.split(maxSplits: 1, whereSeparator: \.isWhitespace)
         guard parts.count == 2, parts[0].first == "@", let engine = EngineKind(rawValue: parts[0].dropFirst().lowercased()) else { return nil }
         return (engine, String(parts[1]))
-    }
-
-    var body: some View {
-        if let query = Self.query(draft) {
-            VStack(alignment: .leading, spacing: 2) {
-                if draft == "@" + query {
-                    ForEach(EngineKind.allCases.filter { query.isEmpty || $0.rawValue.hasPrefix(query.lowercased()) }) { engine in
-                        choice("person.2", "Delegate to \(engine.label)", engine.rawValue) { draft = "@\(engine.rawValue) " }
-                    }
-                }
-                ForEach((board.harness?.activeSessions ?? []).filter { $0.id != session.id && (query.isEmpty || $0.displayTitle.localizedCaseInsensitiveContains(query)) }.prefix(3)) { chat in
-                    choice("bubble.left", chat.displayTitle, "Quote chat") {
-                        replace(query, with: "From “\(chat.displayTitle)”\n> \(chat.preview ?? chat.displayTitle)\n")
-                    }
-                }
-                ForEach(files.lazy.filter { query.isEmpty || $0.localizedCaseInsensitiveContains(query) }.prefix(5).map { $0 }, id: \.self) { path in
-                    choice("doc", path, "Reference") { replace(query, with: "\u{60}\(path)\u{60} ") }
-                }
-            }.task(id: session.record?.cwd) {
-                guard let dir = session.record?.cwd else { return }
-                files = await Task.detached {
-                    (Git.run(["ls-files", "-z", "--", "."], in: dir) ?? "").split(separator: "\0").map(String.init)
-                }.value
-            }
-        } else if let (engine, _) = Self.destination(draft) {
-            Label("Delegate to \(engine.label) in a new worktree", systemImage: "arrow.triangle.branch").font(.caption).foregroundStyle(.secondary)
-        }
-    }
-
-    private func replace(_ query: String, with text: String) {
-        draft = String(draft.dropLast(query.count + 1)) + text
-    }
-
-    private func choice(_ symbol: String, _ title: String, _ action: String, perform: @escaping () -> Void) -> some View {
-        Button(action: perform) {
-            HStack {
-                Image(systemName: symbol).frame(width: 18)
-                Text(title).lineLimit(1).truncationMode(.middle)
-                Spacer()
-                Text(action).font(.caption).foregroundStyle(.secondary)
-            }.padding(5).contentShape(Rectangle()).background(HoverFill())
-        }.buttonStyle(.plain)
     }
 }
 
@@ -72,7 +21,7 @@ struct PromptExtras: View {
     var body: some View {
         let stash = session.record?.stash ?? []
         Menu {
-            Button("Mention a file, chat or provider") { draft += draft.isEmpty ? "@" : " @" }
+            Button("Mention a model, chat or file") { draft += draft.isEmpty ? "@" : " @" }
             Button("Stash prompt") {
                 let prompt = draft
                 session.updateRecord { $0.stash = [prompt] + ($0.stash ?? []); $0.draft = nil }

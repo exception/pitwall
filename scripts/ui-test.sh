@@ -527,6 +527,44 @@ scenario_drafts() {
   stop_app
 }
 
+scenario_mentions() {
+  echo "mentions: @Name in the composer becomes a chip, and start_agent takes the name"
+  reset
+  local FAKE=$PWD/$OUT/mention-bin
+  mkdir -p $FAKE
+  for e in claude codex; do print -r -- $'#!/bin/zsh\ncat >/dev/null' > $FAKE/$e; chmod +x $FAKE/$e; done
+  export PITWALL_CLAUDE_BIN=$FAKE/claude PITWALL_CODEX_BIN=$FAKE/codex
+  start_app
+  $H ui mode harness >/dev/null; $H ui window 1100x720 >/dev/null; sleep 0.6
+  local chat=$($H ui newchat | tr -d '"'); sleep 0.8
+  $H ui keys "Nice, ask @lu" >/dev/null; sleep 0.8
+  $H ui snapshot $PWD/$OUT/mentions-menu.png >/dev/null
+  $H ui keys $'\r' >/dev/null; sleep 0.4
+  $H ui keys "to review it and @ha" >/dev/null; sleep 0.5
+  $H ui keys $'\r' >/dev/null; sleep 0.4
+  $H ui keys "to build it" >/dev/null; sleep 1.1
+  $H ui snapshot $PWD/$OUT/mentions-chips.png >/dev/null
+  check "the menu completes both names" '[[ $($H ui chatdraft) == "Nice, ask @Luna to review it and @Haiku to build it" ]]'
+  $H ui keys $'\r' >/dev/null; sleep 1.5
+  $H ui snapshot $PWD/$OUT/mentions-sent.png >/dev/null
+  check "Return sends it as plain text" 'grep -q "ask @Luna to review it and @Haiku to build it" $PITWALL_HOME/chats/$chat.log'
+  local BID=$($H ui windows | grep -o 'b-[0-9a-f]\{8\}' | head -1)
+  local kid=$(as_chat $chat start_agent '{"task":"Review it","model":"@Luna","worktree":false}' | grep -o 'h-[0-9a-f]\{8\}' | head -1)
+  sleep 0.8
+  check "start_agent turns Luna into Codex and its model" 'python3 - $PITWALL_HOME $kid <<PY
+import glob, json, sys
+for f in glob.glob(sys.argv[1] + "/boards/*.json"):
+    h = json.load(open(f)).get("harness") or {}
+    for s in h.get("sessions", []):
+        if s["id"] == sys.argv[2]:
+            a = next(a for a in h["agents"] if a["id"] == s["agentID"])
+            sys.exit(0 if a["engine"] == "codex" and s["model"] == "gpt-6-luna" else 1)
+sys.exit(1)
+PY'
+  unset PITWALL_CLAUDE_BIN PITWALL_CODEX_BIN
+  stop_app
+}
+
 # as_chat <chat> <tool> <json args>: what a chat's agent gets from Pitwall's MCP server.
 as_chat() { local c=$1 t=$2 a=$3; printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
   "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$t\",\"arguments\":$a}}" \
@@ -1304,7 +1342,7 @@ scenario_remote() {
   stop_app
 }
 
-if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal workspace composer drafts subagents harness archive away miniapp phone tabs mesh remote); fi
+if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal workspace composer drafts mentions subagents harness archive away miniapp phone tabs mesh remote); fi
 for s in $scenarios; do scenario_$s; done
 reset
 echo; [[ $FAILED == 0 ]] && echo "All UI scenarios passed. Screenshots: $OUT/" || { echo "Some UI scenarios FAILED. See $OUT/"; exit 1; }

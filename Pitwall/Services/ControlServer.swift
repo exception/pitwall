@@ -252,7 +252,13 @@ final class ControlServer {
             return ok(.string(id))
 
         case "agent.new":
-            let agent = AgentKind(rawValue: args["agent"] ?? "claude") ?? .claude
+            var args = args
+            var agent = AgentKind(rawValue: args["agent"] ?? "claude") ?? .claude
+            // "Astra", as the user mentioned it: the name says which provider and model.
+            if agent != .shell, let name = args["model"], let m = ModelMention.resolve(name) {
+                agent = m.engine == .claude ? .claude : .codex
+                args["model"] = m.model
+            }
             if from?.hasPrefix("h-") == true, chat == nil { return fail("The calling chat no longer exists.") }
             if let n = Int(args["count"] ?? ""), n > 1 {
                 let ids = onCallerBoard { ctl.fanOut(task: args["task"] ?? "", repo: args["cwd"], agent: agent, count: min(n, 5)) }

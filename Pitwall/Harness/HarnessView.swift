@@ -1159,29 +1159,13 @@ struct DeleteChatAlert: ViewModifier {
 
 // MARK: Chat
 
-/// Wait until AppKit installs the shared field editor before clearing the
-/// automatic select-all. Focus restored by mouse or with a selection is left alone.
-func restoreDraftCaret(model: AppModel, text: String, sessionID: String? = nil) {
-    guard !text.isEmpty else { return }
-    let board = model.boardID
-    DispatchQueue.main.async {
-        guard model.boardID == board, model.board.currentMode == .harness,
-              model.settingsSection == nil, model.harness.selectedSessionID == sessionID,
-              let editor = model.controller?.canvas.window?.firstResponder as? NSTextView,
-              editor.isFieldEditor, editor.string == text else { return }
-        let length = text.utf16.count
-        if editor.selectedRange() == NSRange(location: 0, length: length) {
-            editor.setSelectedRange(NSRange(location: length, length: 0))
-        }
-    }
-}
-
 struct ChatPane: View {
     @ObservedObject var model: AppModel
     @ObservedObject var session: HarnessSession
     @State private var draft = ""
     @State private var history = PromptHistory()
-    @FocusState private var focused: Bool
+    @State private var focused = false
+    @StateObject private var mentions = MentionPicker()
     /// Items from here on arrived while the chat was open (they animate in).
     @State private var floor: Int
     /// Pinned to the bottom (new output scrolls into view) until you scroll up.
@@ -1228,20 +1212,9 @@ struct ChatPane: View {
         session.updateRecord { $0.draft = d }
     }
 
-    /// On automatic focus, wait for the new field to acquire the shared
-    /// editor before collapsing AppKit's select-all. Leave mouse focus alone.
-    @State private var restoringDraft = false
-
     private func focusComposer() {
         guard !focused, model.settingsSection == nil, model.board.currentMode == .harness else { return }
-        restoringDraft = !draft.isEmpty
         focused = true
-    }
-
-    private func restoreInsertionPoint() {
-        guard restoringDraft else { return }
-        restoringDraft = false
-        restoreDraftCaret(model: model, text: draft, sessionID: session.id)
     }
 
     var body: some View {
@@ -1346,7 +1319,6 @@ struct ChatPane: View {
             composer(record, agent)
         }
         .onAppear(perform: focusComposer)
-        .onChange(of: focused) { _, active in if active { restoreInsertionPoint() } }
         .onChange(of: model.harnessFocusToken) { _, _ in focusComposer() }
         .onDisappear {
             voice.stop(cancel: true)
@@ -1472,7 +1444,12 @@ struct ChatPane: View {
                     })
                     .padding(.top, 4)
                 }
-                if focused { ComposerMentions(session: session, board: model.board, draft: $draft) }
+                if !mentionChoices.isEmpty {
+                    MentionMenu(choices: mentionChoices, selected: min(mentions.index, mentionChoices.count - 1)) { mentions.pick($0, &draft); focused = true }
+                        .task(id: session.record?.cwd) { await mentions.loadFiles(session.record?.cwd) }
+                } else if focused, let (engine, _) = ComposerMentions.destination(draft) {
+                    Label("Delegate to \(engine.label) in a new worktree", systemImage: "arrow.triangle.branch").font(.caption).foregroundStyle(.secondary)
+                }
                 if let issue = voice.issue { Text(issue).foregroundStyle(.secondary).font(.caption) }
                 if showSlash {
                     SlashMenu(commands: slashMatches, selected: min(slashIndex, slashMatches.count - 1), onPick: completeSlash)
@@ -1480,58 +1457,19 @@ struct ChatPane: View {
                 }
                 ZStack(alignment: .topLeading) {
                     if draft.isEmpty {
-                        Text("Message \(a?.name ?? "the agent")…").foregroundStyle(.tertiary).padding(.top, 1).allowsHitTesting(false)
+                        Text("Message \(a?.name ?? "the agent")…").foregroundStyle(.tertiary).padding(.top, ComposerTextView.inset).allowsHitTesting(false)
                     }
-                    TextField("", text: $draft, axis: .vertical)
-                        .textFieldStyle(.plain)
-                        .lineLimit(1...10)
-                        .focused($focused)
-                        .onSubmit(submit)
-                        .onKeyPress(keys: [.return], phases: .down) { press in
-                            if press.modifiers.contains(.shift) { draft += "\n"; return .handled }
-                            if press.modifiers.contains(.command) { submit(interrupt: true); return .handled }
-                            // With the `/` menu open, ⏎ completes the highlighted command;
-                            // typed out in full, ⏎ sends (or runs) it.
-                            if showSlash, let c = selectedSlash, c.name.lowercased() != slashQuery?.lowercased() {
-                                completeSlash(c); return .handled
-                            }
-                            return .ignored
-                        }
-                        .onKeyPress(.tab) {
-                            guard showSlash, let c = selectedSlash else { return .ignored }
-                            completeSlash(c); return .handled
-                        }
-                        .onKeyPress(.escape) {
-                            guard showSlash else { return .ignored }
-                            slashDismissed = true; return .handled
-                        }
+                    ComposerField(text: $draft, focused: $focused,
+                                  font: shell ? .monospacedSystemFont(ofSize: 13.5, weight: .regular) : .systemFont(ofSize: 14),
+                                  color: shell ? Theme.shell : .labelColor,
+                                  label: shell ? "Shell command" : "Message",
+                                  caret: { if mentions.caret != $0 { mentions.caret = $0 } }, onKey: composerKey)
                         .onChange(of: draft) { _, text in
                             slashIndex = 0
                             slashNote = nil
+                            mentions.changed(text)
                             if !text.hasPrefix("/") { slashDismissed = false }
                             if text == "/" { slashCatalog.refresh(repo: session.record?.cwd) }
-                        }
-                        // ↑ / ↓: the `/` menu when it's open, else earlier prompts while the composer is empty or shows one.
-                        .onKeyPress(keys: [.upArrow, .downArrow], phases: .down) { press in
-                            guard press.modifiers.isDisjoint(with: [.shift, .command, .option, .control]) else { return .ignored }
-                            if showSlash {
-                                let n = slashMatches.count
-                                let i = min(slashIndex, n - 1)
-                                slashIndex = press.key == .downArrow ? (i + 1) % n : (i - 1 + n) % n
-                                return .handled
-                            }
-                            let entries = PromptHistory.entries(session.items)
-                            let next = press.key == .upArrow ? history.up(draft: draft, entries: entries) : history.down(draft: draft, entries: entries)
-                            guard let next else { return .ignored }
-                            draft = next
-                            return .handled
-                        }
-                        .foregroundStyle(shell ? pink : Color.primary)
-                        .accessibilityLabel(shell ? "Shell command" : "Message")
-                        .onKeyPress(keys: [.space], phases: [.down, .up]) { key in
-                            guard key.modifiers.contains(.option) || (key.phase == .up && voice.active) else { return .ignored }
-                            if key.phase == .down { dictate() } else { voice.stop() }
-                            return .handled
                         }
                 }
                 .font(.system(size: shell ? 13.5 : 14, design: shell ? .monospaced : .default))
@@ -1711,6 +1649,44 @@ struct ChatPane: View {
     }
 
     private func submit() { submit(interrupt: false) }
+
+    private var mentionChoices: [MentionChoice] {
+        focused ? mentions.choices(draft, board: model.board, excluding: session.id) : []
+    }
+
+    private func composerKey(_ k: ComposerKey) -> Bool {
+        if mentions.key(k, mentionChoices, &draft) { return true }
+        switch k {
+        case .commandEnter: submit(interrupt: true)
+        case .enter:
+            // With the `/` menu open, ⏎ completes the highlighted command;
+            // typed out in full, ⏎ sends (or runs) it.
+            if showSlash, let c = selectedSlash, c.name.lowercased() != slashQuery?.lowercased() { completeSlash(c) }
+            else { submit() }
+        case .tab:
+            guard showSlash, let c = selectedSlash else { return false }
+            completeSlash(c)
+        case .escape:
+            guard showSlash else { return false }
+            slashDismissed = true
+        // The `/` menu when it's open, else earlier prompts while the composer is empty or shows one.
+        case .up, .down:
+            if showSlash {
+                let n = slashMatches.count
+                let i = min(slashIndex, n - 1)
+                slashIndex = k == .down ? (i + 1) % n : (i - 1 + n) % n
+                return true
+            }
+            let entries = PromptHistory.entries(session.items)
+            guard let next = k == .up ? history.up(draft: draft, entries: entries) : history.down(draft: draft, entries: entries) else { return false }
+            draft = next
+        case .dictate: dictate()
+        case .dictateEnd:
+            guard voice.active else { return false }
+            voice.stop()
+        }
+        return true
+    }
 
     // MARK: `/` commands
 
@@ -2102,7 +2078,7 @@ private struct UserMessageBody: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             if let display, !display.notes.isEmpty {
-                if !display.text.isEmpty { Text(verbatim: display.text) }
+                if !display.text.isEmpty { ModelMention.text(display.text) }
                 ForEach(display.notes) { group in
                     if files.count > 1 {
                         Text("Attachment \(group.id)").font(.caption).foregroundStyle(.secondary)
@@ -2115,7 +2091,7 @@ private struct UserMessageBody: View {
                     }
                 }
             } else {
-                Text(verbatim: text)
+                ModelMention.text(text)
             }
         }
         .task(id: text) {

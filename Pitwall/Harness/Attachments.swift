@@ -452,7 +452,7 @@ extension Attachments {
 struct ComposerAttachments: ViewModifier {
     let model: AppModel
     let chat: String
-    @FocusState.Binding var focused: Bool
+    @Binding var focused: Bool
     let attach: ([URL]) -> Void
     @State private var dropping = false
     @State private var pasteMonitor: Any?

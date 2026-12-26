@@ -59,8 +59,8 @@ struct HarnessEmpty: View {
     @ObservedObject var model: AppModel
     let boardID: String
     @State private var draft: FirstDraft
-    @FocusState private var focused: Bool
-    @State private var restoringDraft = true
+    @State private var focused = false
+    @StateObject private var mentions = MentionPicker()
 
     init(model: AppModel) {
         self.model = model
@@ -78,6 +78,10 @@ struct HarnessEmpty: View {
     private func attach(_ urls: [URL]) {
         for url in urls where !draft.files.contains(url) { draft.files.append(url) }
         focused = true
+    }
+
+    private var mentionChoices: [MentionChoice] {
+        focused ? mentions.choices(draft.text, board: model.board, excluding: nil) : []
     }
 
     private func submit() {
@@ -101,15 +105,24 @@ struct HarnessEmpty: View {
                                 focused = true
                             })
                         }
-                        TextField(missing ? "Write a message…" : "Message \(name)…", text: $draft.text, axis: .vertical)
-                            .font(.system(size: 15)).textFieldStyle(.plain).lineLimit(3...9)
-                            .focused($focused).accessibilityLabel("First message")
-                            .onSubmit(submit)
-                            .onKeyPress(keys: [.return], phases: .down) { key in
-                                if key.modifiers.contains(.shift) { draft.text += "\n" }
-                                else { submit() }
-                                return .handled
+                        if !mentionChoices.isEmpty {
+                            MentionMenu(choices: mentionChoices, selected: min(mentions.index, mentionChoices.count - 1)) { mentions.pick($0, &draft.text); focused = true }
+                                .task(id: model.board.root) { await mentions.loadFiles(model.board.root) }
+                        }
+                        ZStack(alignment: .topLeading) {
+                            if draft.text.isEmpty {
+                                Text(missing ? "Write a message…" : "Message \(name)…").font(.system(size: 15)).foregroundStyle(.tertiary)
+                                    .padding(.top, ComposerTextView.inset).allowsHitTesting(false)
                             }
+                            ComposerField(text: $draft.text, focused: $focused, lines: 3...9, font: .systemFont(ofSize: 15),
+                                          label: "First message", caret: { if mentions.caret != $0 { mentions.caret = $0 } }) { k in
+                                if mentions.key(k, mentionChoices, &draft.text) { return true }
+                                guard k == .enter || k == .commandEnter else { return false }
+                                submit()
+                                return true
+                            }
+                            .onChange(of: draft.text) { _, text in mentions.changed(text) }
+                        }
                         if compact {
                             HStack { agentPicker; Spacer(); attachButton; sendButton }
                             HStack { options }
@@ -144,12 +157,7 @@ struct HarnessEmpty: View {
             // The host window can still be switching workspaces in onAppear.
             await Task.yield()
             guard !Task.isCancelled, model.settingsSection == nil else { return }
-            if !focused { restoringDraft = true; focused = true }
-        }
-        .onChange(of: focused) { _, active in
-            guard active, restoringDraft else { return }
-            restoringDraft = false
-            restoreDraftCaret(model: model, text: draft.text)
+            if !focused { focused = true }
         }
         .onChange(of: draft) { _, value in
             // Keep explicit model and permission choices with their provider,

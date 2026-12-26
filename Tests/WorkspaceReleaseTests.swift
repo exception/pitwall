@@ -229,9 +229,9 @@ final class WorkspaceReleaseTests: XCTestCase {
         XCTAssertEqual(ComposerMentions.destination("@codex Review branch")?.1, "Review branch")
         XCTAssertEqual(ComposerMentions.destination("@Claude Test")?.0, .claude)
         XCTAssertNil(ComposerMentions.destination("send to @codex"))
-        XCTAssertEqual(ComposerMentions.query("see @file"), "file")
-        XCTAssertNil(ComposerMentions.query("!cat @file"))
-        XCTAssertNil(ComposerMentions.query("me@example.com"))
+        XCTAssertEqual(MentionPicker.query("see @file")?.text, "file")
+        XCTAssertNil(MentionPicker.query("!cat @file"))
+        XCTAssertNil(MentionPicker.query("me@example.com"))
     }
 
     func testWorkflowsBranchJoinPauseAndReplay() throws {
