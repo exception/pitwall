@@ -1399,19 +1399,6 @@ struct ChatPane: View {
                     Label("On the wall", systemImage: "rectangle.on.rectangle").font(.system(size: 11.5))
                 }
                 .buttonStyle(.plain).foregroundStyle(.secondary).help("This conversation is running in a terminal on the wall")
-            } else if session.canMoveToWall && composerWidth >= 470 {
-                if session.canContinueOnPhone {
-                    Button { session.moveToWall(remote: true) } label: {
-                        Image(systemName: "iphone").font(.system(size: 13)).foregroundStyle(.secondary).frame(width: 28, height: 24)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Continue on your phone: opens this conversation with Remote Control, so it shows in the Claude app")
-                    .accessibilityLabel("Continue on phone")
-                }
-                Button { session.moveToWall() } label: {
-                    Image(systemName: "terminal").font(.system(size: 12.5)).foregroundStyle(.secondary).frame(width: 28, height: 24)
-                }
-                .buttonStyle(.plain).help("Continue this conversation in a terminal on the wall")
             }
             ConversationActions(model: model, session: session, draft: $draft)
             let showingLoadout = compactLoadout ? showCompactLoadout : model.loadoutOpen && model.panel != .insights && model.inspection?.owner != session.id

@@ -1,49 +1,9 @@
 import AppKit
 
-/// Terminal ⇄ chat hand-over. The same engine conversation moves between a
-/// chat and a terminal tile on the wall; only one side runs it at a time.
+/// Terminal → chat hand-over. The same engine conversation moves from a
+/// terminal tile on the wall into a chat; only one side runs it at a time.
 extension HarnessSession {
-    var canMoveToWall: Bool { record?.engineSessionID != nil }
-
-    /// Remote Control needs Claude Code's interactive mode, which a chat's
-    /// headless engine isn't, so "continue on phone" goes through the terminal.
-    var canContinueOnPhone: Bool { canMoveToWall && engine.kind == .claude && agent?.local == nil }
-
-    /// Ends the chat's engine and opens the conversation in a terminal tile.
-    /// `remote`: with Remote Control on, so it also shows in the Claude app.
-    func moveToWall(remote: Bool = false) {
-        guard let r = record, let sid = r.engineSessionID, let c0 = Windows.shared.controller(forBoard: boardID) else { return }
-        var command: String
-        switch engine.kind {
-        case .claude: command = ClaudeIntegration.resumeCommand(launchedWith: nil, session: sid, transcript: nil)
-        case .codex: command = CodexEngine.terminalCommand + " resume " + shellQuote(sid)
-        }
-        if remote, engine.kind == .claude { command += " --remote-control " + shellQuote(r.displayTitle) }
-        // The chat's engine stops; the next message here resumes it again.
-        let id = self.id
-        DispatchQueue.global().async { Sessions.kill(id) }
-        let c = c0.switchBoard(boardID)
-        guard let model = c.model else { return }
-        model.setMode(.code)
-        var t = Tile(kind: .agent, frame: .zero)
-        t.cwd = r.cwd
-        t.sessionID = t.id
-        t.name = r.displayTitle
-        t.command = command
-        t.agentKind = engine.kind == .claude ? .claude : .codex
-        if engine.kind == .claude {
-            t.claudeSession = sid
-            c.hookedTiles.insert(t.id)
-        }
-        let tid = c.addTile(t)
-        WorkflowInsights.shared.record(.handoffs)
-        append(ChatItem(id: "moved-\(tid)", kind: .divider(remote
-            ? "On your phone through Remote Control (a terminal on the wall)  sending here picks it back up"
-            : "Moved to the wall as a terminal  sending here picks it back up")))
-        updateRecord { $0.movedToTile = tid }
-    }
-
-    /// The tile this chat was moved to, if it's still on the wall.
+    /// The tile this chat was moved to (older versions could), if it's still on the wall.
     var wallTile: String? {
         guard let id = record?.movedToTile, Store.shared.board(boardID)?.tiles.contains(where: { $0.id == id }) == true else { return nil }
         return id
