@@ -12,6 +12,16 @@ enum ComposerMentions {
     }
 }
 
+/// The composer's plain icons, all the same size and weight.
+struct ComposerIcon: View {
+    let symbol: String
+    var color = Color.secondary
+    var body: some View {
+        Image(systemName: symbol).font(.system(size: 14)).foregroundStyle(color)
+            .frame(width: 28, height: 28).contentShape(Rectangle())
+    }
+}
+
 struct PromptExtras: View {
     @ObservedObject var session: HarnessSession
     @Binding var draft: String
@@ -41,8 +51,8 @@ struct PromptExtras: View {
                 Button("Comment on \(AttachmentStrip.displayName(url.path))…") { image = url }
             }
         } label: {
-            Image(systemName: stash.isEmpty ? "plus.circle" : "tray.full").frame(width: 20)
-        }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("Mentions, stashed prompts and image markup")
+            ComposerIcon(symbol: stash.isEmpty ? "plus" : "tray.full")
+        }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().help("Mentions, stashed prompts and image markup")
         .annotateImage($image, chat: session.id) { url, copy in
             if let i = files.firstIndex(of: url) { files[i] = copy; session.pendingFiles = files }
         }

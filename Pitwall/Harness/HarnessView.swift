@@ -1166,6 +1166,7 @@ struct ChatPane: View {
     @State private var history = PromptHistory()
     @State private var focused = false
     @StateObject private var mentions = MentionPicker()
+    @State private var submittedAt = Date.distantPast
     /// Items from here on arrived while the chat was open (they animate in).
     @State private var floor: Int
     /// Pinned to the bottom (new output scrolls into view) until you scroll up.
@@ -1480,55 +1481,32 @@ struct ChatPane: View {
                     }
                 }
                 HStack(spacing: 8) {
-                    Button(action: { Attachments.chooseFiles(chat: session.id, attach: attach) }) {
-                        Image(systemName: "paperclip").font(.system(size: 13)).foregroundStyle(.secondary)
-                            .frame(width: 26, height: 24).contentShape(Rectangle())
+                    HStack(spacing: 2) {
+                        Button(action: { Attachments.chooseFiles(chat: session.id, attach: attach) }) { ComposerIcon(symbol: "paperclip") }
+                            .buttonStyle(.plain).help("Attach files, images or videos (or paste or drop them)")
+                            .accessibilityLabel("Attach")
+                        PromptExtras(session: session, draft: $draft, files: $files)
                     }
-                    .buttonStyle(.plain).help("Attach files, images or videos (or paste or drop them)")
-                    .accessibilityLabel("Attach")
-                    PromptExtras(session: session, draft: $draft, files: $files)
-                    if !shell {
-                        Button {
-                            if voice.active { voice.stop() } else { dictate() }
-                        } label: {
-                            Image(systemName: voice.active ? "stop.circle.fill" : "mic").foregroundStyle(voice.active ? Color.red : Color.secondary)
-                        }.buttonStyle(.plain).help("Dictate on this Mac  Hold ⌥Space")
-                    }
+                    .padding(.leading, -6)   // the icons line up with the text above, not their click areas
                     if composerWidth >= 610 { loadoutMenu(r, a).layoutPriority(1) }
                     EnvironmentPill(session: session, root: model.board.root, compact: composerWidth < 410)
                     Spacer(minLength: 0)
                     if shell {
                         Text("⏎ run in \(((r?.cwd ?? "~") as NSString).lastPathComponent)  output goes to \(a?.name ?? "the agent")")
                             .font(.system(size: 11)).foregroundStyle(pink.opacity(0.8)).lineLimit(1)
-                    } else if !session.loaded {
-                        Spacer(minLength: 0)
-                    } else if let note = slashNote {
+                    } else if session.loaded, let note = slashNote {
                         Text(note).font(.system(size: 11)).foregroundStyle(Color(ns: Theme.amberText)).lineLimit(1)
-                    } else {
-                        let sent = session.items.contains { if case .user = $0.kind { return true }; return false }
-                        let primary = busy ? "⏎ queue" : "⏎ send"
-                        let secondary = busy ? (session.engine.kind == .codex ? "⌘⏎ steer" : "⌘⏎ interrupt") : "⇧⏎ new line"
-                        ViewThatFits(in: .horizontal) {
-                            Text(primary + "    " + secondary + (draft.isEmpty && sent ? "    ↑ earlier" : ""))
-                            Text(primary)
-                            Color.clear.frame(width: 0, height: 0)
+                    }
+                    if !shell {
+                        Button {
+                            if voice.active { voice.stop() } else { dictate() }
+                        } label: {
+                            ComposerIcon(symbol: voice.active ? "stop.circle.fill" : "mic", color: voice.active ? .red : .secondary)
                         }
-                        .font(.system(size: 11)).foregroundStyle(.tertiary).lineLimit(1)
+                        .buttonStyle(.plain).help("Dictate on this Mac  Hold ⌥Space")
+                        .accessibilityLabel(voice.active ? "Stop dictating" : "Dictate")
                     }
-                    if busy {
-                        Button { session.interrupt() } label: {
-                            Image(systemName: "stop.fill").font(.system(size: 10)).frame(width: 26, height: 26)
-                                .background(Circle().fill(Color.primary.opacity(0.1)))
-                        }
-                        .buttonStyle(.plain).help("Stop (⌘.)").keyboardShortcut(".", modifiers: .command)
-                        .accessibilityLabel("Stop")
-                    }
-                    Button { submit() } label: {
-                        Image(systemName: shell ? "play.fill" : "arrow.up").font(.system(size: shell ? 10 : 12, weight: .bold)).foregroundStyle(.white)
-                            .frame(width: 26, height: 26)
-                            .background(Circle().fill(draft.isEmpty && files.isEmpty ? Color.secondary.opacity(0.4) : shell ? pink : Color(ns: Theme.blue)))
-                    }
-                    .buttonStyle(.plain).disabled(!session.loaded || (draft.isEmpty && files.isEmpty)).accessibilityLabel(shell ? "Run" : "Send")
+                    mainButton(busy: busy, shell: shell, pink: pink)
                 }
             }
             .padding(14)
@@ -1570,6 +1548,36 @@ struct ChatPane: View {
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color(ns: Theme.red).opacity(0.28)))
         .padding(.horizontal, 12)
         .padding(.bottom, -16 - 4) // under the composer's top edge (and the stack's spacing)
+    }
+
+    /// One button: sends, queues while the agent works, or stops it when there's nothing written.
+    private func mainButton(busy: Bool, shell: Bool, pink: Color) -> some View {
+        let written = !files.isEmpty || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let stops = busy && !written
+        let (symbol, label, help): (String, String, String) =
+            stops ? ("stop.fill", "Stop", "Stop (⌘.)")
+            : shell ? ("play.fill", "Run", "Run (⏎)")
+            : busy ? ("text.append", "Queue", "Queue for when it's done (⏎). \(session.engine.kind == .codex ? "Steer" : "Interrupt") with it now (⌘⏎)")
+            : ("arrow.up", "Send", "Send (⏎)")
+        let on = stops || written
+        return Button {
+            guard stops else { submit(); return }
+            // A double click on Queue mustn't stop the agent.
+            if Date().timeIntervalSince(submittedAt) > 0.6 { session.interrupt() }
+        } label: {
+            Image(systemName: symbol).font(.system(size: stops || shell ? 10 : 12, weight: .bold))
+                .foregroundStyle(stops ? Color.primary : .white)
+                .contentTransition(.symbolEffect(.replace))
+                .frame(width: 28, height: 28)
+                .background(Circle().fill(stops ? Color.primary.opacity(0.12) : !on ? Color.secondary.opacity(0.4) : shell ? pink : Color(ns: Theme.blue)))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain).disabled(!session.loaded || !on).help(help).accessibilityLabel(label)
+        .animation(Motion.when(Motion.ease(0.15)), value: symbol)
+        .background {
+            // ⌘. stops it while a message is being written too.
+            if busy { Button("") { session.interrupt() }.keyboardShortcut(".", modifiers: .command).opacity(0).accessibilityHidden(true) }
+        }
     }
 
     private func loadoutMenu(_ r: HarnessSessionRecord?, _ a: HarnessAgent?) -> some View {
@@ -1741,6 +1749,7 @@ struct ChatPane: View {
 
     private func submit(interrupt: Bool) {
         guard session.loaded else { return }
+        submittedAt = Date()
         voice.stop(cancel: true)
         history.reset()
         if draft.hasPrefix("!") && files.isEmpty {

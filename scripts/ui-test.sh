@@ -548,6 +548,11 @@ scenario_mentions() {
   $H ui keys $'\r' >/dev/null; sleep 1.5
   $H ui snapshot $PWD/$OUT/mentions-sent.png >/dev/null
   check "Return sends it as plain text" 'grep -q "ask @Luna to review it and @Haiku to build it" $PITWALL_HOME/chats/$chat.log'
+  # Still working: the one button stops it, or queues what you write.
+  $H ui keys "Then tell me" >/dev/null; sleep 0.8
+  $H ui snapshot $PWD/$OUT/mentions-queue.png >/dev/null
+  $H ui keys $'\r' >/dev/null; sleep 0.5
+  check "Return queues while it works" '$H ui sendnow list | grep -q "Then tell me"'
   local BID=$($H ui windows | grep -o 'b-[0-9a-f]\{8\}' | head -1)
   local kid=$(as_chat $chat start_agent '{"task":"Review it","model":"@Luna","worktree":false}' | grep -o 'h-[0-9a-f]\{8\}' | head -1)
   sleep 0.8
