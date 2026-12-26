@@ -1566,10 +1566,10 @@ struct ChatPane: View {
             if Date().timeIntervalSince(submittedAt) > 0.6 { session.interrupt() }
         } label: {
             Image(systemName: symbol).font(.system(size: stops || shell ? 10 : 12, weight: .bold))
-                .foregroundStyle(stops ? Color.primary : .white)
+                .foregroundStyle(.white)
                 .contentTransition(.symbolEffect(.replace))
                 .frame(width: 28, height: 28)
-                .background(Circle().fill(stops ? Color.primary.opacity(0.12) : !on ? Color.secondary.opacity(0.4) : shell ? pink : Color(ns: Theme.blue)))
+                .background(Circle().fill(stops ? Color(ns: Theme.red) : !on ? Color.secondary.opacity(0.4) : shell ? pink : Color(ns: Theme.blue)))
                 .contentShape(Circle())
         }
         .buttonStyle(.plain).disabled(!session.loaded || !on).help(help).accessibilityLabel(label)
