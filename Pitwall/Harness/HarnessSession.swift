@@ -174,6 +174,10 @@ protocol ChatEngine: AnyObject {
     /// Efforts for models that don't list their own.
     var efforts: [EngineOption] { get }
     var permissionModes: [EngineOption] { get }
+    /// Reading the log begins partway; this line from before it still counts.
+    func carry(_ json: [String: Any])
+    /// Takes over what the engine that read the turns before this one knows.
+    func adopt(_ older: ChatEngine)
 }
 
 /// A choice in the loadout pickers, with a line saying what it means.
@@ -200,6 +204,9 @@ struct ModelOption: Identifiable, Equatable {
 }
 
 extension ChatEngine {
+    func carry(_ json: [String: Any]) {}
+    func adopt(_ older: ChatEngine) {}
+
     func answerQuestions(_ ask: PermissionAsk, _ answers: [String: [String]], session s: HarnessSession) -> [Data] { [] }
 
     var permissionsApplyNow: Bool { false }
@@ -219,7 +226,15 @@ final class HarnessSession: ObservableObject, Identifiable {
     static let finished = Notification.Name("HarnessSessionFinished")
     let id: String
     let boardID: String
-    @Published private(set) var items: [ChatItem] = []
+    /// While the log is being read nothing shows them, so they don't publish.
+    private(set) var items: [ChatItem] {
+        get { stored }
+        _modify {
+            if loaded || link == nil { objectWillChange.send() }
+            yield &stored
+        }
+    }
+    private var stored: [ChatItem] = []
     /// Only the live reply, scroll follower and activity bar need every batch.
     /// Publishing these on the session also wakes every historical message,
     /// tool and subagent row, even when only the token estimate changed.
@@ -262,7 +277,9 @@ final class HarnessSession: ObservableObject, Identifiable {
 
     let engine: ChatEngine
     private var link: ChatLink?
-    private var lines = 0
+    /// Log lines read so far, counting any skipped at the start.
+    private(set) var lines = 0
+    private var replayFrom = 0
     private var replayTotal = 0
     @Published private(set) var replayProgress: Double?
     private(set) var pid: Int32 = 0
@@ -333,10 +350,187 @@ final class HarnessSession: ObservableObject, Identifiable {
     // MARK: Connection
 
     /// Reads the transcript, and follows the engine if it's running.
+    ///
+    /// A long log is read from a few turns before its end. Finding where takes
+    /// a pass over the file, off the main thread.
     func connect() {
         guard link == nil, !connecting else { return }
-        open(spawn: nil)
+        let url = ChatLog.url(id), r = record
+        let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int ?? 0
+        // Until the log shows the transferred history went out, all of it counts.
+        guard lines == 0, size > ChatLog.smallSize, r?.transfer?.sent != false else { return open(spawn: nil) }
+        connecting = true
+        generation += 1
+        let gen = generation, kind = engine.kind
+        let reported = r?.delegation?.reportedThrough
+        let reports = r?.pendingReports?.map { "; report " + $0.id } ?? []
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let log = ChatLog.scan(url, engine: kind, atLatest: reported, including: reports)
+            let from = log?.start() ?? .start
+            let usage = from.usage.flatMap { log?.json($0) }
+            DispatchQueue.main.async {
+                guard let self, gen == self.generation else { return }
+                self.connecting = false
+                if let log, from != .start { self.begin(log, at: from, usage: usage) }
+                self.open(spawn: nil)
+            }
+        }
     }
+
+    // MARK: Earlier turns
+
+    private var log: ChatLog?
+    /// Where the part that has been read begins.
+    private var from = ChatLog.Mark.start
+    /// What goes before the log's first line (a fork's history), until that line is read.
+    private var preamble: [ChatItem] = []
+    /// The chat has turns before the ones in `items`.
+    @Published private(set) var hasOlder = false
+    @Published private(set) var loadingOlder = false
+    private var olderGeneration = 0
+    private var afterOlder: [() -> Void] = []
+    private var wantsAll = false
+    /// Only rebuilds past turns for another session to show.
+    private(set) var isHistory = false
+    /// Tests: whether the open chat follows its latest message.
+    var pinned = true
+
+    func begin(_ log: ChatLog, at mark: ChatLog.Mark, usage: [String: Any]?) {
+        self.log = log
+        from = mark
+        lines = mark.line
+        preamble = stored
+        rebuild([])
+        if let usage { engine.carry(usage) }
+        hasOlder = true
+    }
+
+    /// Reads some of the turns before the ones shown (or all of them).
+    func loadOlder(all: Bool = false, then done: (() -> Void)? = nil) {
+        guard hasOlder, let log else { done?(); return }
+        if let done { afterOlder.append(done) }
+        if loadingOlder && !all { return }
+        wantsAll = wantsAll || all
+        loadingOlder = true
+        olderGeneration += 1
+        let gen = olderGeneration, end = from, start = all ? .start : log.start(before: end)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let events = log.events(from: start, to: end)
+            let usage = start.usage.flatMap(log.json)
+            DispatchQueue.main.async {
+                guard let self, gen == self.olderGeneration else { return }
+                let past = self.past(from: start, usage: usage)
+                func slice(_ first: Int) {
+                    guard gen == self.olderGeneration else { return }
+                    let deadline = DispatchTime.now() + .milliseconds(5)
+                    var i = first
+                    while i < events.count, i == first || DispatchTime.now() < deadline { past.handle(events[i]); i += 1 }
+                    if i < events.count { DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(1)) { slice(i) } }
+                    else { self.take(past, from: start) }
+                }
+                slice(0)
+            }
+        }
+    }
+
+    /// The same, before returning: for actions that need the earlier turns
+    /// at once. Goes on until `enough`, or the chat's beginning.
+    func loadOlderNow(until enough: () -> Bool) {
+        while hasOlder, let log, !enough() {
+            olderGeneration += 1
+            let start = log.start(before: from)
+            let past = past(from: start, usage: start.usage.flatMap(log.json))
+            log.events(from: start, to: from).forEach(past.handle)
+            take(past, from: start)
+        }
+    }
+
+    /// The items of the chat's first turns, without adding them here.
+    func opening() -> [ChatItem] {
+        guard hasOlder, let log else { return [] }
+        if !preamble.isEmpty { return preamble }
+        let end = log.marks.first { $0.line > 0 } ?? from
+        let past = past(from: .start, usage: nil)
+        log.events(from: .start, to: end).forEach(past.handle)
+        return past.items
+    }
+
+    /// A session no board knows: it reads the log like any other, and nothing
+    /// it concludes (state, cost, reports) is kept.
+    private func past(from start: ChatLog.Mark, usage: [String: Any]?) -> HarnessSession {
+        let s = HarnessSession(record: HarnessSessionRecord(agentID: ""), boardID: "", engine: HarnessSessions.engine(engine.kind))
+        s.isHistory = true
+        s.outputSink = { _ in }
+        s.lines = start.line
+        if let usage { s.engine.carry(usage) }
+        return s
+    }
+
+    private func take(_ past: HarnessSession, from start: ChatLog.Mark) {
+        // Nothing goes on past the end of a stretch.
+        past.settle()
+        past.endRunningTasks()
+        engine.adopt(past.engine)
+        from = start
+        var older = past.stored
+        if start == .start {
+            older = preamble + older
+            preamble = []
+            hasOlder = false
+            log = nil
+        }
+        add(older)
+        loadingOlder = false
+        // Someone asked for all of it, and got overtaken by a smaller step.
+        if wantsAll, hasOlder { return loadOlder(all: true) }
+        wantsAll = false
+        let done = afterOlder
+        afterOlder = []
+        done.forEach { $0() }
+        // The phone's copy of the chat follows this.
+        HarnessSessions.shared.objectWillChange.send()
+    }
+
+    /// Items from before everything here.
+    func prepend(_ older: [ChatItem]) {
+        if hasOlder { preamble = older + preamble } else { add(older) }
+    }
+
+    private func add(_ older: [ChatItem]) {
+        guard !older.isEmpty else { return }
+        // A command can outlast its turn: it belongs where it started, as it ended.
+        let ids = Set(older.map(\.id))
+        let known = older.map { was -> ChatItem in
+            guard let i = index[was.id] else { return was }
+            var now = stored[i]
+            if case .tool(let a) = was.kind, case .tool(var b) = now.kind { b.startedAt = a.startedAt; now.kind = .tool(b) }
+            return now
+        }
+        let mine = stored.filter { !ids.contains($0.id) }
+        arrived.formUnion(ids)
+        objectWillChange.send()
+        rebuild(known + mine)
+        mine.forEach(relay)
+        refreshSidebarSubagents()
+    }
+
+    /// Replaces the items, and everything that says where they sit.
+    private func rebuild(_ all: [ChatItem]) {
+        stored = all
+        index = [:]; childrenAt = [:]; askAt = [:]
+        subagentCalls = []
+        lastUserAt = -1
+        let was = replaying
+        replaying = true
+        for (i, item) in all.enumerated() {
+            index[item.id] = i
+            noteLinks(at: i, was: nil)
+            noteSubagents(item, at: i)
+        }
+        replaying = was
+    }
+
+    // MARK: The daemon
 
     /// The running daemon predates chats (it outlives app updates, keeping terminals alive).
     static var daemonIsOld: Bool {
@@ -389,8 +583,9 @@ final class HarnessSession: ObservableObject, Identifiable {
         case .attached(let alive, let created, let pid, let count):
             replaying = true
             if !loaded, let count, count > 0 {
-                replayTotal = lines + count
-                replayProgress = Double(lines) / Double(replayTotal)
+                replayFrom = lines
+                replayTotal = count
+                replayProgress = 0
             }
             self.pid = pid
             connecting = false
@@ -414,7 +609,7 @@ final class HarnessSession: ObservableObject, Identifiable {
             if tag != "e" {
                 lines += 1
                 if !loaded, replayTotal > 0, lines.isMultiple(of: max(16, replayTotal / 100)) {
-                    replayProgress = min(1, Double(lines) / Double(replayTotal))
+                    replayProgress = min(1, Double(lines - replayFrom) / Double(replayTotal))
                 }
             }
             // The history replayed on opening is already there: it doesn't animate in.
@@ -444,6 +639,8 @@ final class HarnessSession: ObservableObject, Identifiable {
         queued.removeAll()
         wantsStart = false
         generation += 1
+        olderGeneration += 1
+        connecting = false
         link?.close()
         link = nil
         running = false
@@ -467,11 +664,7 @@ final class HarnessSession: ObservableObject, Identifiable {
 
     private func engineExited(code: Int, stderr: String?) {
         running = false
-        // Questions the engine asked die with it.
-        for i in items.indices {
-            if case .ask(var a) = items[i].kind, a.answer == nil { a.answer = .expired; items[i].kind = .ask(a) }
-            if case .tool(var t) = items[i].kind, t.status == .running { t.status = .failed; items[i].kind = .tool(t) }
-        }
+        settle()
         liveText = ""
         if state == .working || state == .waiting || (delegated && state == .idle && record?.state == .working) {
             setState(code == 0 ? .idle : .error)
@@ -480,6 +673,14 @@ final class HarnessSession: ObservableObject, Identifiable {
         if code != 0 && code != 143 && code != 137 {
             let tail = stderr?.split(separator: "\n").suffix(3).joined(separator: "\n") ?? ""
             append(ChatItem(id: "exit-\(lines)", kind: .notice("The engine stopped (exit \(code)). " + tail, isError: true)))
+        }
+    }
+
+    /// Questions the engine asked die with it, and so do its tool calls.
+    private func settle() {
+        for i in items.indices {
+            if case .ask(var a) = items[i].kind, a.answer == nil { a.answer = .expired; items[i].kind = .ask(a) }
+            if case .tool(var t) = items[i].kind, t.status == .running { t.status = .failed; items[i].kind = .tool(t) }
         }
     }
 
@@ -795,10 +996,14 @@ final class HarnessSession: ObservableObject, Identifiable {
         items.append(item)
         noteLinks(at: items.count - 1, was: nil)
         noteSubagents(item, at: items.count - 1)
-        // A message passed on to a subagent shows among its steps too.
+        relay(item)
+    }
+
+    /// A message passed on to a subagent shows among its steps too.
+    private func relay(_ item: ChatItem) {
         if case .user(let text) = item.kind, item.parent == nil,
            let id = subagentCalls.last(where: { subagent($0).map { text.hasPrefix(Self.relayHeader($0.sub)) } ?? false }),
-           let sub = subagent(id)?.sub {
+           let sub = subagent(id)?.sub, index[item.id + "-relay"] == nil {
             append(ChatItem(id: item.id + "-relay", kind: .user(String(text.dropFirst(Self.relayHeader(sub).count))), parent: id))
         }
     }

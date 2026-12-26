@@ -74,6 +74,8 @@ extension HarnessSession {
     /// Runs that turn again in a new chat, with `model` (nil: the same one).
     @discardableResult
     func retry(at itemID: String, model: String?) -> String? {
+        // The turn before the first one shown is where this one branches off.
+        loadOlderNow { items.firstIndex { $0.id == itemID }.flatMap { turnStart(of: $0) }?.before != nil }
         guard let i = items.firstIndex(where: { $0.id == itemID }), let t = turnStart(of: i) else { return nil }
         let label = model.flatMap { m in engine.models.first { $0.id == m }?.label ?? m } ?? chosenModel ?? "the same model"
         let note = "Retry of “\(record?.displayTitle ?? "a chat")” with \(label)"
@@ -110,10 +112,19 @@ extension HarnessSession {
         if let src = HarnessSessions.shared.existing(f.sessionID) {
             let end = f.throughItem.flatMap { t in src.items.firstIndex { $0.id == t } } ?? (src.items.count - 1)
             if end >= 0 {
-                for item in src.items[...end] {
+                func copy(_ item: ChatItem) -> ChatItem {
                     var c = item
                     if case .ask(var a) = c.kind, a.answer == nil { a.answer = .expired; c.kind = .ask(a) }
-                    append(c)
+                    return c
+                }
+                let first = src.items[0].id
+                src.items[...end].forEach { append(copy($0)) }
+                // The source may only have its last turns read; the rest follows.
+                if src.hasOlder {
+                    src.loadOlder(all: true) { [weak self, weak src] in
+                        guard let self, let src, let n = src.position(of: first) else { return }
+                        self.prepend(src.items[..<n].map(copy))
+                    }
                 }
             }
         }

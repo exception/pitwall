@@ -161,6 +161,8 @@ enum MiniAppAPI {
                 out.append(["k": "turn", "id": i.id, "text": ChatItemView.turnLabel(t)])
             }
         }
+        // The phone shows this many; the rest of a long chat may not be read yet.
+        if out.count < 160, s.loaded { s.loadOlder() }
         let busy = s.state == .working || s.state == .waiting
         var o: [String: Any] = ["id": id, "items": Array(out.suffix(160)), "state": s.state.rawValue, "queued": s.queued]
         if busy, let a = s.activity {

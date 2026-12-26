@@ -136,6 +136,16 @@ final class CodexEngine: ChatEngine {
 
     // MARK: Reading
 
+    func carry(_ json: [String: Any]) {
+        let usage = (json["params"] as? [String: Any])?["tokenUsage"] as? [String: Any]
+        if let out = (usage?["total"] as? [String: Any])?["outputTokens"] as? Int { totalOutput = out }
+    }
+
+    func adopt(_ older: ChatEngine) {
+        guard let older = older as? CodexEngine else { return }
+        children.merge(older.children) { mine, _ in mine }
+    }
+
     func ingest(tag: Character, json o: [String: Any], session s: HarnessSession) {
         if tag == "i" { return ingestSent(o, s) }
         if tag == "m" {
@@ -233,7 +243,7 @@ final class CodexEngine: ChatEngine {
             if let m = (params["threadSettings"] as? [String: Any])?["model"] as? String { s.model = m }
         case "error":
             if let e = (params["error"] as? [String: Any])?["message"] as? String ?? params["message"] as? String {
-                s.append(ChatItem(id: "err-\(s.items.count)", kind: .notice(e, isError: true)))
+                s.append(ChatItem(id: "err-\(s.lines)-\(s.items.count)", kind: .notice(e, isError: true)))
             }
         case "warning":
             break // Feature warnings; nothing the user can act on.
@@ -305,7 +315,7 @@ final class CodexEngine: ChatEngine {
                     return SkillInfo(name: name, description: k["shortDescription"] as? String ?? k["description"] as? String ?? "",
                                      source: k["scope"] as? String ?? "codex")
                 }
-            if !list.isEmpty { Self.knownSkills = list }
+            if !list.isEmpty, !s.isHistory { Self.knownSkills = list }
         default: break
         }
     }
@@ -472,7 +482,7 @@ final class CodexEngine: ChatEngine {
             if let rid = p["requestId"] { resolveAsk(Self.key(rid), answer: nil, s) }
         case "error":
             if let e = (p["error"] as? [String: Any])?["message"] as? String, p["willRetry"] as? Bool != true {
-                s.append(ChatItem(id: "err-\(s.items.count)", kind: .notice(e, isError: true), parent: parent))
+                s.append(ChatItem(id: "err-\(s.lines)-\(s.items.count)", kind: .notice(e, isError: true), parent: parent))
             }
         default:
             break
@@ -708,7 +718,9 @@ final class CodexEngine: ChatEngine {
             case "turn/start", "turn/steer":
                 let input = params["input"] as? [[String: Any]] ?? []
                 let text = input.compactMap { $0["text"] as? String }.joined(separator: "\n")
-                s.append(ChatItem(id: "u-\(o["id"] ?? s.items.count)", kind: .user(text)))
+                s.append(ChatItem(id: "u-\(o["id"] ?? s.lines)", kind: .user(text)))
+                // Also when reading began after the thread did.
+                if method == "turn/start", let tid = params["threadId"] as? String { threadID = tid }
                 if method == "turn/start" { strictTurn = params["approvalPolicy"] as? String == "untrusted" }
                 if method == "turn/start" { s.beginTurn(effort: params["effort"] as? String) }
                 s.setState(.working)

@@ -1278,6 +1278,7 @@ struct ChatPane: View {
                                         .disabled(model.harness.session(transfer.source) == nil)
                                 }.foregroundStyle(.secondary)
                             }
+                            if session.hasOlder { EarlierMessages(session: session) }
                             ForEach(session.transcriptRows) { item in
                                 // Give LazyVStack one child per ID. Otherwise scrollTo
                                 // evaluates every message to count the conditional views.
@@ -1319,6 +1320,8 @@ struct ChatPane: View {
                 }
                 .onChange(of: session.loaded) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
                 .modifier(StickToBottom(stuck: $atBottom) { proxy.scrollTo("bottom", anchor: .bottom) })
+                .onChange(of: atBottom, initial: true) { _, on in session.pinned = on }
+                .modifier(LoadEarlier(session: session, reading: !atBottom, proxy: proxy))
                 .onChange(of: session.items.count) { _, _ in
                     guard session.loaded else { return }
                     // Sending something pins the chat again.
@@ -1335,6 +1338,11 @@ struct ChatPane: View {
                 .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
                 .onChange(of: session.revealTool, initial: true) { _, target in
                     guard let target else { return }
+                    if session.loaded, session.position(of: target) == nil, session.hasOlder {
+                        session.revealTool = nil
+                        session.loadOlder(all: true) { if session.position(of: target) != nil { session.revealTool = target } }
+                        return
+                    }
                     atBottom = false
                     session.revealTool = nil
                     DispatchQueue.main.async { proxy.scrollTo(target, anchor: .center) }
@@ -1725,6 +1733,8 @@ struct ChatPane: View {
                 return true
             }
             let entries = PromptHistory.entries(session.items)
+            // Older prompts are on their way before the last one here shows.
+            if k == .up, let i = history.index, i + 4 >= entries.count { session.loadOlder() }
             guard let next = k == .up ? history.up(draft: draft, entries: entries) : history.down(draft: draft, entries: entries) else { return false }
             draft = next
         case .dictate: dictate()

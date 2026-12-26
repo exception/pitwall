@@ -4,6 +4,7 @@
 #
 #   scripts/ui-test.sh            # run all scenarios
 #   scripts/ui-test.sh restore    # run one
+#   UI_TEST_LANE=a scripts/ui-test.sh restore   # its own home, to run beside another
 #
 # Screenshots land in build/ui-test/<scenario>-*.png. A scenario fails if a
 # check fails; the script exits non-zero if any did.
@@ -11,16 +12,16 @@ set -u
 cd "${0:A:h}/.."
 APP=build/dd/Build/Products/Debug/Pitwall.app
 H=$APP/Contents/Helpers/pitwall
-export PITWALL_HOME=$PWD/build/ui-test/home
+export PITWALL_HOME=$PWD/build/ui-test${UI_TEST_LANE:+-$UI_TEST_LANE}/home
 # Unix socket paths max out at 103 bytes: long checkout paths (worktrees) get
 # a short home in the temp dir instead, one per checkout.
 if (( ${#PITWALL_HOME} + 13 > 103 )); then   # 13 = /run/app.sock
-  PITWALL_HOME=${TMPDIR%/}/pw-ui-$(print -n $PWD | shasum | cut -c1-8)
+  PITWALL_HOME=${TMPDIR%/}/pw-ui-$(print -n $PWD${UI_TEST_LANE:-} | shasum | cut -c1-8)
 fi
 # Run from inside Pitwall, the shell carries the live app's socket and tile:
 # drop them, or the helper would drive the real app instead of this one.
 unset PITWALL_SOCKET PITWALL_TILE_ID PITWALL_BOARD_ID PITWALL_SESSION_ID PITWALL_CLI
-OUT=build/ui-test
+OUT=build/ui-test${UI_TEST_LANE:+-$UI_TEST_LANE}
 FAILED=0
 mkdir -p $OUT
 
@@ -834,6 +835,57 @@ PITWALL_FAKE_ARGV_LOG=$PWD/$OUT/argv.log exec python3 $PWD/scripts/fake-engine.p
   stop_app
 }
 
+scenario_longchat() {
+  echo "longchat: a long chat opens at its latest turns; earlier ones load as you scroll up"
+  reset
+  local FAKE=$PWD/$OUT/fake-bin FIX=$PWD/Tests/Fixtures/harness ID LOG
+  mkdir -p $FAKE
+  print -r -- "#!/bin/zsh
+exec python3 $PWD/scripts/fake-engine.py \"\$(cat $FAKE/claude.fixture)\" \"\$@\"" > $FAKE/claude
+  chmod +x $FAKE/claude
+  echo $FIX/claude/06_resume_after_restart.jsonl > $FAKE/claude.fixture
+  export PITWALL_CLAUDE_BIN=$FAKE/claude
+  start_app
+  $H ui mode harness >/dev/null; $H ui window 1100x720 >/dev/null
+  ID=$($H ui chat "--agent claude Hello" | tr -d '"'); wait_chat done 20
+  stop_app
+  echo '{"op":"shutdown"}' | nc -U $PITWALL_HOME/run/daemon.sock >/dev/null 2>&1; sleep 0.5
+  LOG=$PITWALL_HOME/chats/$ID.log
+  python3 - $LOG <<'PY'
+import json,sys
+with open(sys.argv[1],"w") as f:
+    w=lambda tag,o: f.write(tag+"\t"+json.dumps(o,separators=(",",":"))+"\n")
+    w("m",{"start":"x"})
+    for n in range(1,61):
+        w("i",{"type":"user","message":{"role":"user","content":f"Prompt number {n}"}})
+        w("o",{"type":"assistant","uuid":f"a{n}","message":{"content":[{"type":"tool_use","id":f"t{n}","name":"Bash","input":{"command":f"step {n}"}}]}})
+        w("o",{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":f"t{n}","content":"x"*30000}]}})
+        w("o",{"type":"assistant","uuid":f"b{n}","message":{"content":[{"type":"text","text":f"Answer number {n}. "+"It goes on for a few lines. "*(8+n%5*6)}]}})
+        w("o",{"type":"result","subtype":"success","uuid":f"r{n}","duration_ms":1000})
+    w("m",{"exit":0})
+PY
+  start_app; $H ui mode harness >/dev/null; $H ui window 1100x720 >/dev/null
+  wait_chat done 20; sleep 1
+  items() { $H ui chatstate | sed -E 's/.*items=([0-9]+).*/\1/'; }
+  local n0=$(items)
+  check "it opens with its last turns only ($n0 items)" '(( n0 > 0 && n0 < 60 )) && $H ui chatstate | grep -q older=true'
+  local at=$($H ui chatscroll | tr -d '"')
+  check "and at the latest message ($at)" '(( ${at#* of } - ${at% of *} < 60 ))'
+  check "which it follows" '$H ui chatstate | grep -q pinned=true'
+  $H ui snapshot $PWD/$OUT/longchat-open.png >/dev/null
+  $H ui chatscroll 300 >/dev/null; sleep 0.3; $H ui chatscroll 0 >/dev/null; sleep 1.2
+  local n1=$(items); at=$($H ui chatscroll | tr -d '"')
+  check "scrolling up loads the ones before ($n1 items)" '(( n1 > n0 && n1 < 240 ))'
+  check "without moving away from what was on screen ($at)" '(( ${at% of *} > 500 )) && $H ui chatstate | grep -q pinned=false'
+  $H ui snapshot $PWD/$OUT/longchat-earlier.png >/dev/null
+  local k; for k in 1 2 3 4 5 6 7 8 9 10; do $H ui chatscroll 300 >/dev/null; sleep 0.2; $H ui chatscroll 0 >/dev/null; sleep 0.7; done
+  check "up to the first one ($(items) items)" '(( $(items) == 240 )) && $H ui chatstate | grep -q older=false'
+  $H ui chatscroll 0 >/dev/null; sleep 0.5
+  $H ui snapshot $PWD/$OUT/longchat-first.png >/dev/null
+  stop_app
+  unset PITWALL_CLAUDE_BIN
+}
+
 scenario_archive() {
   echo "archive: archived chats leave the lists and keep everything; finished ones are suggested; rows slide"
   reset
@@ -1347,7 +1399,7 @@ scenario_remote() {
   stop_app
 }
 
-if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal workspace composer drafts mentions subagents harness archive away miniapp phone tabs mesh remote); fi
+if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal workspace composer drafts mentions subagents harness longchat archive away miniapp phone tabs mesh remote); fi
 for s in $scenarios; do scenario_$s; done
 reset
 echo; [[ $FAILED == 0 ]] && echo "All UI scenarios passed. Screenshots: $OUT/" || { echo "Some UI scenarios FAILED. See $OUT/"; exit 1; }

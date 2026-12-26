@@ -700,7 +700,19 @@ final class ControlServer {
                 return ok(.string(r.draft ?? ""))
             case "chatstate":
                 guard let s = model.selectedSession else { return fail("no harness session") }
-                return ok(.string("\(s.state.rawValue) running=\(s.running) items=\(s.items.count)"))
+                return ok(.string("\(s.state.rawValue) running=\(s.running) items=\(s.items.count) older=\(s.hasOlder) pinned=\(s.pinned)"))
+            case "chatscroll":
+                // Tests: scrolls the open chat to a point from its top (or "end"); prints where it is.
+                func scrolls(_ v: NSView) -> [NSScrollView] { ((v as? NSScrollView).map { [$0] } ?? []) + v.subviews.flatMap(scrolls) }
+                guard let root = NSApp.windows.first(where: \.isVisible)?.contentView,
+                      let sv = scrolls(root).max(by: { ($0.documentView?.frame.height ?? 0) < ($1.documentView?.frame.height ?? 0) }),
+                      let doc = sv.documentView else { return fail("no chat to scroll") }
+                let end = doc.frame.height - sv.contentView.bounds.height
+                if let y = text == "end" ? end : Double(text).map({ CGFloat($0) }) {
+                    sv.contentView.scroll(to: NSPoint(x: 0, y: y))
+                    sv.reflectScrolledClipView(sv.contentView)
+                }
+                return ok(.string("\(Int(sv.contentView.bounds.minY)) of \(Int(end))"))
             case "chatstop":
                 // Tests: the composer's Stop button in the open chat.
                 guard let s = model.selectedSession else { return fail("no harness session") }

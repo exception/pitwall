@@ -38,6 +38,13 @@ final class ChatLink {
         done.wait()
     }
 
+    /// One line of the log.
+    static func event(_ line: Data) -> Event {
+        guard line.count > 2, line[line.startIndex + 1] == 0x09 else { return .line(tag: "?", json: nil) }
+        return .line(tag: Character(UnicodeScalar(line[line.startIndex])),
+                     json: try? JSONSerialization.jsonObject(with: line.dropFirst(2)) as? [String: Any])
+    }
+
     private let fd: Int32
     private let writeQueue = DispatchQueue(label: "pitwall.chatlink.write")
     private final class Flag { var closed = false }
@@ -101,11 +108,8 @@ final class ChatLink {
                         continue
                     }
                     // Even a torn log line counts towards the daemon's resume cursor.
-                    let valid = line.count > 2 && line[line.startIndex + 1] == 0x09
-                    let tag: Character = valid ? Character(UnicodeScalar(line[line.startIndex])) : "?"
-                    let object = valid ? try? JSONSerialization.jsonObject(with: line.dropFirst(2)) as? [String: Any] : nil
-                    batch.append(.line(tag: tag, json: object))
-                    if !caughtUp, let left = remaining, tag != "e" {
+                    batch.append(ChatLink.event(line))
+                    if !caughtUp, let left = remaining, line.first != UInt8(ascii: "e") {
                         remaining = left - 1
                         if left == 1 { finishReplay() }
                     }

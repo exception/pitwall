@@ -81,6 +81,11 @@ final class ClaudeEngine: ChatEngine {
 
     func handshake(_ s: HarnessSession) -> [Data] { [] }
 
+    func adopt(_ older: ChatEngine) {
+        guard let older = older as? ClaudeEngine else { return }
+        taskTools.merge(older.taskTools) { mine, _ in mine }
+    }
+
     /// Skills, integrations, budget and fallback as launch flags. Integrations
     /// are strict: Pitwall's own plus the chosen ones, nothing else.
     static func loadoutFlags(_ s: HarnessSession, skills: [SkillInfo], integrations: [IntegrationInfo]) -> [String] {
@@ -399,7 +404,7 @@ final class ClaudeEngine: ChatEngine {
         case "user":
             guard let msg = o["message"] as? [String: Any] else { return }
             let text = Self.text(of: msg["content"])
-            s.append(ChatItem(id: "u-\(s.items.count)-\(text.hashValue)", kind: .user(text)))
+            s.append(ChatItem(id: "u-\(s.lines)-\(s.items.count)-\(text.hashValue)", kind: .user(text)))
             mainEvents += 1
             turnRunning = true
             s.beginTurn()

@@ -223,6 +223,7 @@ struct ReviewPanel: View {
             ScrollView {
                 if session.loaded {
                     LazyVStack(alignment: .leading, spacing: 10) {
+                        if session.hasOlder { EarlierMessages(session: session) }
                         ForEach(session.transcriptRows) { item in
                             VStack(alignment: .leading, spacing: 0) {
                                 ChatItemView(item: item, session: session)
@@ -253,6 +254,8 @@ struct ReviewPanel: View {
                     Picker("Turn", selection: $turn) {
                         ForEach(0..<turns.count, id: \.self) { i in Text(i == 0 ? "Latest" : "Turn \(turns.count - i)").tag(i) }
                     }.labelsHidden()
+                    // Every turn can be picked, so all of them have to be read.
+                    .task(id: session.loaded) { if session.loaded { session.loadOlder(all: true) } }
                 } else {
                     Text(document.branch ?? "").lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                     Spacer()

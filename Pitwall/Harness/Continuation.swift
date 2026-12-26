@@ -49,6 +49,15 @@ struct Inspection: Hashable {
     var chat = false
 }
 
+extension HarnessSession {
+    /// The chat's beginning and its latest messages, also when it's only partly read.
+    func transferHistory(limit: Int = 24000) -> String {
+        let opening = opening()
+        loadOlderNow { ConversationTransfer.history(items, limit: limit).count >= limit * 3 / 4 }
+        return ConversationTransfer.history((hasOlder ? opening : []) + items, limit: limit)
+    }
+}
+
 extension EngineKind {
     var alternate: Self { self == .claude ? .codex : .claude }
 }
@@ -68,7 +77,7 @@ extension AppModel {
         var r = HarnessSessionRecord(agentID: aid, title: source.displayTitle, cwd: cwd ?? source.cwd)
         r.permissionCeiling = readOnly ? .read : (task == nil ? s.access : nil)
         if context {
-            r.transfer = ConversationTransfer(source: s.id, title: source.displayTitle, context: ConversationTransfer.history(s.items))
+            r.transfer = ConversationTransfer(source: s.id, title: source.displayTitle, context: s.transferHistory())
         }
         r.draft = draft
         if let task {

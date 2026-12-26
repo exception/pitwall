@@ -26,6 +26,14 @@ final class ChatSessions {
         var readSource: DispatchSourceRead?
         var procSource: DispatchSourceProcess?
 
+        /// Where every 256th line begins, so a client asking for the end of a
+        /// long log doesn't wait for a pass over all of it.
+        private var marks: [Int] = [0]
+        private var size = 0
+        private static let stride = 256
+
+        /// Reads the whole log once. Not on the daemon queue: every terminal's
+        /// output waits there.
         init?(id: String) {
             self.id = id
             let url = ChatSessions.logURL(id)
@@ -35,10 +43,47 @@ final class ChatSessions {
             }
             guard let h = try? FileHandle(forUpdating: url) else { return nil }
             log = h
-            let data = h.readDataToEndOfFile()
-            lines = data.reduce(0) { $1 == 0x0A ? $0 + 1 : $0 }
-            // A torn last line (crash mid-write) would glue onto the next one.
-            if let last = data.last, last != 0x0A { h.write(Data([0x0A])); lines += 1 }
+            var last: UInt8 = 0x0A
+            while true {
+                let more: Bool = autoreleasepool {
+                    guard let d = try? h.read(upToCount: 4 << 20), let end = d.last else { return false }
+                    count(d)
+                    last = end
+                    return true
+                }
+                if !more { break }
+            }
+            torn = last != 0x0A
+        }
+
+        /// A last line cut short (crash mid-write).
+        private var torn = false
+
+        /// Ends a torn last line, which would glue onto the next one. Only once
+        /// this is the one `Chat` for its log.
+        func mend() {
+            guard torn else { return }
+            torn = false
+            write(Data([0x0A]))
+        }
+
+        private func count(_ d: Data) {
+            d.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var at = 0
+                while at < raw.count, let nl = memchr(base + at, 0x0A, raw.count - at) {
+                    at = base.distance(to: UnsafeRawPointer(nl)) + 1
+                    lines += 1
+                    if lines % Self.stride == 0 { marks.append(size + at) }
+                }
+            }
+            size += d.count
+        }
+
+        private func write(_ d: Data) {
+            log.seekToEndOfFile()
+            log.write(d)
+            count(d)
         }
 
         func info() -> SessionInfo {
@@ -52,9 +97,7 @@ final class ChatSessions {
             line.append(payload)
             line.append(0x0A)
             if tag != "e" {
-                log.seekToEndOfFile()
-                log.write(line)
-                lines += 1
+                write(line)
             }
             clients.removeAll { c in c.writeQueue.sync { c.closed } }
             clients.forEach { $0.send(line) }
@@ -64,18 +107,26 @@ final class ChatSessions {
             if let d = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) { emit("m", d) }
         }
 
-        /// The log from line `from` on, as it would have been sent live.
-        func replay(from: Int) -> Data {
-            log.seek(toFileOffset: 0)
-            let data = log.readDataToEndOfFile()
-            log.seekToEndOfFile()
-            guard from > 0 else { return data }
-            var n = 0
-            for (i, b) in data.enumerated() where b == 0x0A {
-                n += 1
-                if n == from { return data.subdata(in: (i + 1)..<data.count) }
+        /// Which bytes hold the log from about line `from` on (it begins at the
+        /// mark before it, `skip` lines early), as of now.
+        func extent(from: Int) -> (range: Range<Int>, skip: Int) {
+            let from = min(max(0, from), lines)
+            return (marks[from / Self.stride]..<size, from % Self.stride)
+        }
+
+        /// Reads without moving the handle's place, so any thread can.
+        func bytes(_ range: Range<Int>) -> Data {
+            var d = Data(count: range.count)
+            var got = 0
+            d.withUnsafeMutableBytes { raw in
+                while got < range.count {
+                    let n = pread(log.fileDescriptor, raw.baseAddress! + got, range.count - got, off_t(range.lowerBound + got))
+                    if n < 0 && errno == EINTR { continue }
+                    if n <= 0 { break }
+                    got += n
+                }
             }
-            return Data()
+            return got == range.count ? d : d.prefix(got)
         }
     }
 
@@ -97,23 +148,37 @@ final class ChatSessions {
         }
         let client = SessionDaemon.Client(fd: fd)
         var failure: String?
-        q.sync {
-            let chat = chats[id] ?? Chat(id: id)
-            guard let chat else { failure = "can't open log"; return }
-            chats[id] = chat
-            var created = false
+        // The log is read here, off `q`, which only finds the client's place in it.
+        let opened = q.sync { chats[id] } == nil ? Chat(id: id) : nil
+        let from = max(0, req.fromLine ?? 0)
+        var created = false
+        var part: (range: Range<Int>, skip: Int) = (0..<0, 0)
+        let found: Chat? = q.sync {
+            guard let chat = chats[id] ?? opened else { failure = "can't open log"; return nil }
+            if chats[id] == nil { chats[id] = chat; chat.mend() }
             if !chat.alive, req.spawn == true, let argv = req.argv, !argv.isEmpty {
-                if let err = spawn(chat, argv: argv, cwd: req.cwd, env: req.env ?? [:]) { failure = err; return }
+                if let err = spawn(chat, argv: argv, cwd: req.cwd, env: req.env ?? [:]) { failure = err; return nil }
                 created = true
             }
-            let from = max(0, req.fromLine ?? 0)
-            client.send(Wire.line(DaemonResponse(ok: true, session: chat.info(), created: created,
-                                                 replayLines: max(0, chat.lines - from))))
-            // Replay and registration happen together on `q`, so no line is
-            // missed or sent twice.
-            let past = chat.replay(from: from)
-            if !past.isEmpty { client.send(past) }
-            if chat.alive { chat.clients.append(client) } else { client.close() }
+            part = chat.extent(from: from)
+            return chat
+        }
+        if let chat = found {
+            var past = chat.bytes(part.range)
+            for _ in 0..<part.skip {
+                guard let nl = past.firstIndex(of: 0x0A) else { break }
+                past = past[(nl + 1)...]
+            }
+            q.sync {
+                client.send(Wire.line(DaemonResponse(ok: true, session: chat.info(), created: created,
+                                                     replayLines: max(0, chat.lines - from))))
+                if !past.isEmpty { client.send(past) }
+                // What was written meanwhile and registration happen together
+                // on `q`, so no line is missed or sent twice.
+                let now = chat.extent(from: 0).range.upperBound
+                if now > part.range.upperBound { client.send(chat.bytes(part.range.upperBound..<now)) }
+                if chat.alive { chat.clients.append(client) } else { client.close() }
+            }
         }
         if let failure {
             UnixSocket.writeAll(fd, Wire.line(DaemonResponse(ok: false, error: failure))); close(fd); return
