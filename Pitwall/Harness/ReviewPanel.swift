@@ -12,6 +12,7 @@ struct ReviewDocument {
     var warning: String?
     var top: String?
     var head: String?
+    var recoveredCommits = 0
     var unstaged = Set<String>()
     var staged = [String]()
 
@@ -51,15 +52,42 @@ struct ReviewDocument {
         return turns
     }
 
+    /// Once the base branch contains HEAD, its merge base no longer identifies
+    /// the work done here. The HEAD reflog is local to this linked worktree.
+    /// Follow only consecutive commits at its tip, never a checkout, a pull
+    /// or the commit a fresh worktree inherited from its parent.
+    private static func worktreeCommits(_ dir: String, head: String) -> (base: String, count: Int)? {
+        guard Git.linkedWorktree(dir) != nil,
+              let log = Git.run(["reflog", "show", "-n", "200", "--format=%H%x09%P%x09%gs", "HEAD"], in: dir) else { return nil }
+        var base = head
+        var count = 0
+        for line in log.split(separator: "\n") {
+            let fields = line.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
+            guard fields.count == 3, fields[0] == base, !fields[1].isEmpty, !fields[1].contains(" "),
+                  fields[2].hasPrefix("commit:") || fields[2].hasPrefix("commit (amend):") ||
+                  fields[2].hasPrefix("cherry-pick:") || fields[2].hasPrefix("revert:") else { break }
+            base = String(fields[1])
+            count += 1
+        }
+        return count == 0 ? nil : (base, count)
+    }
+
     static func load(_ cwd: String, scope: ReviewScope, base: String?) -> Self {
         guard let dir = Git.toplevel(cwd) else { return Self(warning: "This folder has no Git repository.") }
-        let ref: String
+        let head = Git.run(["rev-parse", "HEAD"], in: dir)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var result = Self(branch: Git.branch(dir), top: dir, head: head)
+        var ref: String
         if scope == .branch, let base, WorkspaceOptions.validRef(base) {
             guard let ancestor = Git.run(["merge-base", "HEAD", base], in: dir)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
                 return Self(warning: "Couldn’t find the base branch \(base).")
             }
             ref = ancestor
         } else { ref = scope == .branch ? Git.baseRef(dir) ?? "HEAD" : "HEAD" }
+        if scope == .branch, let head, ref == "HEAD" || ref == head,
+           let commits = worktreeCommits(dir, head: head) {
+            ref = commits.base
+            result.recoveredCommits = commits.count
+        }
         let args = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames"]
         guard let changes = Git.run(args + ["--name-only", "-z", ref, "--"], in: dir),
               let extra = Git.run(["ls-files", "--others", "--exclude-standard", "-z"], in: dir) else {
@@ -68,7 +96,6 @@ struct ReviewDocument {
         let tracked = changes.split(separator: "\0").map(String.init)
         let added = Set(extra.split(separator: "\0").map(String.init))
         let paths = (tracked + added.subtracting(tracked)).sorted()
-        var result = Self(branch: Git.branch(dir), top: dir, head: Git.run(["rev-parse", "HEAD"], in: dir)?.trimmingCharacters(in: .whitespacesAndNewlines))
         let unstaged = Git.run(args + ["--name-only", "-z", "--"], in: dir) ?? ""
         result.unstaged = added.union(unstaged.split(separator: "\0").map(String.init))
         result.staged = (Git.run(args + ["--cached", "--name-only", "-z", "--"], in: dir) ?? "").split(separator: "\0").map(String.init)
@@ -120,6 +147,13 @@ struct ReviewPanel: View {
     @State private var note = ""
     private var cwd: String { session.record?.cwd ?? "" }
     private var busy: Bool { session.state == .waiting || session.state == .working }
+    private var emptyMessage: String {
+        switch scope {
+        case .turn: "No edits reported for this turn"
+        case .checkout: "No uncommitted changes"
+        case .branch: "No changes on this branch"
+        }
+    }
     private var turns: [[FileDiff]] { ReviewDocument.turns(session.items) }
     private var files: [FileDiff] {
         if scope != .turn { return document.files }
@@ -225,11 +259,22 @@ struct ReviewPanel: View {
             }.padding(.horizontal, 12)
             if scope == .turn {
                 Text("Edits reported by the agent. Shell changes appear in Git views.").font(.caption).foregroundStyle(.secondary).padding(.horizontal, 12)
-            } else if let warning = document.warning { Text(warning).font(.caption).padding(.horizontal, 12) }
+            } else if !loading {
+                if scope == .branch, document.recoveredCommits > 0, let head = document.head {
+                    let count = document.recoveredCommits
+                    let summary = count == 1 ? "worktree commit" : "\(count) worktree commits through"
+                    Text("Includes \(summary) \(head.prefix(7)) and any uncommitted changes.")
+                        .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 12)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let warning = document.warning { Text(warning).font(.caption).padding(.horizontal, 12) }
+            }
             if loading { Spacer(); ProgressView().frame(maxWidth: .infinity); Spacer() }
             else if diffs.isEmpty {
                 Spacer()
-                Label("No changes here", systemImage: "checkmark.circle").foregroundStyle(.secondary).frame(maxWidth: .infinity)
+                if document.warning == nil || scope == .turn {
+                    Label(emptyMessage, systemImage: "checkmark.circle").foregroundStyle(.secondary).frame(maxWidth: .infinity)
+                }
                 Spacer()
             } else {
                 HStack {

@@ -327,6 +327,50 @@ final class WorkspaceReleaseTests: XCTestCase {
         XCTAssertEqual(Git.run(["diff", "--cached"], in: dir.path), "")
     }
 
+    func testBranchReviewAfterPushingWorktreeToMain() throws {
+        let repo = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: repo) }
+        func git(_ dir: String, _ args: String...) throws {
+            let identity = ["-c", "user.name=Test", "-c", "user.email=test@example.org"]
+            _ = try XCTUnwrap(Git.run(identity + args, in: dir), args.joined(separator: " "))
+        }
+        func commit(_ dir: String, _ path: String) throws {
+            try "new file\n".write(toFile: dir + "/" + path, atomically: true, encoding: .utf8)
+            try git(dir, "add", "--", path)
+            try git(dir, "commit", "-qm", "Add " + path)
+        }
+
+        try git(repo.path, "init", "-q", "-b", "main")
+        try commit(repo.path, "initial")
+        let path = try Git.addWorktree(repo: repo.path, name: "pw/chat-review").get()
+        func review() -> ReviewDocument { ReviewDocument.load(path, scope: .branch, base: nil) }
+        XCTAssertTrue(review().files.isEmpty, "A new worktree must not inherit the last commit on main")
+
+        try commit(repo.path, "unrelated")
+        try git(repo.path, "update-ref", "refs/remotes/origin/main", "HEAD")
+        try git(path, "merge", "--ff-only", "origin/main")
+        XCTAssertTrue(review().files.isEmpty, "A fast-forward isn't a worktree edit")
+        try commit(path, "first")
+        try commit(path, "second")
+        let before = review()
+        XCTAssertEqual(before.recoveredCommits, 0)
+        XCTAssertEqual(before.files.map(\.path), ["first", "second"])
+
+        // Pushing HEAD:main also advances the local remote-tracking ref.
+        try git(path, "update-ref", "refs/remotes/origin/main", "HEAD")
+        let pushed = review()
+        XCTAssertEqual(pushed.recoveredCommits, 2)
+        XCTAssertEqual(pushed.files, before.files)
+        XCTAssertTrue(ReviewDocument.load(path, scope: .checkout, base: nil).files.isEmpty)
+        XCTAssertTrue(ReviewDocument.load(repo.path, scope: .branch, base: nil).files.isEmpty)
+
+        try "more\n".write(toFile: path + "/pending", atomically: true, encoding: .utf8)
+        XCTAssertEqual(review().files.map(\.path), ["first", "pending", "second"])
+        XCTAssertEqual(ReviewDocument.load(path, scope: .checkout, base: nil).files.map(\.path), ["pending"])
+        XCTAssertEqual(Git.run(["diff", "--cached"], in: path), "")
+    }
+
     func testRestorePausesWithoutRerunningShell() throws {
         let graph = TeamWorkflow.template(test: "printf hello")
         let command = graph.steps[3], agent = graph.steps[2]
@@ -388,6 +432,9 @@ final class WorkspaceReleaseTests: XCTestCase {
         let merged = try await run(fresh.merge(into: root))
         XCTAssertEqual(merged, 0)
         XCTAssertEqual(Git.run(["rev-parse", "HEAD"], in: path), Git.run(["rev-parse", "HEAD"], in: root))
+        let afterMerge = ReviewDocument.load(path, scope: .branch, base: "main")
+        XCTAssertEqual(afterMerge.recoveredCommits, 1)
+        XCTAssertEqual(afterMerge.files, fresh.files)
     }
 
     func testQuotaWindows() {
