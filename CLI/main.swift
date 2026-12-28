@@ -22,6 +22,8 @@ pitwall — control Pitwall from the terminal
   pitwall link <tile> <tile> [--handoff]    Connect two tiles (--handoff: pass results downstream)
   pitwall link <chat> <chat> [--remove]     Pair two harness chats of a workspace (marks them as working together)
   pitwall phone <text> [--title T] [--file F]…  Send a message (and files) to your phone on Telegram
+  pitwall sso [SESSION|PROFILE]             Sign in to AWS SSO from your phone; waits until you approve
+  pitwall sso --list                        SSO sessions in ~/.aws/config (JSON)
   pitwall open <path|url>                   Open a file, folder or URL as a tile
   pitwall tile close <id>                   Close a tile
   pitwall tile focus <id>                   Fly the canvas to a tile
@@ -411,6 +413,35 @@ case "phone":
     if !files.isEmpty { a["files"] = files.joined(separator: "\n") }
     do { exit(Control.printResult(try Control.send("phone.send", args: a))) }
     catch { fputs("pitwall: \(error)\n", stderr); exit(1) }
+case "sso":
+    // Exits 0 once signed in, so `pitwall sso staging && deploy` works.
+    do {
+        if rest.first == "--list" { exit(Control.printResult(try Control.send("sso.list"))) }
+        let r = try Control.send("sso.start", args: ["name": rest.first ?? ""])
+        guard r.ok, case .object(let o)? = r.result, let id = o["id"]?.stringValue else { exit(Control.printResult(r)) }
+        // Ctrl-C stops the sign-in too, not just the waiting.
+        signal(SIGINT, SIG_IGN)
+        let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
+        interrupt.setEventHandler { _ = try? Control.send("sso.cancel", args: ["id": id]); exit(130) }
+        interrupt.resume()
+        var shown = false
+        while true {
+            let s = try Control.send("sso.status", args: ["id": id])
+            guard s.ok, case .object(let a)? = s.result else { exit(Control.printResult(s)) }
+            switch a["status"]?.stringValue {
+            case "done": print("Signed in to AWS (\(o["name"]?.stringValue ?? ""))"); exit(0)
+            case "failed": fputs("pitwall: \(a["error"]?.stringValue ?? "failed")\n", stderr); exit(1)
+            case "waiting" where !shown:
+                shown = true
+                if case .bool(true)? = o["phone"] { print("Sent to your phone. Or open this on any device:") } else { print("Open this on any device:") }
+                if let p = a["portal"]?.stringValue, !p.isEmpty { print("First log in to AWS in that browser: \(p)\nThen approve the code:") }
+                print("\(a["url"]?.stringValue ?? "")\nCode: \(a["code"]?.stringValue ?? "")")
+                fflush(stdout)
+            default: break
+            }
+            Thread.sleep(forTimeInterval: 1)
+        }
+    } catch { fputs("pitwall: is the app running? (\(error))\n", stderr); exit(1) }
 case "mesh":
     // Connected Macs: `mesh status|join|cancel|add [off]|pair <uri>|pin <mac> <code>|drop <mac>|level <mac> <see|talk|full>`.
     let sub = rest.first ?? "status"

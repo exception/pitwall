@@ -1126,6 +1126,87 @@ PY
   kill $TGPID 2>/dev/null
 }
 
+scenario_aws() {
+  echo "aws: SSO sign-in approved from the phone, with a fake aws CLI and Telegram"
+  reset
+  local FAKE=$PWD/$OUT/fake-aws TG=18768
+  rm -rf $FAKE; mkdir -p $FAKE $PITWALL_HOME
+  # Prints what aws-cli 2.34 prints, then waits for "approve" or "expire".
+  print -r -- "#!/bin/zsh
+print -r -- \"\$*\" >> $FAKE/args
+print 'Browser will not be automatically opened.\nPlease visit the following URL:\n\nhttps://x.awsapps.test/start/#/device\n\nThen enter the code:\n\nABCD-EFGH\n\nAlternatively, you may visit the following URL which will autofill the code upon loading:\nhttps://x.awsapps.test/start/#/device?user_code=ABCD-EFGH'
+while true; do
+  [[ -e $FAKE/approve ]] && { rm $FAKE/approve; print 'Successfully logged into Start URL'; exit 0; }
+  [[ -e $FAKE/expire ]] && { rm $FAKE/expire; print -u2 'The pending authorization to retrieve an SSO token has expired.'; exit 255; }
+  sleep 0.2
+done" > $FAKE/aws
+  chmod +x $FAKE/aws
+  print -r -- "[sso-session work]
+sso_start_url = https://x.awsapps.test/start
+[profile work-staging]
+sso_session = work
+[sso-session other]
+sso_start_url = https://y.awsapps.test/start" > $FAKE/config
+  print -r -- "#!/bin/zsh
+exec python3 $PWD/scripts/fake-engine.py \"$PWD/Tests/Fixtures/harness/claude/04_permissions_allow_deny_always.jsonl\" \"\$@\"" > $FAKE/claude
+  chmod +x $FAKE/claude
+  python3 scripts/fake-telegram.py $TG >/dev/null 2>&1 & local TGPID=$!
+  print -r -- '{"telegram-bot":"123:test"}' > $PITWALL_HOME/secrets.json; chmod 600 $PITWALL_HOME/secrets.json
+  print -r -- '{"telegram":{"ownerID":"777","chatID":"777","botName":"fake_bot"},"slack":{}}' > $PITWALL_HOME/channels.json
+  defaults write dev.pitwall.app.isolated miniApp -bool true
+  export PITWALL_CLAUDE_BIN=$FAKE/claude PITWALL_TELEGRAM_API=http://127.0.0.1:$TG PITWALL_MINIAPP_DIR=$PWD/miniapp PITWALL_AWS_BIN=$FAKE/aws AWS_CONFIG_FILE=$FAKE/config
+  start_app
+  $H ui mode harness >/dev/null
+  tghas() { curl -s http://127.0.0.1:$TG/_log | python3 -c "import json,sys; sys.exit(0 if any(c['method']=='$1' and all(w in json.dumps(c['params'], ensure_ascii=False) for w in sys.argv[1:]) for c in json.load(sys.stdin)) else 1)" "${@:2}"; }
+  tap() { curl -s -X POST -d "{\"callback_query\":{\"id\":\"1\",\"from\":{\"id\":$1},\"data\":\"$2\",\"message\":{\"message_id\":100,\"chat\":{\"id\":$1}}}}" http://127.0.0.1:$TG/_push >/dev/null; sleep 1.5; }
+
+  # 1. The CLI: a profile finds its session, the link goes to the phone, approval ends it with 0.
+  check "with two sessions, it asks which" '! $H sso 2>/dev/null'
+  check "a name that isn't in the config is refused" '! $H sso nope 2>/dev/null'
+  $H sso work-staging > $FAKE/out 2>&1 & local CLI=$!
+  sleep 3
+  check "aws ran with a device code for that session" 'grep -qx -- "sso login --sso-session=work --use-device-code --no-browser" $FAKE/args'
+  check "the CLI shows the link and code" 'grep -q "Code: ABCD-EFGH" $FAKE/out'
+  check "Telegram got the code and a link button" 'tghas sendMessage "Sign in to AWS · work" "ABCD-EFGH" "\"url\": \"https://x.awsapps.test/start/#/device?user_code=ABCD-EFGH\""'
+  check "both say to log in to the AWS portal first" 'grep -q "First log in to AWS in that browser: https://x.awsapps.test/start" $FAKE/out && tghas sendMessage "1. Log in" "2. Approve code" "\"url\": \"https://x.awsapps.test/start\""'
+  touch $FAKE/approve
+  check "approved: the CLI exits 0" 'wait $CLI'
+  sleep 0.5
+  check "the message says signed in" 'tghas editMessageText "Signed in on your Mac"'
+
+  # 2. A chat's agent asks through MCP and is woken with the result.
+  local ID=$($H ui newchat | tr -d '"'); sleep 1
+  local BID=$(cd "$PITWALL_HOME/boards" && ls -t | head -1 | sed 's/\.json$//')
+  local R=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"aws_sign_in","arguments":{"session":"work"}}}' \
+    | env -u PITWALL_TILE_ID -u PITWALL_SOCKET PITWALL_CHAT_ID=$ID PITWALL_BOARD_ID=$BID $H mcp | tail -1)
+  check "aws_sign_in tells the agent to end its turn" '[[ $R == *"End your turn"* ]]'
+  sleep 1.5; touch $FAKE/approve; sleep 3
+  check "the agent is told when it's done" 'grep -q "The user signed in to AWS (work)" $PITWALL_HOME/chats/$ID.log'
+
+  # 3. From Telegram: only the owner's buttons work; an expired code can be tried again.
+  local BEFORE=$(wc -l < $FAKE/args)
+  tap 999 "s|go|work"
+  check "a stranger can't start one" '[[ $(wc -l < $FAKE/args) == $BEFORE ]]'
+  tap 777 "s|go|work"
+  check "the owner can" '(( $(wc -l < $FAKE/args) == BEFORE + 1 ))'
+  touch $FAKE/expire; sleep 2
+  check "expired: says so, with Try again" 'tghas editMessageText "expired" "Try again" "s|go|work"'
+
+  # 4. The Mini App: start, see the code, cancel (which stops the CLI).
+  local PORT=$(python3 -c "import json; print(json.load(open('$PITWALL_HOME/run/miniapp.json'))['port'])" 2>/dev/null)
+  local U=http://127.0.0.1:$PORT AUTH=$(initdata 777 123:test)
+  awsf() { curl -s -H "X-Init-Data: $AUTH" $U/api/state | python3 -c "import json,sys; print(next(a for a in json.load(sys.stdin)['aws'] if a['name']=='other').get('$1',''))"; }
+  curl -s -X POST -H "X-Init-Data: $AUTH" -d '{"name":"other"}' $U/api/awssignin >/dev/null; sleep 1.5
+  check "the Mini App gets the code" '[[ $(awsf status) == waiting && $(awsf code) == ABCD-EFGH ]]'
+  curl -s -X POST -H "X-Init-Data: $AUTH" -d "{\"id\":\"$(awsf id)\"}" $U/api/awscancel >/dev/null; sleep 1
+  check "cancel stops the CLI" '[[ $(awsf status) == failed && $(awsf error) == Canceled ]] && ! pgrep -f "$FAKE/aws" >/dev/null'
+  defaults delete dev.pitwall.app.isolated miniApp 2>/dev/null
+  unset PITWALL_CLAUDE_BIN PITWALL_TELEGRAM_API PITWALL_MINIAPP_DIR PITWALL_AWS_BIN AWS_CONFIG_FILE
+  stop_app
+  kill $TGPID 2>/dev/null
+}
+
 initdata() { python3 - "$1" "$2" <<'PY'
 import hmac, hashlib, json, sys, time, urllib.parse
 user, token = sys.argv[1], sys.argv[2]
@@ -1399,7 +1480,7 @@ scenario_remote() {
   stop_app
 }
 
-if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal workspace composer drafts mentions subagents harness longchat archive away miniapp phone tabs mesh remote); fi
+if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal workspace composer drafts mentions subagents harness longchat archive away miniapp phone aws tabs mesh remote); fi
 for s in $scenarios; do scenario_$s; done
 reset
 echo; [[ $FAILED == 0 ]] && echo "All UI scenarios passed. Screenshots: $OUT/" || { echo "Some UI scenarios FAILED. See $OUT/"; exit 1; }

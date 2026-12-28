@@ -15,6 +15,7 @@ final class MCPServer {
     private static let chatTools: Set<String> = [
         "start_agent", "list_tiles", "list_boards", "list_links", "send_message", "read_tile", "open",
         "open_terminal", "watch_command", "wait_for", "follow_pr", "search_terminals", "close_tile", "send_to_phone",
+        "aws_sign_in",
     ]
 
     /// A remote agent's tools, by what it may do (Settings → Macs → Remote agents).
@@ -211,6 +212,15 @@ final class MCPServer {
             if let f = a["files"] as? [String] { args["files"] = f.joined(separator: "\n") }
             else if let f = a["files"] as? String { args["files"] = f }
             return try self.call("phone.send", args: args)
+        },
+        Tool(name: "aws_sign_in",
+             description: "Get the user to sign this Mac in to AWS SSO from their phone. Use it when an AWS command fails because the SSO session or token expired, instead of running `aws sso login` (that needs the Mac's browser, and the user may be away). Pitwall sends them a link and code; call this, then END YOUR TURN: you get a message when they've signed in, or if it failed or expired.",
+             schema: ["type": "object", "properties": [
+                "session": ["type": "string", "description": "The SSO session or profile name from ~/.aws/config. Can be left out if there's only one session."],
+             ]]) { a in
+            let r = try Control.send("sso.start", args: ["name": a["session"] as? String ?? "", "wake": "1"])
+            if !r.ok { throw NSError(domain: "pitwall", code: 1, userInfo: [NSLocalizedDescriptionKey: r.error ?? "failed"]) }
+            return "Asked the user to sign in to AWS on their phone. End your turn; Pitwall messages you when it's done."
         },
         Tool(name: "close_tile",
              description: "Close a tile on the canvas.",

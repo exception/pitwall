@@ -91,6 +91,8 @@
     archiveFinished: (ws) => post("archivefinished", { ws }),
     removeWorkspace: (ws) => post("removews", { ws }),
     setMode: (ws, mode) => post("mode", { ws, mode }),
+    awsSignIn: (name) => post("awssignin", { name }),
+    awsCancel: (id) => post("awscancel", { id }),
     pairMac: (offer) => post("macpair", { offer }),
   };
   window.PitwallAPI = API;

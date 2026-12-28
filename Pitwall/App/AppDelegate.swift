@@ -96,6 +96,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         Windows.shared.save()
         Store.shared.saveNow()
         MiniApp.shared.shutdown()
+        AWSSignIn.shared.shutdown()
         Mesh.shared.shutdown()
         control.stop()
     }

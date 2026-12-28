@@ -281,8 +281,9 @@ final class AwayRelay: ObservableObject {
             switch t.lowercased().split(separator: "@").first.map(String.init) ?? "" {
             case "status", "/status": c.send(statusText(), buttons: []) { _ in }
             case "chats", "/chats": sendChatList(via: c)
+            case "aws", "/aws": AWSSignIn.shared.sendList(via: c)
             case "help", "/help", "/start":
-                c.send(AwayFormat.bold("Pitwall") + "\n/chats: your chats, to change model, effort or permissions, or stop one\n/status: what's working and what's waiting\n\n"
+                c.send(AwayFormat.bold("Pitwall") + "\n/chats: your chats, to change model, effort or permissions, or stop one\n/status: what's working and what's waiting\n/aws: sign your Mac in to AWS\n\n"
                        + AwayFormat.italic("Reply to any message about a chat to send it a message."), buttons: []) { _ in }
             default: break
             }
@@ -290,6 +291,10 @@ final class AwayRelay: ObservableObject {
             guard sender == owner(of: c) else { if let ackID { c.acknowledge(ackID, text: "Only the paired account can answer.") }; return }
             if data.hasPrefix("c|") {
                 chatControl(data, ref: ref, via: c, ackID: ackID)
+                return
+            }
+            if data.hasPrefix("s|") {
+                AWSSignIn.shared.pressed(data, via: c, ackID: ackID)
                 return
             }
             let parts = data.split(separator: ":").map(String.init)

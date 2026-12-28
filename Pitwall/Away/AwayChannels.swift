@@ -66,6 +66,8 @@ struct ChannelButton {
     var data: String
     /// A Telegram Web App button: opens this URL in the Mini App instead of calling back.
     var webApp: String? = nil
+    /// A link: opens this address instead of calling back.
+    var url: String? = nil
 }
 
 protocol AwayChannel: AnyObject {
@@ -219,6 +221,7 @@ final class TelegramChannel: AwayChannel {
     private static func keyboard(_ buttons: [[ChannelButton]]) -> [String: Any] {
         ["inline_keyboard": buttons.map { row in row.map { b -> [String: Any] in
             if let u = b.webApp { return ["text": b.label, "web_app": ["url": u]] }
+            if let u = b.url { return ["text": b.label, "url": u] }
             return ["text": b.label, "callback_data": b.data]
         } }]
     }
@@ -439,6 +442,7 @@ final class SlackChannel: NSObject, AwayChannel, URLSessionWebSocketDelegate {
             b.append(["type": "actions", "block_id": "pw-\(i)", "elements": row.enumerated().map { j, btn -> [String: Any] in
                 var e: [String: Any] = ["type": "button", "action_id": "pw-\(i)-\(j)", "value": btn.data,
                                         "text": ["type": "plain_text", "text": String(btn.label.prefix(75))]]
+                if let u = btn.url { e["url"] = u }
                 if btn.data.hasSuffix(":a") { e["style"] = "primary" } else if btn.data.hasSuffix(":d") || btn.data.hasSuffix("|stop") { e["style"] = "danger" }
                 return e
             }])

@@ -1071,7 +1071,7 @@ final class CanvasController: NSObject {
 
     /// Delivers a message from one tile's agent to a linked (or portaled) tile's agent.
     @discardableResult
-    func sendMessage(from: String, to: String, text: String, remoteName: String? = nil, reportID: String? = nil) -> Result<Delivery, PortalError> {
+    func sendMessage(from: String, to: String, text: String, remoteName: String? = nil, reportID: String? = nil, noReply: Bool = false) -> Result<Delivery, PortalError> {
         // To a remote agent (Codex elsewhere, through /mcp): agents it messaged or
         // started may answer; it picks the message up with read_messages.
         if let rc = RemoteMCP.shared.client(to) {
@@ -1129,7 +1129,7 @@ final class CanvasController: NSObject {
         case nil: break
         }
         var msg = AgentMessage(from: from, fromName: fromName, text: text)
-        if [.logs, .pr, .run].contains(source?.kind) { msg.noReply = true }
+        if noReply || [.logs, .pr, .run].contains(source?.kind) { msg.noReply = true }
         if target.state == .working || target.state == .waiting {
             store.inbox[to, default: []].append(msg) // delivered by the Stop hook
             return .success(.delivered)

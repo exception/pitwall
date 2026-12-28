@@ -352,3 +352,13 @@ pre.cmd { margin: 8px 0 0; background: color-mix(in srgb, var(--canvas) 70%, tra
 #undo.on { transform: none; opacity: 1; pointer-events: auto; }
 #undo .t { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 14px; }
 #undo button { color: var(--blue); font-weight: 600; font-size: 14px; padding: 2px 4px; }
+
+/* AWS sign-in */
+.aws-item + .aws-item { border-top: 1px solid var(--hair); }
+.aws-item .btn { flex: none; }
+.opt .sub.aws-err { color: var(--red); }
+.aws-wait { padding: 2px 14px 14px; }
+.aws-code { font: 600 26px ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: .06em; text-align: center; padding: 14px 0; background: var(--pill); border-radius: 12px; user-select: text; -webkit-user-select: text; }
+.aws-note { color: var(--text3); font-size: 12.5px; text-align: center; margin: 8px 0 12px; }
+.aws-steps { display: flex; gap: 8px; }
+.aws-steps .btn { flex: 1; }

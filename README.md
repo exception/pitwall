@@ -112,6 +112,7 @@ pitwall agent "Fix the flaky login test" --worktree      # start an agent
 pitwall agent "Try three approaches" --count 3          # fan out
 pitwall watch --auto-send -- npm test                   # red when it fails; failures go to the calling agent
 pitwall server -- npm run dev                           # restarts on crash, opens a browser tile
+pitwall sso staging && ./deploy.sh                      # AWS SSO approved from your phone, then deploy
 pitwall rc --worktree                                   # Remote Control: phone sessions open as tiles
 pitwall pr                                              # follow this branch's pull request
 pitwall search "/ECONNREFUSED|timeout/"                 # search every terminal's history

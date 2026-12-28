@@ -410,7 +410,39 @@
       return `<button class="opt" data-ws="${w.id}"><span class="ws-swatch" style="background:${COLORS[w.color % COLORS.length]};width:12px;height:12px"></span>
         <div class="body"><div>${esc(w.name)}</div><div class="sub">${w.folder ? esc(w.folder) + " · " : ""}${live ? live + " working" : cs.length + (cs.length === 1 ? " chat" : " chats")}</div></div>
         ${need ? `<span class="badge amber">${need} need you</span>` : ""}${w.id === ws().id ? '<span class="check">✓</span>' : ""}</button>`;
-    }).join("") + `</div>` + macsGroup());
+    }).join("") + `</div>` + macsGroup() + awsGroup());
+  }
+
+  // ---------- AWS sign-in ----------
+  // The Mac runs `aws sso login` with a device code; this phone's browser approves it.
+  function awsGroup() {
+    if (!(S.aws || []).length) return "";
+    const waiting = S.aws.some((a) => a.status === "waiting");
+    return `<h3 style="margin-top:18px">AWS</h3><div class="group"><button class="opt" data-aws><div class="body"><div>Sign in to AWS</div><div class="sub">${esc(S.aws.map((a) => a.name).join(", "))}</div></div>${waiting ? '<span class="badge amber">Waiting for you</span>' : ""}</button></div>`;
+  }
+  const awsLogged = new Set(); // sign-ins whose login page was opened: approving is next
+  function awsHTML() {
+    const row = (a) => {
+      const open = a.status === "starting" || a.status === "waiting";
+      const sub = a.status === "done" ? "Signed in on your Mac" : a.status === "failed" ? a.error : a.status === "starting" ? "Getting a code…"
+        : a.status === "waiting" ? "Asked by " + a.who : (a.profiles || []).join(", ");
+      return `<div class="aws-item"><div class="opt"><div class="body"><div>${esc(a.name)}</div><div class="sub${a.status === "failed" ? " aws-err" : ""}">${esc(sub)}</div></div>
+        ${open ? "" : a.status === "done" ? '<span class="check">✓</span>' : `<button class="btn small" data-awsgo="${esc(a.name)}">${a.status === "failed" ? "Try again" : "Sign in"}</button>`}</div>
+        ${a.status === "waiting" ? `<div class="aws-wait"><div class="aws-code">${esc(a.code)}</div><div class="aws-note">Approve only if the page shows this code.</div>
+          ${a.portal ? `<div class="aws-steps"><button class="btn${awsLogged.has(a.id) ? "" : " primary"}" data-awsopen="${esc(a.portal)}" data-awslogin="${esc(a.id)}">1. Log in to AWS</button><button class="btn${awsLogged.has(a.id) ? " primary" : ""}" data-awsopen="${esc(a.url)}">2. Approve code</button></div>
+          <div class="aws-note">Log in first, or Google's login loses the code. Then come back here for step 2.</div>
+          <div class="btns end"><button class="btn plain" data-awsstop="${esc(a.id)}">Cancel</button></div>`
+          : `<div class="btns end"><button class="btn plain" data-awsstop="${esc(a.id)}">Cancel</button><button class="btn primary" data-awsopen="${esc(a.url)}">Open in browser</button></div>`}</div>` : ""}</div>`;
+    };
+    return `<h3>Sign in to AWS</h3><div class="group" id="aws-list">${(S.aws || []).map(row).join("") || '<div class="empty">No SSO sessions in ~/.aws/config on your Mac.</div>'}</div>`;
+  }
+  function openAWS() { openSheet(awsHTML()); }
+  // The code arrives, and the approval lands, while the sheet is open.
+  function refreshAWS() {
+    const l = $("#aws-list"); if (!l || !$("#sheet").classList.contains("on")) return;
+    const html = `<div class="grab"></div>` + awsHTML();
+    if (l.dataset.was === html) return;
+    $("#sheet").innerHTML = html; $("#aws-list").dataset.was = html; bind($("#sheet"));
   }
 
   // ---------- Connected Macs ----------
@@ -747,6 +779,17 @@
     }));
     each(root, "[data-peek]", (b) => b.addEventListener("click", () => openPeek(b.dataset.peek)));
     each(root, "[data-ws]", (b) => b.addEventListener("click", () => { haptic("light"); ui.ws = b.dataset.ws; localStorage.setItem("pw.ws", ui.ws); closeSheet(); render(true); }));
+    each(root, "[data-aws]", (b) => b.addEventListener("click", () => { haptic("light"); openAWS(); }));
+    each(root, "[data-awsgo]", (b) => b.addEventListener("click", async () => {
+      haptic("light"); b.disabled = true;
+      try { await guard(API.awsSignIn(b.dataset.awsgo)); } catch (_) { b.disabled = false; }
+    }));
+    each(root, "[data-awsstop]", (b) => b.addEventListener("click", () => { haptic("warn"); b.disabled = true; guard(API.awsCancel(b.dataset.awsstop)).catch(() => { b.disabled = false; }); }));
+    // The phone's own browser: Google refuses to sign in inside Telegram's.
+    each(root, "[data-awsopen]", (b) => b.addEventListener("click", () => {
+      haptic("light"); if (inTelegram) tg.openLink(b.dataset.awsopen); else window.open(b.dataset.awsopen, "_blank", "noopener");
+      if (b.dataset.awslogin) { awsLogged.add(b.dataset.awslogin); refreshAWS(); }
+    }));
     each(root, "[data-addmac]", (b) => b.addEventListener("click", addMac));
     each(root, "[data-mode]", (b) => b.addEventListener("click", async () => { haptic("light"); try { await guard(API.setMode(ws().id, b.dataset.mode)); toast(b.dataset.mode === "harness" ? "The Mac shows Harness" : "The Mac shows the wall"); } catch (_) {} }));
     each(root, "[data-pick]", (b) => b.addEventListener("click", () => openPicker(b.dataset.pick)));
@@ -847,7 +890,7 @@
     if (started || !S.workspaces.length) return;
     started = true;
     if (start) { const cid = start.replace(/^chat_/, ""); if (S.chats.some((c) => c.id === cid)) openChat(cid); }
-    if (Q.get("sheet") === "new") openNewChat(Q.get("agent")); else if (Q.get("sheet") === "ws") openWorkspaces();
+    if (Q.get("sheet") === "new") openNewChat(Q.get("agent")); else if (Q.get("sheet") === "ws") openWorkspaces(); else if (Q.get("sheet") === "aws") openAWS();
     // An "Open <file>" button on a Telegram message: ?sent=p-…&file=N.
     if (Q.get("sent")) API.sent(Q.get("sent")).then((p) => {
       const f = p.files[Number(Q.get("file") || 0)]; if (f) openSent(p.sent, f.i, f.kind, f.name);
@@ -883,6 +926,7 @@
       lastStates[c.id] = c.state;
     }
     if (!started) { render(false); boot(); return; }
+    refreshAWS();
     if ($("#sheet").classList.contains("on")) return; // don't yank a sheet you're using
     if (swiping) return; // or a row under your finger
     keepDraft(() => render(false));

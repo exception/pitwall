@@ -18,6 +18,10 @@
       { id: "m2", name: "Mac mini", online: true, via: "lan", spaces: [{ name: "billing-api", color: 3, agents: 2, working: 1, needs: 1 }, { name: "infra", color: 5, agents: 0, working: 0, needs: 0 }] },
       { id: "m3", name: "MacBook Air", online: false, via: "", spaces: [] },
     ],
+    aws: [
+      { name: "acme", profiles: ["acme-production", "acme-staging", "acme-tooling"], status: "idle" },
+      { name: "sandbox", profiles: ["sandbox-staging", "sandbox-production"], status: "waiting", id: "aws-demo", who: "Builder · Pitwall · Deploy staging", portal: "https://example.com/start", code: "WDKP-QRTN", url: "https://example.com/#/device?user_code=WDKP-QRTN" },
+    ],
     workspaces: [
       { id: "b1", name: "Pitwall", color: 0, mode: "harness", folder: "~/personal/pitwall" },
       { id: "b2", name: "Motordil", color: 1, mode: "code", folder: "~/work/motordil" },
@@ -177,6 +181,11 @@
       done.forEach((c) => { c.archived = Date.now(); delete c.hint; delete c.hintShort; }); emit(); return { archived: done.length };
     },
     setMode: async (ws, mode) => { db.workspaces.find((x) => x.id === ws).mode = mode; emit(); },
+    awsSignIn: async (name) => {
+      const a = db.aws.find((x) => x.name === name); a.status = "starting"; a.who = "you, from the Mini App"; delete a.error; emit();
+      setTimeout(() => { Object.assign(a, { id: "aws-" + name, status: "waiting", code: "BCDF-GHJK", url: "https://example.com/#/device?user_code=BCDF-GHJK" }); emit(); }, 900);
+    },
+    awsCancel: async (id) => { const a = db.aws.find((x) => x.id === id); a.status = "failed"; a.error = "Canceled"; delete a.code; delete a.url; emit(); },
     pairMac: async (offer) => {
       if (!/^pitwall:\/\/pair\?/.test(offer)) throw new Error("That isn't a Pitwall pairing code.");
       const n = (new URLSearchParams(offer.split("?")[1]).get("n")) || "Mac";

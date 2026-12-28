@@ -1336,6 +1336,32 @@ final class ControlServer {
                 return ok(.string("Sending to the user's phone on Telegram\(files) (\(p.id)). It shows highlighted in Pitwall too; don't repeat it in your reply."))
             }
 
+        case "sso.list":
+            return ok(.array(AWSSignIn.shared.targets.map { t in
+                .object(["name": .string(t.name), "profiles": .array(t.profiles.map { .string($0) })])
+            }))
+        case "sso.start":
+            // An agent (aws_sign_in, wake=1) or the CLI: the link goes to the user's phone.
+            var who = "Pitwall's command line"
+            if let chat { who = "\(chat.agent?.name ?? "Harness agent") · \(chat.board.name) · \(chat.chat.displayTitle)" }
+            else if let f = from, let (b, t) = store.findTile(f) { who = "\(t.displayName) · \(b.name)" }
+            let phone = Prefs.shared.agentPhone && !AwayRelay.shared.readyChannels.isEmpty
+            if args["wake"] == "1", !phone {
+                return fail("Pitwall can't reach the user's phone (Telegram isn't set up, or messages from agents are off in Settings › Away). Ask them to run aws sso login.")
+            }
+            switch AWSSignIn.shared.start(args["name"], who: who, sender: from ?? "", wake: args["wake"] == "1" ? from : nil, posts: phone) {
+            case .failure(let e): return fail(e.message)
+            case .success(let a): return ok(.object(["id": .string(a.id), "name": .string(a.target.name), "phone": .bool(phone)]))
+            }
+        case "sso.status":
+            guard let a = args["id"].flatMap(AWSSignIn.shared.find) else { return fail("That sign-in was replaced by a newer one") }
+            return ok(.object(["status": .string(a.status.rawValue), "code": .string(a.code ?? ""),
+                               "url": .string(a.url?.absoluteString ?? ""), "portal": .string(a.target.portal?.absoluteString ?? ""), "error": .string(a.error ?? "")]))
+        case "sso.cancel":
+            guard let id = args["id"] else { return fail("sign-in id required") }
+            AWSSignIn.shared.cancel(id)
+            return ok()
+
         case "link.send":
             if let remote {
                 guard let to = req.tileID else { return fail("tile_id required") }

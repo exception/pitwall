@@ -80,7 +80,7 @@ enum MiniAppAPI {
             asks.append(o)
         }
         return ["workspaces": workspaces, "agents": agents, "chats": chats, "asks": asks, "tiles": tiles,
-                "engines": engines, "current": store.currentBoardID ?? "", "macs": macs()]
+                "engines": engines, "current": store.currentBoardID ?? "", "macs": macs(), "aws": aws()]
     }
 
     /// Connected Macs: this one first, then the others with their workspaces.
@@ -94,6 +94,24 @@ enum MiniAppAPI {
                         "spaces": x.spaces.map { ["name": $0.name, "color": $0.color, "agents": $0.agents, "working": $0.working, "needs": $0.needs] }])
         }
         return out
+    }
+
+    /// AWS SSO sessions on this Mac, with the sign-in that's open or just ended.
+    private static func aws() -> [[String: Any]] {
+        let s = AWSSignIn.shared
+        return s.targets.map { t in
+            var o: [String: Any] = ["name": t.name, "profiles": t.profiles, "status": "idle"]
+            if let a = s.attempts[t.name] {
+                o["id"] = a.id
+                o["status"] = a.status.rawValue
+                o["who"] = a.who
+                if let c = a.code { o["code"] = c }
+                if let u = a.url { o["url"] = u.absoluteString }
+                if let p = a.target.portal { o["portal"] = p.absoluteString }
+                if let e = a.error { o["error"] = e }
+            }
+            return o
+        }
     }
 
     private static func engineInfo(_ e: ChatEngine) -> [String: Any] {
@@ -209,6 +227,14 @@ enum MiniAppAPI {
             return s
         }
         switch op {
+        case "awssignin":
+            switch AWSSignIn.shared.start(try str("name"), who: "you, from the Mini App", posts: false) {
+            case .failure(let e): throw Failure(message: e.message)
+            case .success(let a): return ["id": a.id]
+            }
+        case "awscancel":
+            AWSSignIn.shared.cancel(try str("id"))
+            return ["ok": true]
         case "macpair":
             // A pairing QR scanned with Telegram's scanner.
             if let e = Mesh.shared.pair(uri: try str("offer")) { throw Failure(message: e) }
