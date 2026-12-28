@@ -236,7 +236,7 @@ struct ReviewPanel: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay {
-                if !session.loaded { ChatLoadingView(engine: session.engine.kind, progress: session.replayProgress) }
+                if !session.loaded { ChatLoadingView() }
             }
             .transcriptLinks(session)
             .onChange(of: session.loaded, initial: true) { _, _ in reader.scrollTo("end") }

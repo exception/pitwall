@@ -62,7 +62,7 @@ A delegated chat follows its parent’s current permissions, including Auto acro
 
 In Harness, open the model picker to continue with another provider. Pitwall creates a linked chat in the same folder and includes a bounded excerpt of the previous conversation with the first message. The chat menu also offers a read-only second opinion. To compare implementations, type a draft and choose **Try both providers**. Each provider gets its own worktree starting from the configured base or HEAD. Uncommitted files stay in the original checkout.
 
-Press ⌘N in Harness to write the first message, choose an agent, model, reasoning level and permissions, or attach files. Each workspace keeps its own unsent draft. Pitwall creates the chat and optional Git worktree when you send. Long conversations show progress while Pitwall restores their history.
+Press ⌘N in Harness to write the first message, choose an agent, model, reasoning level and permissions, or attach files. Each workspace keeps its own unsent draft. Pitwall creates the chat and optional Git worktree when you send. Long conversations open at the latest turns. Scroll up to read earlier messages.
 
 Click a draft image or the speech bubble on a sent image. Click a detail or drag around a region, type a comment, then press Return. Click a numbered pin to edit or delete its comment, or drag the pin to move it. **Attach feedback** puts a copy in the composer. When you send it, the agent gets the numbered image, your comments and their pixel coordinates. Reopen the copy to revise your comments. **Draw** also has a pen, highlighter, shapes, arrows and labels. The original image and previous messages stay intact.
 

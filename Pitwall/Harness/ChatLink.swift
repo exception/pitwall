@@ -51,9 +51,13 @@ final class ChatLink {
     private let flag = Flag()
 
     /// Connects and starts reading; events arrive on the main queue.
-    init?(id: String, fromLine: Int, spawn: Start?, onEvent: @escaping (Event) -> Void) {
+    convenience init?(id: String, fromLine: Int, spawn: Start?, onEvent: @escaping (Event) -> Void) {
         Sessions.ensureDaemon()
         guard let fd = try? UnixSocket.connect(PitwallPaths.daemonSocket.path) else { return nil }
+        self.init(fd: fd, id: id, fromLine: fromLine, spawn: spawn, onEvent: onEvent)
+    }
+
+    init(fd: Int32, id: String, fromLine: Int, spawn: Start?, onEvent: @escaping (Event) -> Void) {
         self.fd = fd
         var req = DaemonRequest(op: .chat, id: id)
         req.fromLine = fromLine
@@ -70,7 +74,6 @@ final class ChatLink {
             var acked = false
             var caughtUp = false
             var remaining: Int?
-            var ackedAt = Date()
             var batch: [Event] = []
             var scanned = 0
             func flush() {
@@ -98,11 +101,16 @@ final class ChatLink {
                             batch.append(.failed(res?.error ?? "Bad reply from the session daemon."))
                             break reading
                         }
+                        // A quiet socket is not a replay boundary. The previous
+                        // daemon can spend seconds seeking to the requested line.
+                        remaining = res.replayLines ?? ChatLog.remainingLines(ChatLog.url(id), fromLine: fromLine)
+                        if remaining == nil && res.session?.alive == true {
+                            batch.append(.failed("Couldn't read the conversation log. Reopen the chat to try again."))
+                            break reading
+                        }
                         acked = true
-                        remaining = res.replayLines
                         batch.append(.attached(alive: res.session?.alive ?? false, created: res.created ?? false,
                                                pid: res.session?.pid ?? 0, replayLines: remaining))
-                        ackedAt = Date()
                         if remaining == 0 { finishReplay() }
                         flush()
                         continue
@@ -117,12 +125,6 @@ final class ChatLink {
                 }
                 if start > 0 { buf = Data(buf[start...]) }
                 scanned = buf.count
-                // An older daemon can still be running after an app update.
-                if acked && !caughtUp && remaining == nil {
-                    var p = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-                    if poll(&p, 1, 40) > 0 && Date().timeIntervalSince(ackedAt) < 3 { continue }
-                    finishReplay()
-                }
                 flush()
             }
             // Serialize final close with queued sends and shutdown. Once the OS
@@ -133,6 +135,8 @@ final class ChatLink {
             }
             if !acked && batch.isEmpty { batch.append(.failed("The session daemon disconnected.")) }
             if acked && !caughtUp {
+                // A stopped engine closes the socket at the end of its history.
+                // EOF is an exact fallback if its log couldn't be mapped.
                 if remaining == nil { finishReplay() }
                 else { batch.append(.failed("The connection closed before the full conversation loaded.")) }
             }

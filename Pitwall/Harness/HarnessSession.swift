@@ -230,7 +230,7 @@ final class HarnessSession: ObservableObject, Identifiable {
     private(set) var items: [ChatItem] {
         get { stored }
         _modify {
-            if loaded || link == nil { objectWillChange.send() }
+            publishLiveChange()
             yield &stored
         }
     }
@@ -259,14 +259,19 @@ final class HarnessSession: ObservableObject, Identifiable {
     @Published var queued: [String] = []
     /// Files picked for the next message, kept while you look at another chat.
     var pendingFiles: [URL] = []
-    @Published var state: AgentState = .idle
-    @Published var running = false
+    // Engines need their intermediate state to interpret subsequent events,
+    // but views should only see the result of opening a saved conversation.
+    private func publishLiveChange() {
+        if !replaying && !isHistory { objectWillChange.send() }
+    }
+    var state: AgentState = .idle { willSet { publishLiveChange() } }
+    var running = false { willSet { publishLiveChange() } }
     @Published var costUSD: Double?
     @Published var contextPct: Int?
-    @Published var model: String?
-    @Published var lastError: String?
+    var model: String? { willSet { publishLiveChange() } }
+    var lastError: String? { willSet { publishLiveChange() } }
     /// When the current turn began, and output tokens so far in it.
-    @Published var turnStartedAt: Date?
+    var turnStartedAt: Date? { willSet { publishLiveChange() } }
     private(set) var turnEffort: String?
     var turnTokens: Int {
         get { live.tokens }
@@ -279,9 +284,6 @@ final class HarnessSession: ObservableObject, Identifiable {
     private var link: ChatLink?
     /// Log lines read so far, counting any skipped at the start.
     private(set) var lines = 0
-    private var replayFrom = 0
-    private var replayTotal = 0
-    @Published private(set) var replayProgress: Double?
     private(set) var pid: Int32 = 0
     private(set) var quotaTime = Date.distantPast
     var quota: [QuotaWindow] = [] { didSet { quotaTime = Date() } }
@@ -344,6 +346,38 @@ final class HarnessSession: ObservableObject, Identifiable {
         Store.shared.update(boardID) { b in
             guard let i = b.harness?.sessions.firstIndex(where: { $0.id == self.id }) else { return }
             change(&b.harness!.sessions[i])
+        }
+    }
+
+    /// Leave the saved header and sidebar preview in place during replay.
+    /// Keep only the last value for each field, even if it matches the saved one.
+    private struct Summary {
+        var contextPct: Int?
+        var costUSD: Double?
+        var tokensUsed: Int?
+        var preview: String?
+    }
+    private var pendingSummary = Summary()
+
+    func updateSummary(contextPct: Int? = nil, costUSD: Double? = nil, tokensUsed: Int? = nil, preview: String? = nil) {
+        guard !isHistory else { return }
+        if let contextPct { pendingSummary.contextPct = contextPct }
+        if let costUSD { pendingSummary.costUSD = costUSD }
+        if let tokensUsed { pendingSummary.tokensUsed = tokensUsed }
+        if let preview { pendingSummary.preview = String(preview.prefix(140)) }
+        if !replaying { publishSummary() }
+    }
+
+    private func publishSummary() {
+        let summary = pendingSummary
+        pendingSummary = Summary()
+        if let pct = summary.contextPct, pct != contextPct { contextPct = pct }
+        if let cost = summary.costUSD, cost != costUSD { costUSD = cost }
+        updateRecord { r in
+            if let pct = summary.contextPct { r.contextPct = pct }
+            if let cost = summary.costUSD { r.costUSD = cost }
+            if let tokens = summary.tokensUsed { r.tokensUsed = tokens }
+            if let preview = summary.preview { r.preview = preview }
         }
     }
 
@@ -564,6 +598,8 @@ final class HarnessSession: ObservableObject, Identifiable {
     }
 
     private func connectionFailed(_ message: String) {
+        pendingSummary = Summary()
+        replayChangedState = false
         loaded = true
         finishReplay()
         connecting = false
@@ -580,13 +616,8 @@ final class HarnessSession: ObservableObject, Identifiable {
 
     func handle(_ e: ChatLink.Event) {
         switch e {
-        case .attached(let alive, let created, let pid, let count):
+        case .attached(let alive, let created, let pid, _):
             replaying = true
-            if !loaded, let count, count > 0 {
-                replayFrom = lines
-                replayTotal = count
-                replayProgress = 0
-            }
             self.pid = pid
             connecting = false
             running = alive
@@ -597,21 +628,17 @@ final class HarnessSession: ObservableObject, Identifiable {
         case .caughtUp:
             workflow.live = true
             if !loaded && state == .waiting { notifyIfWaiting() }
+            publishSummary()
             if replayChangedState {
                 replayChangedState = false
-                persistState(state, review: false)
+                persistState(state, review: false, restoring: true)
             }
-            loaded = true
             finishReplay()
-            replayProgress = nil
+            loaded = true
+            HarnessSessions.shared.objectWillChange.send()
             deliverReports()
         case .line(let tag, let json):
-            if tag != "e" {
-                lines += 1
-                if !loaded, replayTotal > 0, lines.isMultiple(of: max(16, replayTotal / 100)) {
-                    replayProgress = min(1, Double(lines - replayFrom) / Double(replayTotal))
-                }
-            }
+            if tag != "e" { lines += 1 }
             // The history replayed on opening is already there: it doesn't animate in.
             let before = items.count
             defer { if !loaded { for it in items.dropFirst(before) { arrived.insert(it.id) } } }
@@ -939,6 +966,7 @@ final class HarnessSession: ObservableObject, Identifiable {
     private var recentCalls: [ConnectorUse] = []
 
     private func track(_ item: ChatItem) {
+        guard !isHistory else { return }
         if case .user = item.kind, item.parent == nil, state != .working { clearConnectors() }
         guard case .tool(let tool) = item.kind else { return }
         if tool.status == .running {
@@ -953,6 +981,10 @@ final class HarnessSession: ObservableObject, Identifiable {
                 refreshConnectors()
                 return
             }
+            if replaying {
+                recentCalls.removeAll { $0 == use }
+                return
+            }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak self] in
                 guard let self, !self.activeCalls.values.contains(where: { $0.id == use.id }) else { return }
                 self.recentCalls.removeAll { $0 == use }
@@ -962,7 +994,7 @@ final class HarnessSession: ObservableObject, Identifiable {
     }
 
     private func refreshConnectors() {
-        guard connectors != recentCalls else { return }
+        guard !replaying, connectors != recentCalls else { return }
         connectors = recentCalls
         HarnessSessions.shared.objectWillChange.send()
     }
@@ -1054,6 +1086,7 @@ final class HarnessSession: ObservableObject, Identifiable {
     private func finishReplay() {
         guard replaying else { return }
         replaying = false
+        refreshConnectors()
         refreshSidebarSubagents()
     }
 
@@ -1068,7 +1101,7 @@ final class HarnessSession: ObservableObject, Identifiable {
         default:
             return
         }
-        if !replaying { refreshSidebarSubagents() }
+        if !replaying && !isHistory { refreshSidebarSubagents() }
     }
 
     private func refreshSidebarSubagents() {
@@ -1202,11 +1235,11 @@ final class HarnessSession: ObservableObject, Identifiable {
         guard s != state else { return }
         if workflow.live && s == .error { WorkflowInsights.shared.record(.errors) }
         if s != .working && s != .waiting { workflow.endRequests() }
-        HarnessSessions.shared.objectWillChange.send()
-        if loaded && s == .done && (state == .working || state == .waiting) {
+        if !replaying && !isHistory { HarnessSessions.shared.objectWillChange.send() }
+        if !replaying && loaded && s == .done && (state == .working || state == .waiting) {
             NotificationCenter.default.post(name: HarnessSession.finished, object: self)
         }
-        if loaded && s == .waiting { notifyIfWaiting() }
+        if !replaying && loaded && s == .waiting { notifyIfWaiting() }
         state = s
         if s != .working && s != .waiting {
             clearConnectors()
@@ -1216,21 +1249,23 @@ final class HarnessSession: ObservableObject, Identifiable {
         }
         // Publishing intermediate states would take finished chats through
         // Working and Needs you for old provider requests as history loads.
-        if !loaded && link != nil {
+        if isHistory { return }
+        if replaying {
             replayChangedState = true
             return
         }
         persistState(s, review: workflow.live && s == .done && (delegated || currentTurnEditedFiles))
     }
 
-    private func persistState(_ s: AgentState, review: Bool) {
+    private func persistState(_ s: AgentState, review: Bool, restoring: Bool = false) {
         let needs = s == .waiting
         updateRecord { r in
+            if restoring && r.state == s && (r.needsYou == true) == needs { return }
             r.state = s
             if s == .waiting || s == .error { r.snoozedUntil = nil }
             if review { r.reviewPending = true }
             r.needsYou = needs
-            r.lastActiveAt = Date()
+            if !restoring { r.lastActiveAt = Date() }
         }
     }
 }

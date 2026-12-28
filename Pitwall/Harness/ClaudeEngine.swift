@@ -348,8 +348,7 @@ final class ClaudeEngine: ChatEngine {
             // A local model costs nothing; Claude Code's estimate for it is a guess.
             if s.agent?.local == nil, let cost = o["total_cost_usd"] as? Double {
                 s.workflow.cost(cost)
-                s.costUSD = cost
-                s.updateRecord { $0.costUSD = cost }
+                s.updateSummary(costUSD: cost)
             }
             if let mu = o["modelUsage"] as? [String: Any] {
                 for case let v as [String: Any] in mu.values { if let w = v["contextWindow"] as? Int { contextWindow = w } }
@@ -365,7 +364,7 @@ final class ClaudeEngine: ChatEngine {
             s.setState(interrupted ? .idle : failed ? .error : s.runningSubagents ? .working : .done)
             s.reportDelegatedTurn(o["result"] as? String ?? (failed ? "The turn stopped." : s.currentAnswer), failed: failed)
             if let text = o["result"] as? String, !text.isEmpty {
-                s.updateRecord { $0.preview = String(text.prefix(140)) }
+                s.updateSummary(preview: text)
             }
             flushQueue(s)
         default: break
@@ -435,10 +434,7 @@ final class ClaudeEngine: ChatEngine {
         guard let used = lastPromptTokens else { return }
         let window = contextWindow ?? 200_000
         let pct = min(100, Int((Double(used) / Double(window) * 100).rounded()))
-        if s.contextPct != pct {
-            s.contextPct = pct
-            s.updateRecord { $0.contextPct = pct }
-        }
+        s.updateSummary(contextPct: pct)
     }
 
     // MARK: Writing

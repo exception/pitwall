@@ -29,6 +29,22 @@ struct ChatLog {
         PitwallPaths.support.appendingPathComponent("chats/\(id).log")
     }
 
+    /// Older daemons acknowledge a connection *before* reading the log and
+    /// don't say how much is coming. They write each durable line before
+    /// broadcasting it. Take a snapshot after the ack, on the reader thread.
+    static func remainingLines(_ url: URL, fromLine: Int) -> Int? {
+        guard let data = try? Data(contentsOf: url, options: .alwaysMapped) else { return nil }
+        return data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return 0 }
+            var at = 0, count = 0
+            while at < raw.count, let nl = memchr(base + at, 0x0A, raw.count - at) {
+                at = base.distance(to: UnsafeRawPointer(nl)) + 1
+                count += 1
+            }
+            return max(0, count - fromLine)
+        }
+    }
+
     /// Smaller logs open quickly enough whole.
     static let smallSize = 512 << 10
 

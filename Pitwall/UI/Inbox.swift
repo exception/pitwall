@@ -65,8 +65,8 @@ struct InboxView: View {
             let title = agent.map { "\($0)  \(r.displayTitle)" } ?? r.displayTitle
             let target = Target.chat(board: b.id, session: r.id)
             let live = HarnessSessions.shared.existing(r.id)
-            let asks = live?.items.compactMap { i -> PermissionAsk? in if case .ask(let a) = i.kind, a.answer == nil { return a }; return nil } ?? []
-            if !asks.isEmpty, let live {
+            let asks = live.flatMap { $0.loaded ? $0.openAsks : nil } ?? []
+            if let live, !asks.isEmpty {
                 for a in asks {
                     out.append(Item(id: "c-" + r.id + "-" + a.requestID, kind: .chatAsk(live, a), title: title, since: r.lastActiveAt,
                                     message: nil, board: b, target: target))

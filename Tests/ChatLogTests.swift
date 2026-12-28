@@ -34,6 +34,104 @@ final class ChatLogTests: XCTestCase {
         return s
     }
 
+    /// A pre-0.3 daemon sends its ack before it has even read the log.
+    /// A pause here used to turn every subsequent record into a live message.
+    @MainActor func testSlowLegacyReplayStopsExactlyAtTheSavedCursor() async throws {
+        let id = "h-" + UUID().uuidString
+        let file = ChatLog.url(id)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Data("i\t{}\no\t{}\nm\t{}\n".utf8).write(to: file)
+        var pair: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { return XCTFail("socketpair") }
+        let peer = pair[1]
+        defer { close(peer) }
+        var seen: [String] = []
+        let attached = expectation(description: "old daemon acknowledged")
+        let received = expectation(description: "live event arrived")
+        let link = ChatLink(fd: pair[0], id: id, fromLine: 1, spawn: nil) { event in
+            switch event {
+            case .attached(_, _, _, let count):
+                XCTAssertEqual(count, 2)
+                attached.fulfill()
+            case .line(let tag, _):
+                seen.append(String(tag))
+                if tag == "i" { received.fulfill() }
+            case .caughtUp: seen.append("ready")
+            case .failed(let error): XCTFail(error)
+            case .closed: break
+            }
+        }
+        defer { link.close() }
+        XCTAssertTrue(UnixSocket.writeAll(peer, Wire.line(DaemonResponse(ok: true))))
+        await fulfillment(of: [attached], timeout: 3)
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertTrue(seen.isEmpty)
+        XCTAssertTrue(UnixSocket.writeAll(peer, Data("o\t{}\ne\t{}\nm\t{}\ni\t{}\n".utf8)))
+        await fulfillment(of: [received], timeout: 3)
+        XCTAssertEqual(seen, ["o", "e", "m", "ready", "i"])
+    }
+
+    @MainActor func testOpeningKeepsSavedUsageAndPreviewUntilCaughtUp() {
+        let board = Store.shared.addBoard(name: "Restore", root: nil, switchTo: false)
+        defer { Store.shared.removeBoard(board.id) }
+        let r = HarnessSessionRecord(agentID: "a", state: .done, costUSD: 4, contextPct: 40, preview: "Saved")
+        Store.shared.update(board.id) { $0.harness = HarnessData(sessions: [r]) }
+        let s = HarnessSession(record: r, boardID: board.id, engine: ClaudeEngine())
+        s.handle(.attached(alive: true, created: false, pid: 1, replayLines: 4))
+        var changes = 0
+        let observation = s.objectWillChange.sink { changes += 1 }
+        defer { observation.cancel() }
+        func turn(_ tokens: Int, _ cost: Double, _ text: String) {
+            s.handle(.line(tag: "o", json: ["type": "assistant", "message": [
+                "content": [["type": "text", "text": text]], "usage": ["input_tokens": tokens]
+            ]]))
+            s.handle(.line(tag: "o", json: ["type": "result", "result": text, "total_cost_usd": cost]))
+        }
+        turn(20000, 1, "Earlier")
+        XCTAssertFalse(s.loaded)
+        XCTAssertEqual(s.record, r)
+        XCTAssertEqual(s.contextPct, 40)
+        XCTAssertEqual(s.costUSD, 4)
+        turn(80000, 5, "Latest")
+        XCTAssertEqual(changes, 0)
+        XCTAssertEqual(s.record, r)
+        s.handle(.caughtUp)
+        XCTAssertTrue(s.loaded)
+        XCTAssertEqual(s.contextPct, 40, "final usage can equal the saved value")
+        XCTAssertEqual(s.costUSD, 5)
+        XCTAssertEqual(s.record?.preview, "Latest")
+        XCTAssertEqual(s.record?.lastActiveAt, r.lastActiveAt)
+        turn(100000, 6, "Live")
+        XCTAssertEqual(s.contextPct, 50)
+        XCTAssertEqual(s.record?.preview, "Live")
+    }
+
+    func testCodexUsageAndConnectorsAppearOnlyInTheirCurrentState() {
+        let s = session(.codex)
+        func usage(_ percent: Int) {
+            s.handle(.line(tag: "o", json: ["method": "thread/tokenUsage/updated", "params": [
+                "tokenUsage": ["modelContextWindow": 100, "last": ["inputTokens": percent]]
+            ]]))
+        }
+        s.handle(.attached(alive: true, created: false, pid: 1, replayLines: 2))
+        s.setState(.working)
+        usage(5)
+        let first = ToolCall(name: "mcp__linear__list_issues", summary: "Issues")
+        s.append(ChatItem(id: "old", kind: .tool(first)))
+        XCTAssertTrue(s.connectors.isEmpty)
+        s.update("old") { item in var done = first; done.status = .done; item.kind = .tool(done) }
+        s.append(ChatItem(id: "active", kind: .tool(ToolCall(name: "mcp__github__search", summary: "Search"))))
+        usage(65)
+        XCTAssertNil(s.contextPct)
+        XCTAssertTrue(s.connectors.isEmpty)
+        s.handle(.caughtUp)
+        XCTAssertEqual(s.contextPct, 65)
+        XCTAssertEqual(s.connectors.map(\.itemID), ["active"])
+        usage(70)
+        XCTAssertEqual(s.contextPct, 70)
+    }
+
     private func full(_ log: ChatLog, _ kind: EngineKind) -> HarnessSession {
         let s = session(kind)
         log.events(from: .start, to: end(log)).forEach(s.handle)

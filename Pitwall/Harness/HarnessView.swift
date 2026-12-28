@@ -1316,7 +1316,7 @@ struct ChatPane: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .overlay {
-                    if !session.loaded { ChatLoadingView(engine: session.engine.kind, progress: session.replayProgress) }
+                    if !session.loaded { ChatLoadingView() }
                 }
                 .onChange(of: session.loaded) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
                 .modifier(StickToBottom(stuck: $atBottom) { proxy.scrollTo("bottom", anchor: .bottom) })
@@ -1632,10 +1632,11 @@ struct ChatPane: View {
         let model = session.chosenModel
         let effort = session.chosenEffort
         let perm = session.chosenPermissionMode ?? e.permissionModes.first?.id ?? "default"
-        let current = e.models.first { $0.id == (model ?? session.model) }
-            ?? (model == nil && session.model == nil ? e.models.first { $0.isDefault } : nil)
+        let resolved = session.loaded ? session.model : r?.model
+        let current = e.models.first { $0.id == (model ?? resolved) }
+            ?? (model == nil && resolved == nil ? e.models.first { $0.isDefault } : nil)
         // The alias the user picked, with the version it runs ("Haiku 5.5").
-        let running = Self.prettyModel(session.model)
+        let running = Self.prettyModel(resolved)
         let displayName = current.flatMap { c in running.flatMap { $0.lowercased().hasPrefix(c.label.lowercased()) ? $0 : nil } ?? c.label }
             ?? Self.prettyModel(model) ?? running ?? "Default model"
         let modelLabel = displayName.replacingOccurrences(of: "(?<=\\d)-(?=[A-Z])", with: " ", options: .regularExpression)
@@ -1643,7 +1644,7 @@ struct ChatPane: View {
         let effortID = effort ?? current?.defaultEffort
         let selectedEffort = efforts.first { $0.id == effortID }
             ?? (effortID == "persistent" ? EngineOption(id: "persistent", label: "Persistent") : nil)
-        let busy = session.state == .working || session.state == .waiting
+        let busy = session.loaded && (session.state == .working || session.state == .waiting)
         if let local = a?.local {
             // Loadout comes from the agent's local model; edit it in the agent panel.
             return AnyView(HStack(spacing: 5) {
@@ -1659,7 +1660,7 @@ struct ChatPane: View {
                 ModelPickerLabel(engine: e.kind, name: modelLabel, effort: selectedEffort)
             } content: { close in
                 VStack(spacing: 0) {
-                    ModelPicker(engine: e, model: model, effort: effort, resolved: session.model, busy: busy,
+                    ModelPicker(engine: e, model: model, effort: effort, resolved: resolved, busy: busy,
                                 setModel: { session.setModel($0) }, setEffort: { session.setEffort($0) },
                                 speed: session.chosenSpeed, setSpeed: { session.setSpeed($0) }, close: close)
                     Divider()

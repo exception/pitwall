@@ -209,7 +209,7 @@ final class CodexEngine: ChatEngine {
             let failed = status == "failed" || status == "interrupted"
             let answer = failed ? (t["error"] as? [String: Any])?["message"] as? String : s.currentAnswer
             s.reportDelegatedTurn(answer, failed: failed)
-            if let answer { s.updateRecord { $0.preview = String(answer.prefix(140)) } }
+            if let answer { s.updateSummary(preview: answer) }
             flushQueue(s)
         case "item/started":
             itemStarted(params["item"] as? [String: Any] ?? [:], s)
@@ -227,14 +227,12 @@ final class CodexEngine: ChatEngine {
                 totalOutput = out
                 s.turnTokens = max(0, out - outputAtTurnStart)
                 // Use the reported total for the cap and per-task usage.
-                if let all = total["totalTokens"] as? Int, s.record?.tokensUsed != all {
-                    s.updateRecord { $0.tokensUsed = all }
-                }
+                if let all = total["totalTokens"] as? Int { s.updateSummary(tokensUsed: all) }
             }
             if let last = u["last"] as? [String: Any], let window = u["modelContextWindow"] as? Int, window > 0 {
                 let used = last["inputTokens"] as? Int ?? 0
                 let pct = min(100, Int((Double(used) / Double(window) * 100).rounded()))
-                if s.contextPct != pct { s.contextPct = pct; s.updateRecord { $0.contextPct = pct } }
+                s.updateSummary(contextPct: pct)
             }
         case "serverRequest/resolved":
             // Answered here, or by the server giving up on it.
