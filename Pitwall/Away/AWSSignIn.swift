@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 
 /// AWS SSO from the phone. `aws sso login` normally finishes on a localhost
 /// page, so it needs this Mac's browser. With a device code any browser can
@@ -39,6 +39,12 @@ final class AWSSignIn: ObservableObject {
         var fromPhone = false
         /// Post the link to the paired chat (the Mini App shows it itself).
         var posts = false
+        /// Asked in a chat, which shows its own card: post only once you're
+        /// away or haven't answered for a while.
+        var postsLater = false
+        /// Open the page in this Mac's browser as soon as there's a code.
+        var opensHere = false
+        var startedAt = Date()
         var refs: [MessageRef] = []
         var isOpen: Bool { status == .starting || status == .waiting }
     }
@@ -124,6 +130,21 @@ final class AWSSignIn: ObservableObject {
         return .failure(PhoneError(message: "No SSO session or profile named \(n) in ~/.aws/config. There is: \(names)"))
     }
 
+    /// What a reply asks you to sign in to: `aws sso login …` on a line of its
+    /// own or as inline code, not a mention of it in a sentence. Without a name
+    /// it could be any session.
+    static func suggested(in text: String, targets: [Target]) -> [Target] {
+        let pattern = #"(?m)(?:^[ \t>*$!`-]*|`[$! ]*)(?:export )?(?:AWS_PROFILE=(\S+)(?: &&|;)? +)?aws sso login((?: +--?[^\s`]+(?:[ =][^\s`-][^\s`]*)?)*)[ \t]*(?:`|$)"#
+        guard let re = try? NSRegularExpression(pattern: pattern),
+              let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return [] }
+        func group(_ i: Int) -> String? { Range(m.range(at: i), in: text).map { String(text[$0]) } }
+        let words = (group(2) ?? "").split(whereSeparator: { $0 == " " || $0 == "=" }).map(String.init)
+        let named = words.firstIndex { $0 == "--sso-session" || $0 == "--profile" }.flatMap { words.indices.contains($0 + 1) ? words[$0 + 1] : nil }
+        guard let name = named ?? group(1) else { return targets }
+        guard case .success(let t) = resolve(name.trimmingCharacters(in: CharacterSet(charactersIn: "\"'")), in: targets) else { return [] }
+        return [t]
+    }
+
     // MARK: The CLI's output
 
     /// The link with the code filled in, once its whole line has arrived.
@@ -150,7 +171,7 @@ final class AWSSignIn: ObservableObject {
     /// Starts a sign-in, or joins the one already open for that session.
     /// `sender` is the asking chat or tile ("" for the user), for the hourly limit.
     func start(_ name: String?, who: String, sender: String = "", wake: String? = nil,
-               posts: Bool, fromPhone: Bool = false) -> Result<Attempt, PhoneError> {
+               posts: Bool, postsLater: Bool = false, fromPhone: Bool = false, opensHere: Bool = false) -> Result<Attempt, PhoneError> {
         let target: Target
         switch Self.resolve(name, in: targets) {
         case .failure(let e): return .failure(e)
@@ -161,7 +182,10 @@ final class AWSSignIn: ObservableObject {
             a.fromPhone = a.fromPhone || fromPhone
             let post = posts && (fromPhone || !a.posts)
             a.posts = a.posts || posts
+            // Answering here, so the phone needn't hear about it.
+            if opensHere { a.postsLater = false; a.opensHere = a.status == .starting }
             attempts[target.name] = a
+            if opensHere, let u = a.url { Self.open(u) }
             if post, a.status == .waiting { self.post(a) }
             return .success(a)
         }
@@ -177,7 +201,9 @@ final class AWSSignIn: ObservableObject {
         var a = Attempt(target: target, who: who)
         if let wake { a.wake.insert(wake) }
         a.posts = posts
+        a.postsLater = postsLater
         a.fromPhone = fromPhone
+        a.opensHere = opensHere
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: bin)
@@ -233,7 +259,34 @@ final class AWSSignIn: ObservableObject {
         a.url = url
         a.code = code
         attempts[a.target.name] = a
-        if a.posts { post(a) }
+        if a.opensHere { Self.open(url) }
+        if a.posts { post(a) } else if a.postsLater { postWhenAway(id) }
+    }
+
+    private func postWhenAway(_ id: String) {
+        guard var a = find(id), a.status == .waiting, a.postsLater else { return }
+        let relay = AwayRelay.shared
+        if relay.away || Date().timeIntervalSince(a.startedAt) >= Prefs.shared.awayUnansweredMinutes * 60 {
+            a.postsLater = false
+            a.posts = true
+            attempts[a.target.name] = a
+            post(a)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.postWhenAway(id) }
+        }
+    }
+
+    /// The card's button: opens the page in this Mac's browser, and tells the
+    /// chat when it's done. Returns what went wrong, if anything.
+    func signInHere(_ name: String, chat: String) -> String? {
+        if case .failure(let e) = start(name, who: "you, from the Mac", wake: chat, posts: false, opensHere: true) { return e.message }
+        return nil
+    }
+
+    /// Test instances write the address down instead of opening a browser.
+    static func open(_ url: URL) {
+        guard isTestInstance else { NSWorkspace.shared.open(url); return }
+        try? url.absoluteString.write(to: PitwallPaths.runDir.appendingPathComponent("aws-opened"), atomically: true, encoding: .utf8)
     }
 
     private func finish(_ id: String, error: String?) {

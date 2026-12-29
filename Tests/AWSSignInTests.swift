@@ -64,6 +64,20 @@ final class AWSSignInTests: XCTestCase {
         XCTAssertNil(AWSSignIn.link(in: "http://x.test/?user_code=ABCD-EFGH\n"), "https only")
     }
 
+    func testSuggested() {
+        let t = AWSSignIn.targets(in: config)
+        let names = { (s: String) in AWSSignIn.suggested(in: s, targets: t).map(\.name) }
+        XCTAssertEqual(names("The login expired. Please run this:\n\n! aws sso login --sso-session work\n\nThen I'll go on."), ["work"])
+        XCTAssertEqual(names("```sh\naws sso login --profile work-staging\n```"), ["work"], "a profile means its session")
+        XCTAssertEqual(names("Run `! aws sso login --sso-session=work` and tell me."), ["work"])
+        XCTAssertEqual(names("AWS_PROFILE=work-staging aws sso login"), ["work"])
+        XCTAssertEqual(names("aws sso login --sso-session work --use-device-code --no-browser"), ["work"])
+        XCTAssertEqual(names("  aws sso login"), ["work", "old one"], "no name: any of them")
+        XCTAssertEqual(names("aws sso login --profile nope"), [])
+        XCTAssertEqual(names("Normally aws sso login finishes on a localhost page."), [], "a mention isn't a request")
+        XCTAssertEqual(names("Nothing to do with it."), [])
+    }
+
     func testMessage() {
         var a = AWSSignIn.Attempt(target: .init(name: "work", kind: .session, profiles: ["work-staging"]), who: "Claude · <b>x</b>")
         a.status = .waiting

@@ -2191,7 +2191,9 @@ struct ChatItemView: View {
                 }
             }
         case .assistant(let t):
+            let aws = AWSCard.suggested(item, in: session)
             MessageText(text: t)
+            if !aws.isEmpty { AWSCard(targets: aws, chat: session.id).padding(.top, 10) }
         case .thinking(let t):
             ThinkingView(text: t)
         case .tool(let call):
@@ -2202,6 +2204,8 @@ struct ChatItemView: View {
                 SubagentRow(id: item.id, call: call, session: session)
             } else if let p = PhoneCard.sendID(call) {
                 PhoneCard(id: p)
+            } else if let a = AWSCard.attemptID(call) {
+                AWSCard(attemptID: a, chat: session.id)
             } else {
                 ToolRow(call: call, ask: session.ask(forTool: item.id), session: session)
             }

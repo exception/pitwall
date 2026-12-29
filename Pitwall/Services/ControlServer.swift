@@ -701,6 +701,13 @@ final class ControlServer {
             case "chatstate":
                 guard let s = model.selectedSession else { return fail("no harness session") }
                 return ok(.string("\(s.state.rawValue) running=\(s.running) items=\(s.items.count) older=\(s.hasOlder) pinned=\(s.pinned)"))
+            case "awscard":
+                // Tests: presses the sign-in card under the open chat's last reply; prints what it offers.
+                guard let s = model.selectedSession else { return fail("no harness session") }
+                let offered = s.items.flatMap { AWSCard.suggested($0, in: s) }
+                guard let t = offered.first else { return fail("no sign-in card") }
+                if let e = AWSSignIn.shared.signInHere(t.name, chat: s.id) { return fail(e) }
+                return ok(.string(offered.map(\.name).joined(separator: ",")))
             case "chatscroll":
                 // Tests: scrolls the open chat to a point from its top (or "end"); prints where it is.
                 func scrolls(_ v: NSView) -> [NSScrollView] { ((v as? NSScrollView).map { [$0] } ?? []) + v.subviews.flatMap(scrolls) }
@@ -1346,10 +1353,12 @@ final class ControlServer {
             if let chat { who = "\(chat.agent?.name ?? "Harness agent") · \(chat.board.name) · \(chat.chat.displayTitle)" }
             else if let f = from, let (b, t) = store.findTile(f) { who = "\(t.displayName) · \(b.name)" }
             let phone = Prefs.shared.agentPhone && !AwayRelay.shared.readyChannels.isEmpty
-            if args["wake"] == "1", !phone {
+            // A chat shows a card with the sign-in, so it doesn't need the phone.
+            let card = args["wake"] == "1" && chat != nil
+            if args["wake"] == "1", !phone, !card {
                 return fail("Pitwall can't reach the user's phone (Telegram isn't set up, or messages from agents are off in Settings › Away). Ask them to run aws sso login.")
             }
-            switch AWSSignIn.shared.start(args["name"], who: who, sender: from ?? "", wake: args["wake"] == "1" ? from : nil, posts: phone) {
+            switch AWSSignIn.shared.start(args["name"], who: who, sender: from ?? "", wake: args["wake"] == "1" ? from : nil, posts: phone && !card, postsLater: phone && card) {
             case .failure(let e): return fail(e.message)
             case .success(let a): return ok(.object(["id": .string(a.id), "name": .string(a.target.name), "phone": .bool(phone)]))
             }

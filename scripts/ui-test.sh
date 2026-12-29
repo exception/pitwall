@@ -1184,6 +1184,31 @@ exec python3 $PWD/scripts/fake-engine.py \"$PWD/Tests/Fixtures/harness/claude/04
   sleep 1.5; touch $FAKE/approve; sleep 3
   check "the agent is told when it's done" 'grep -q "The user signed in to AWS (work)" $PITWALL_HOME/chats/$ID.log'
 
+  check "from a chat, the phone isn't messaged while you're here" '[[ $(curl -s http://127.0.0.1:$TG/_log | grep -o "Asked by Claude" | wc -l) -eq 0 ]]'
+
+  # 2b. A reply that says to run it: the chat offers a card, whatever tools the agent has.
+  python3 - $FAKE/suggest.jsonl <<'PY'
+import json, sys
+text = "I can't see Monday's costs yet because the AWS login expired overnight. Please run this and approve it in the browser:\n\n! aws sso login --sso-session work\n\nOnce you're signed in, I'll compare Monday with the weekend."
+rows = [
+  {"dir": "send", "msg": {"type": "user"}},
+  {"dir": "recv", "msg": {"type": "system", "subtype": "init", "session_id": "s-aws", "model": "claude-haiku-5-5"}},
+  {"dir": "recv", "msg": {"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}},
+  {"dir": "recv", "msg": {"type": "result", "subtype": "success", "result": text, "duration_ms": 900}},
+]
+open(sys.argv[1], "w").write("\n".join(json.dumps(r) for r in rows) + "\n")
+PY
+  print -r -- "#!/bin/zsh
+exec python3 $PWD/scripts/fake-engine.py \"$FAKE/suggest.jsonl\" \"\$@\"" > $FAKE/claude
+  local CH=$($H ui chat "--agent claude How are Monday's costs?"); wait_chat done 20; sleep 1
+  $H ui snapshot $PWD/$OUT/aws-card.png >/dev/null
+  check "the reply's command becomes a sign-in card" '[[ $($H ui awscard) == *work* ]]'
+  sleep 2; $H ui snapshot $PWD/$OUT/aws-card-code.png >/dev/null
+  check "pressing it opens the page in the Mac's browser" 'grep -q "user_code=ABCD-EFGH" $PITWALL_HOME/run/aws-opened'
+  touch $FAKE/approve; sleep 2.5
+  check "then the agent is told to carry on" 'grep -q "The user signed in to AWS (work)" $PITWALL_HOME/chats/$CH.log'
+  check "and the card is gone" '! $H ui awscard 2>/dev/null'
+
   # 3. From Telegram: only the owner's buttons work; an expired code can be tried again.
   local BEFORE=$(wc -l < $FAKE/args)
   tap 999 "s|go|work"
