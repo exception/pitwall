@@ -43,11 +43,20 @@ struct NeedsHalo: ViewModifier {
                 RoundedRectangle(cornerRadius: cornerRadius + 4, style: .continuous)
                     .strokeBorder(Color(ns: Theme.amber), lineWidth: 4)
                     .padding(-4)
-                    .phaseAnimator([0.0, 0.2]) { ring, opacity in
-                        ring.opacity(opacity)
-                    } animation: { _ in .easeInOut(duration: 1.2) }
+                    .modifier(Pulse())
                     .allowsHitTesting(false)
             }
+        }
+    }
+
+    /// Animates the opacity alone. Anything wider would catch the card being
+    /// resized too, and swing the ring between its old and new width.
+    private struct Pulse: ViewModifier {
+        @State private var lit = false
+        func body(content: Content) -> some View {
+            content
+                .animation(.easeInOut(duration: 1.2).repeatForever(autoreverses: true)) { $0.opacity(lit ? 0.2 : 0) }
+                .onAppear { lit = true }
         }
     }
 }

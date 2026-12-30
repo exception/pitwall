@@ -66,6 +66,7 @@ extension AppModel {
     func inspect(_ target: String, chat: Bool = false) {
         guard let owner = harness.selectedSessionID, harness.session(target) != nil else { return }
         panel = nil
+        focusedSide = .main
         inspection = Inspection(owner: owner, target: target, chat: chat)
     }
 
@@ -91,7 +92,7 @@ extension AppModel {
         guard let child = HarnessSessions.shared.session(r.id, boardID: boardID) else { return nil }
         if let task {
             child.send(task)
-            if reveal { inspect(r.id, chat: true) }
+            if reveal { revealChat(r.id) }
         } else {
             inspection = nil
             harnessFocusToken += 1
@@ -147,7 +148,7 @@ struct ConversationActions: View {
             let children = model.harness.descendants(session.id)
             if !children.isEmpty {
                 Menu("Agents") {
-                    ForEach(children) { child in Button(child.displayTitle) { model.inspect(child.id, chat: true) } }
+                    ForEach(children) { child in Button(child.displayTitle) { model.revealChat(child.id) } }
                     Divider()
                     Button("Stop all descendants…", role: .destructive) { stop = true }
                 }

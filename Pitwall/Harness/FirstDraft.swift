@@ -23,7 +23,7 @@ extension AppModel {
         ensureHarness()
         panel = nil
         inspection = nil
-        openSubagent = nil
+        focusedSide = .main
         store.update(boardID) { b in
             b.harness?.selectedSessionID = nil
             if let agentID {

@@ -425,4 +425,17 @@ final class SubagentTests: XCTestCase {
         wait(for: [shown], timeout: 3)
         XCTAssertEqual(s.liveText, "::before is CSS")
     }
+
+    /// A picture with no words still counts as attached, whichever way the message starts.
+    func testFilesStayAttachedBehindTheRelayHeader() {
+        for status in [Subagent.Status.running, .completed] {
+            var sub = Subagent(kind: "Explore", description: "Trace it")
+            sub.status = status
+            let sent = Attachments.compose(HarnessSession.relayHeader(sub), [URL(fileURLWithPath: "/tmp/a.png")])
+            XCTAssertEqual(Attachments.split(sent).files, ["/tmp/a.png"])
+            let shown = Attachments.split(String(sent.dropFirst(HarnessSession.relayHeader(sub).count)))
+            XCTAssertEqual(shown.files, ["/tmp/a.png"])
+            XCTAssertEqual(shown.text, "")
+        }
+    }
 }

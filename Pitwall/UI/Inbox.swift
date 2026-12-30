@@ -58,8 +58,8 @@ struct InboxView: View {
         guard let h = b.harness else { return [] }
         var out: [Item] = []
         // The chat on screen doesn't need a reminder.
-        let open = Windows.shared.isShown(b.id) && b.currentMode == .harness && NSApp.isActive
-            ? h.selectedSessionID : nil
+        let open: Set<String> = Windows.shared.isShown(b.id) && b.currentMode == .harness && NSApp.isActive
+            ? Windows.shared.showing(b.id)?.model.chatsOnScreen ?? [] : []
         for r in h.activeSessions {
             let agent = h.agent(r.agentID)?.name
             let title = agent.map { "\($0)  \(r.displayTitle)" } ?? r.displayTitle
@@ -73,7 +73,7 @@ struct InboxView: View {
                 }
                 continue
             }
-            guard !r.isSnoozed, r.id != open else { continue }
+            guard !r.isSnoozed, !open.contains(r.id) else { continue }
             switch r.state {
             case .waiting: out.append(Item(id: "cw-" + r.id, kind: .waiting, title: title, since: r.lastActiveAt, message: r.preview, board: b, target: target))
             case .error: out.append(Item(id: "ce-" + r.id, kind: .error, title: title, since: r.lastActiveAt, message: r.preview, board: b, target: target))

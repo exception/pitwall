@@ -4,6 +4,7 @@ import SwiftUI
 /// (opened) every step it took. Opens itself when a step needs your OK.
 struct SubagentRow: View {
     @Environment(\.chatDirectory) private var directory
+    @Environment(\.beside) private var beside
     let id: String
     let call: ToolCall
     @ObservedObject var session: HarnessSession
@@ -16,13 +17,12 @@ struct SubagentRow: View {
         // Read once per transcript update. A chat can hold hundreds of these.
         let steps = session.children(of: id)
         let needsYou = session.needsAnswer(under: id)
-        let expanded = open || needsYou
+        // Open beside this chat: that's where it's answered.
+        let shown = beside == .tool(SubagentRef(chat: session.id, id: id))
+        let expanded = open || needsYou && !shown
         VStack(alignment: .leading, spacing: 0) {
-            Button {
-                // Nothing to unfold (a command, or no steps yet): open it instead.
-                if steps.isEmpty { AppModel.current?.showSubagent(id, in: session.id) }
-                else { withAnimation(Motion.when(Motion.ease(0.26))) { open.toggle() } }
-            } label: {
+            HStack(alignment: .top, spacing: 4) {
+            Button { AppModel.current?.showSubagent(id, in: session.id) } label: {
                 HStack(alignment: .top, spacing: 10) {
                     glyph.padding(.top, 1)
                     VStack(alignment: .leading, spacing: 3) {
@@ -34,26 +34,27 @@ struct SubagentRow: View {
                                 .background(Capsule().fill(Color.primary.opacity(0.07)))
                                 .foregroundStyle(.secondary)
                         }
-                        status(steps, needsYou: needsYou)
+                        status(steps, needsYou: needsYou, shown: shown)
                     }
                     Spacer(minLength: 8)
                     trailing
-                    if steps.isEmpty {
-                        Image(systemName: "arrow.up.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(.tertiary).padding(.top, 4)
-                    } else {
-                        Chevron(open: expanded).foregroundStyle(.tertiary).padding(.top, 4)
-                    }
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.plain).help(shown ? "Go to it" : "Open beside this chat")
             .contextMenu { Button("Open") { AppModel.current?.showSubagent(id, in: session.id) } }
             .accessibilityLabel("\(sub.shell ? "Background command" : "Subagent"): \(sub.description). \(statusWords)")
+            if !steps.isEmpty {
+                Button { withAnimation(Motion.when(Motion.ease(0.26))) { open.toggle() } } label: {
+                    Chevron(open: expanded).foregroundStyle(.tertiary).frame(width: 24, height: 22).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).help(expanded ? "Hide its steps" : "Show its steps here")
+                .accessibilityLabel(expanded ? "Hide steps" : "Show steps")
+            }
+            }
             if expanded && !steps.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    ForEach(steps) { step in stepView(step) }
-                    Button("Open") { AppModel.current?.showSubagent(id, in: session.id) }.buttonStyle(.action(.secondary))
-                        .help("Everything it did, with a message box")
+                    ForEach(steps) { step in stepView(step, answered: !shown) }
                 }
                 .padding(.leading, 12)
                 .overlay(alignment: .leading) {
@@ -83,9 +84,9 @@ struct SubagentRow: View {
         }
     }
 
-    @ViewBuilder private func status(_ steps: [ChatItem], needsYou: Bool) -> some View {
+    @ViewBuilder private func status(_ steps: [ChatItem], needsYou: Bool, shown: Bool) -> some View {
         if needsYou {
-            Text("A step needs your OK").font(.system(size: 12, weight: .medium)).foregroundStyle(Color(ns: Theme.amberText))
+            Text(shown ? "Needs your OK, in the pane beside →" : "A step needs your OK").font(.system(size: 12, weight: .medium)).foregroundStyle(Color(ns: Theme.amberText))
         } else if running {
             ShimmerText(text: sub.doing ?? (sub.shell ? "Running in the background" : "Starting…"))
         } else {
@@ -114,10 +115,10 @@ struct SubagentRow: View {
         .padding(.top, 3)
     }
 
-    @ViewBuilder private func stepView(_ step: ChatItem) -> some View {
+    @ViewBuilder private func stepView(_ step: ChatItem, answered here: Bool) -> some View {
         switch step.kind {
         case .tool(let c):
-            ToolRow(call: c, ask: session.ask(forTool: step.id), session: session)
+            ToolRow(call: c, ask: here ? session.ask(forTool: step.id) : nil, session: session)
         case .assistant(let t):
             Text(MessageText.render(t, directory: directory)).font(.system(size: 13)).foregroundStyle(.secondary)
                 .lineLimit(12).textSelection(.enabled)

@@ -165,6 +165,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                     return e
                 }
             }
+            // Esc with the cursor nowhere closes the agent's pane. Text boxes
+            // pass it on themselves, after their menus and input methods.
+            if e.keyCode == 53, e.modifierFlags.isDisjoint(with: [.command, .control, .option, .shift]),
+               (self.window?.firstResponder as? NSTextView)?.isEditable != true, self.model.escapeSide() { return nil }
             guard e.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
                   e.charactersIgnoringModifiers == "v",
                   let host = self.dispatchHost,

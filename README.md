@@ -68,6 +68,8 @@ Click a draft image or the speech bubble on a sent image. Click a detail or drag
 
 Type `@` to reference a tracked file, quote a chat preview or delegate a task. The plus menu stashes prompts. Hold Option and Space to dictate on a Mac that supports on-device recognition for your language.
 
+Click a subagent, background command or delegated chat to open it beside the chat that started it. Drag the divider, switch sides with F6, and press Esc to close the pane; its work carries on. Each chat remembers what was open beside it until you quit Pitwall. Requests are answered in the pane that shows them, and in a narrow window the two become tabs.
+
 Open **Review changes** on an agent report to inspect its work beside the parent chat. Turn edits come from provider edit records. Uncommitted and Branch include shell edits and untracked files in that checkout. Select lines to collect feedback, then send it to the agent. Staging, committing, fast-forwarding the workspace and pushing a branch for a pull request each require confirmation. Pull requests use the GitHub CLI.
 
 ## Workflows

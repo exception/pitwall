@@ -196,8 +196,19 @@ final class AppModel: ObservableObject {
     @Published var loadoutOpen = UserDefaults.pitwall.object(forKey: "loadoutOpen") as? Bool ?? true {
         didSet { UserDefaults.pitwall.set(loadoutOpen, forKey: "loadoutOpen") }
     }
-    /// The subagent or background command open in place of its chat.
-    @Published var openSubagent: SubagentRef?
+    /// What's open beside each chat, by chat. Kept until Pitwall quits, so
+    /// looking at another chat doesn't lose your place.
+    @Published var sidePanes: [String: SidePane] = [:]
+    /// The side of the split that was used last; read `activeSide`.
+    @Published var focusedSide = ChatSide.main
+    /// How the split is laid out now, for code outside the views.
+    var coveredSide: ChatSide?
+    var splitNarrow = false
+    var readers: [ChatSide: ReadingPlace] = [:]
+    /// Unsent text for subagents, and comments not sent from Review: their
+    /// panes come and go.
+    var toolDrafts: [SubagentRef: ToolDraft] = [:]
+    var reviewNotes: [String: ReviewNotes] = [:]
     @Published var searchOpen = false
     let search = SearchModel()
     @Published var inboxSelection: String?

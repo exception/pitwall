@@ -5,9 +5,19 @@ import SwiftUI
 struct QuestionCard: View {
     let ask: PermissionAsk
     @ObservedObject var session: HarnessSession
-    @State private var picks: [String: Set<String>] = [:]
-    @State private var other: [String: String] = [:]
+    @State private var picks: [String: Set<String>]
+    @State private var other: [String: String]
     @FocusState private var otherFocus: String?
+    @Environment(\.answerKeys) private var keys
+
+    init(ask: PermissionAsk, session: HarnessSession) {
+        self.ask = ask
+        self.session = session
+        // Half answered in the other pane, or before the chat was put away.
+        let started = session.questionDrafts[ask.requestID]
+        _picks = State(initialValue: started?.picks ?? [:])
+        _other = State(initialValue: started?.other ?? [:])
+    }
 
     private var questions: [AskQuestion] { ask.questions ?? [] }
     private var oneClick: Bool { questions.count == 1 && !(questions.first?.multiSelect ?? true) }
@@ -34,9 +44,9 @@ struct QuestionCard: View {
                         .help("Answer nothing; the agent carries on without it")
                     if !oneClick || hasOther {
                         Button("Submit", action: submit)
-                            .buttonStyle(.action(.primary, hint: "⌘⏎"))
+                            .buttonStyle(.action(.primary, hint: keys ? "⌘⏎" : nil))
                             .disabled(!complete)
-                            .keyboardShortcut(.return, modifiers: .command)
+                            .keyboardShortcut(keys ? KeyboardShortcut(.return, modifiers: .command) : nil)
                     }
                 }
             }
@@ -48,9 +58,13 @@ struct QuestionCard: View {
             .strokeBorder(Color(ns: Theme.amber).opacity(open ? 0.5 : 0.12)))
         .needsHalo(open, cornerRadius: 14)
         .animation(Motion.when(Motion.ease(0.22)), value: ask.answer)
+        .onChange(of: picks) { _, _ in keep() }
+        .onChange(of: other) { _, _ in keep() }
     }
 
     private var open: Bool { ask.answer == nil }
+
+    private func keep() { session.questionDrafts[ask.requestID] = open ? .init(picks: picks, other: other) : nil }
 
     // MARK: Asking
 

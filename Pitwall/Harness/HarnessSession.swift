@@ -726,13 +726,13 @@ final class HarnessSession: ObservableObject, Identifiable {
 
     /// A replay can include a turn that ended while Pitwall was closed.
     /// Checkpoint by daemon log line so it is delivered only once.
-    func reportDelegatedTurn(_ answer: String?, failed: Bool) {
+    func reportDelegatedTurn(_ answer: String?, failed: Bool, stopped: Bool = false) {
         TeamRunner.shared.report(self, answer: answer, failed: failed)
         guard delegated, let r = record, let d = r.delegation, lines > d.reportedThrough,
               let parent = Store.shared.board(boardID)?.harness?.session(d.parentID),
               !parent.isArchived else { return }
         let through = lines
-        var message = "Harness agent \"\(r.displayTitle)\" (chat \(id)) \(failed ? "stopped with an error" : "finished its turn")."
+        var message = "Harness agent \"\(r.displayTitle)\" (chat \(id)) \(stopped ? "was stopped before it finished" : failed ? "stopped with an error" : "finished its turn")."
         if let branch = d.branch { message += " Its work is on branch \(branch)\(r.cwd.map { " in \($0)" } ?? "")." }
         let text = answer?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         message += text.isEmpty ? " It left no final message." : " Its result:\n\n" + String(text.suffix(4000))
@@ -962,6 +962,9 @@ final class HarnessSession: ObservableObject, Identifiable {
 
     @Published private(set) var connectors: [ConnectorUse] = []
     @Published var revealTool: String?
+    /// Choices made on a question that isn't sent yet, by request.
+    struct QuestionDraft { var picks: [String: Set<String>], other: [String: String] }
+    var questionDrafts: [String: QuestionDraft] = [:]
     private var activeCalls: [String: ConnectorUse] = [:]
     private var recentCalls: [ConnectorUse] = []
 

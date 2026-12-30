@@ -124,6 +124,12 @@ struct ReviewDocument {
     }
 }
 
+/// Comments not sent yet, kept while an agent or another chat takes the panel's place.
+struct ReviewNotes {
+    var comments: [String] = [], feedback = "", commit = ""
+    var isEmpty: Bool { comments.isEmpty && feedback.isEmpty && commit.isEmpty }
+}
+
 struct ReviewPanel: View {
     @ObservedObject var model: AppModel
     @ObservedObject var session: HarnessSession
@@ -195,6 +201,14 @@ struct ReviewPanel: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(ns: Theme.sidebarFill))
+        .onAppear {
+            guard let n = model.reviewNotes[session.id] else { return }
+            (comments, feedback, commit) = (n.comments, n.feedback, n.commit)
+        }
+        .onDisappear {
+            let n = ReviewNotes(comments: comments, feedback: feedback, commit: commit)
+            model.reviewNotes[session.id] = n.isEmpty ? nil : n
+        }
         .task(id: "\(scope.rawValue)-\(version)-\(chat)-\(session.state)-\(cwd)") {
             guard !chat, scope != .turn else { loading = false; return }
             loading = true

@@ -637,10 +637,17 @@ PY
   $H ui subagent stop >/dev/null; sleep 1
   check "Stop reached the background command" 'grep -q "\"subtype\":\"stop_task\"" $PITWALL_HOME/chats/$ID.log'
 
-  ID=$($H ui chat "--agent codex Research the fees"); sleep 2.5
+  ID=$($H ui chat "--agent codex Research the fees")
+  for i in {1..60}; do grep -q '"kid"' $PITWALL_HOME/chats/$ID.log 2>/dev/null && break; sleep 0.25; done; sleep 1.5
   $H ui subagent open >/dev/null; $H ui subagent "say Also check maker rebates" >/dev/null; sleep 1
   $H ui snapshot $PWD/$OUT/subagent-codex.png >/dev/null
   check "a message goes to the subagent through its parent" 'grep "turn.*/steer" $PITWALL_HOME/chats/$ID.log | grep -q "maker rebates"'
+  # From its box: a picture and a few words, sent with return.
+  $H ui subagent "attach $PWD/docs/images/inbox.png" >/dev/null; $H ui pane "draft Match this layout" >/dev/null; sleep 0.8
+  $H ui snapshot $PWD/$OUT/subagent-box.png >/dev/null
+  $H ui pane "key enter" >/dev/null; sleep 1; $H ui snapshot $PWD/$OUT/subagent-box-sent.png >/dev/null
+  check "a picture attached in its box goes along" 'grep "turn.*/steer" $PITWALL_HOME/chats/$ID.log | grep "Match this layout" | grep "Attached:" | grep -q "localImage"'
+  check "and the box is empty again" '[[ $($H ui pane | tr -d "\"") == *"draft=" ]]'
   $H ui subagent stop >/dev/null; sleep 1.5
   check "Stop interrupts the subagent's own turn" 'grep "turn.*/interrupt" $PITWALL_HOME/chats/$ID.log | grep -q "\"threadId\":\"kid\""'
   check "the chat itself is still working" '$H ui chatstate | grep -q "^working"'
@@ -677,6 +684,156 @@ POLICY
   $H ui perm default >/dev/null
   $H ui chat "--open $STRICT" >/dev/null
   check "switching the parent back restores Ask" '[[ $($H ui perm) == untrusted ]]'
+  unset PITWALL_CLAUDE_BIN PITWALL_CODEX_BIN
+  stop_app
+}
+
+scenario_split() {
+  echo "split: an agent opens beside its chat, which keeps its draft, place and requests"
+  reset
+  local FAKE=$PWD/$OUT/fake-bin FIX=$PWD/Tests/Fixtures/harness ID LOG
+  mkdir -p $FAKE
+  for e in claude codex; do
+    print -r -- "#!/bin/zsh
+exec python3 $PWD/scripts/fake-engine.py \"\$(cat $FAKE/$e.fixture)\" \"\$@\"" > $FAKE/$e
+    chmod +x $FAKE/$e
+  done
+  python3 - $FAKE/ask.jsonl <<'PY'
+import json, sys
+rows = [("send", {"method": "thread/start", "id": 1}), ("recv", {"id": 1, "result": {"thread": {"id": "kid"}}}),
+    ("send", {"method": "turn/start", "id": 2}), ("recv", {"id": 2, "result": {}}),
+    ("recv", {"method": "turn/started", "params": {"threadId": "kid", "turn": {"id": "t"}}}),
+    ("recv", {"method": "item/completed", "params": {"threadId": "kid", "item": {"type": "agentMessage", "id": "m", "text": "I need to list the folder first."}}}),
+    ("recv", {"id": 19, "method": "item/commandExecution/requestApproval", "params": {"threadId": "kid", "itemId": "cmd", "command": "ls -la"}}),
+    ("send", {"id": 19, "result": {}}),
+    ("recv", {"method": "turn/completed", "params": {"threadId": "kid", "turn": {"id": "t", "status": "completed"}}})]
+open(sys.argv[1], "w").write("".join(json.dumps({"dir": d, "msg": m}) + "\n" for d, m in rows))
+PY
+  echo $FIX/claude/06_resume_after_restart.jsonl > $FAKE/claude.fixture
+  echo $FAKE/ask.jsonl > $FAKE/codex.fixture
+  export PITWALL_CLAUDE_BIN=$FAKE/claude PITWALL_CODEX_BIN=$FAKE/codex
+  start_app
+  $H ui mode harness >/dev/null; $H ui window 1400x800 >/dev/null
+  ID=$($H ui chat "--agent claude Hello" | tr -d '"'); wait_chat done 20
+  stop_app
+  echo '{"op":"shutdown"}' | nc -U $PITWALL_HOME/run/daemon.sock >/dev/null 2>&1; sleep 0.5
+  LOG=$PITWALL_HOME/chats/$ID.log
+  python3 - $LOG <<'PY'
+import json,sys
+with open(sys.argv[1],"w") as f:
+    w=lambda tag,o: f.write(tag+"\t"+json.dumps(o,separators=(",",":"))+"\n")
+    w("m",{"start":"x"})
+    for n in range(1,31):
+        w("i",{"type":"user","message":{"role":"user","content":f"Prompt number {n}"}})
+        w("o",{"type":"assistant","uuid":f"b{n}","message":{"content":[{"type":"text","text":f"Answer number {n}. "+"It goes on for a few lines. "*(8+n%5*6)}]}})
+        if n==30:
+            w("o",{"type":"assistant","uuid":"s","message":{"content":[{"type":"tool_use","id":"sub1","name":"Agent","input":{"description":"Trace retry offsets","subagent_type":"Explore","prompt":"Find where retries lose the offset."}}]}})
+            w("o",{"type":"system","subtype":"task_started","task_id":"k1","tool_use_id":"sub1","description":"Trace retry offsets","subagent_type":"Explore","task_type":"local_agent"})
+            w("o",{"type":"assistant","uuid":"s1","parent_tool_use_id":"sub1","message":{"content":[{"type":"text","text":"The offset is reset in the consumer."}]}})
+            w("o",{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"sub1","content":"Found it."}]}})
+            w("o",{"type":"system","subtype":"task_notification","task_id":"k1","tool_use_id":"sub1","status":"completed"})
+        w("o",{"type":"result","subtype":"success","uuid":f"r{n}","duration_ms":1000})
+    w("m",{"exit":0})
+PY
+  start_app; $H ui mode harness >/dev/null; $H ui window 1400x800 >/dev/null
+  wait_chat done 20; sleep 1
+  local BID=$(cd "$PITWALL_HOME/boards" && ls -t | head -1 | sed 's/\.json$//')
+  pane() { $H ui pane "$@" | tr -d '"'; }
+  f() { sed -E "s/.*(^| )$1=([^ ]*).*/\2/" <<< "$P"; }
+  local P S0
+
+  # The main risk: what you wrote and what you were reading.
+  pane "draft half a thought" >/dev/null; sleep 0.3
+  S0=$($H ui chatscroll | tr -d '"'); $H ui chatscroll $(( ${S0#* of } / 2 )) >/dev/null; sleep 1.2
+  P=$(pane); S0=$(f at); local Y0=$(pane "where $S0") Y1
+  # Where the row ends up, once the chat settles (slower with other tests beside it).
+  near() { local n=0; until Y1=$(pane "where $S0"); [[ $Y1 != gone ]] && (( Y1 - Y0 < 12 && Y0 - Y1 < 12 )); do (( ++n > 12 )) && return 1; sleep 0.25; done; }
+  check "the cursor starts in the chat ($P)" '[[ $(f cursor) == 0 && $P == *"draft=half a thought" ]]'
+  $H ui subagent open >/dev/null; sleep 1.2
+  P=$(pane); $H ui snapshot $PWD/$OUT/split-subagent.png >/dev/null
+  check "a subagent opens beside the chat with the cursor ($P)" '[[ $(f side) == $ID/sub1 && $(f active) == side && $(f cursor) == 1 && $(f covered) == none ]]'
+  check "both halves are equal ($(f widths))" 'local a=${$(f widths)%,*} b=${$(f widths)#*,}; (( a >= 350 && b >= 350 && a - b < 3 && b - a < 3 ))'
+  near; check "the chat still shows what you were reading, in the same spot ($Y0 → $Y1)" '[[ $S0 != none ]] && near'
+  pane "draft ask about it" >/dev/null; sleep 0.3
+  pane "key f6" >/dev/null; sleep 0.5; P=$(pane)
+  check "F6 returns to the chat's own draft ($P)" '[[ $(f active) == main && $(f cursor) == 0 && $P == *"draft=half a thought" ]]'
+  pane "key shift-f6" >/dev/null; sleep 0.5; pane "draft , then more" >/dev/null; sleep 0.3; P=$(pane)
+  check "⇧F6 goes back, and typing adds to what was there" '[[ $(f active) == side && $P == *"draft=ask about it, then more" ]]'
+  pane full >/dev/null; sleep 0.6; P=$(pane); $H ui snapshot $PWD/$OUT/split-full.png >/dev/null
+  check "full width covers the chat, keeping the subagent's draft ($P)" '[[ $(f covered) == main && $(f widths) != *,* && $P == *"draft=ask about it, then more" ]]'
+  pane "key esc" >/dev/null; sleep 0.6; P=$(pane)
+  check "esc goes back to the split" '[[ $(f covered) == none && $(f side) == $ID/sub1 ]]'
+  pane "key esc" >/dev/null; sleep 1; P=$(pane)
+  check "esc again closes it, back in the chat's draft ($P)" '[[ $(f side) == none && $(f cursor) == 0 && $P == *"draft=half a thought" ]]'
+  near; check "still reading the same thing ($Y0 → $Y1)" near
+  # Where a row is, once it stops moving.
+  settled() { local a b n=0; b=$(pane "where $1"); until [[ $b != gone && $a == $b ]] || (( ++n > 20 )); do a=$b; sleep 0.2; b=$(pane "where $1"); done; echo $b; }
+  # Its row, clicked: the chat scrolls to the end, where it is.
+  # The transcript starts under the 56-point header.
+  $H ui chatscroll end >/dev/null; sleep 1; $H ui chatscroll end >/dev/null; sleep 0.6; $H ui snapshot $PWD/$OUT/split-row.png >/dev/null
+  Y1=$(settled sub1); $H ui click window 500 $(( Y1 + 82 )) >/dev/null; sleep 1; P=$(pane)
+  check "clicking its row opens it beside the chat ($P)" '[[ $(f side) == $ID/sub1 && $(f cursor) == 1 ]]'
+  Y1=$(settled b30-0); local KEY=$(pane "key?"); $H ui click window 500 $(( Y1 + 65 )) >/dev/null; sleep 0.8; P=$(pane)
+  # macOS only selects text in the active window, which another test app may be.
+  if [[ $KEY == no && $(f cursor) == 0 ]]; then echo "  – not checked: clicking text to select it (this window isn't the active one)"
+  else check "clicking text in the chat makes it the active side, ready to select (row at $Y1; $P)" '[[ $(f active) == main && $(f cursor) == none ]]'; fi
+  $H ui click window 1100 400 >/dev/null; sleep 0.6; $H ui click window 520 28 >/dev/null; sleep 0.8; P=$(pane)
+  check "clicking anywhere else in it moves the cursor there too ($P)" '[[ $(f active) == main && $(f cursor) == 0 ]]'
+  $H ui click window 1100 400 >/dev/null; sleep 0.8; P=$(pane)
+  check "and clicking in the agent's pane goes back ($P)" '[[ $(f active) == side && $(f cursor) == 1 ]]'
+  pane "key f6" >/dev/null; sleep 0.4; pane "key esc" >/dev/null; sleep 0.6; P=$(pane)
+  check "esc in the chat's box closes the pane too ($P)" '[[ $(f side) == none && $P == *"draft=half a thought" ]]'
+  $H ui subagent open >/dev/null; sleep 0.8; P=$(pane)
+  check "the subagent's draft was kept ($P)" '[[ $P == *"draft=ask about it, then more" ]]'
+
+  # A chat it started, asking for approval, is answered on the right only.
+  local KID=$(as_chat $ID start_agent '{"agent":"codex","task":"List the folder","worktree":false}' | grep -o 'h-[0-9a-f]\{8\}' | head -1)
+  asked() { local n=0; until grep -q requestApproval $PITWALL_HOME/chats/$1.log 2>/dev/null; do (( ++n > 60 )) && return 1; sleep 0.25; done; sleep 0.8; }
+  asked $KID; P=$(pane)
+  check "a new request doesn't take the pane or the cursor" '[[ $(f side) == $ID/sub1 && $(f cursor) == 1 ]]'
+  $H ui snapshot $PWD/$OUT/split-elsewhere.png >/dev/null
+  pane "open $KID" >/dev/null; sleep 1.2; P=$(pane); $H ui snapshot $PWD/$OUT/split-child.png >/dev/null
+  check "the chat it started opens beside it too ($P)" '[[ $(f main) == $ID && $(f side) == $KID && $(f cursor) == 1 && $(f keys) == side ]]'
+  pane other >/dev/null; sleep 0.4; P=$(pane)
+  check "one request: ⌘⇧⏎ answers it from either side ($(f keys))" '[[ $(f active) == main && $(f keys) == mainside ]]'
+
+  # Another chat and back: the pair is remembered.
+  local OTHER=$($H ui newchat | tr -d '"'); sleep 0.8; P=$(pane)
+  check "another chat opens alone" '[[ $(f main) == $OTHER && $(f side) == none ]]'
+  $H ui chat "--open $ID" >/dev/null; sleep 1; P=$(pane)
+  check "coming back brings the agent back, with the cursor in the chat ($P)" '[[ $(f side) == $KID && $(f active) == main && $(f cursor) == 0 ]]'
+
+  # Review borrows the right side.
+  $H ui inspect >/dev/null; sleep 1; P=$(pane)
+  check "Review takes the agent's place" '[[ $(f active) == main && $(f covered) == side ]]'
+  $H ui inspect close >/dev/null; sleep 0.6; P=$(pane)
+  check "and gives it back" '[[ $(f covered) == none && $(f side) == $KID ]]'
+
+  # No room for two: tabs.
+  $H ui window 760x620 >/dev/null; sleep 1; P=$(pane)
+  check "a narrow window shows the active side only ($P)" '[[ $(f covered) == side && $(f widths) != *,* ]]'
+  $H ui snapshot $PWD/$OUT/split-narrow-main.png >/dev/null
+  pane other >/dev/null; sleep 0.6; P=$(pane); $H ui snapshot $PWD/$OUT/split-narrow-agent.png >/dev/null
+  check "F6 switches tabs ($P)" '[[ $(f covered) == main && $(f cursor) == 0 ]]'
+  $H ui window 1400x800 >/dev/null; sleep 1; P=$(pane)
+  check "a wide one shows both again ($(f widths))" '[[ $(f covered) == none && $(f widths) == *,* ]]'
+
+  # Both sides ask: only the active side's keys work.
+  echo $FIX/claude/04_permissions_allow_deny_always.jsonl > $FAKE/claude.fixture
+  ID=$($H ui chat "--agent claude Use the Bash tool to run exactly: touch p_allow.txt" | tr -d '"'); wait_chat waiting 20
+  KID=$(as_chat $ID start_agent '{"agent":"codex","task":"List it","worktree":false}' | grep -o 'h-[0-9a-f]\{8\}' | head -1); asked $KID
+  pane "open $KID" >/dev/null; sleep 1; P=$(pane); $H ui snapshot $PWD/$OUT/split-both-ask.png >/dev/null
+  check "with a request on both sides, the agent's keys answer the agent's ($(f keys))" '[[ $(f active) == side && $(f keys) == side ]]'
+  pane other >/dev/null; sleep 0.4; P=$(pane)
+  check "and the chat's answer the chat's ($(f keys))" '[[ $(f active) == main && $(f keys) == main ]]'
+  answered() { grep -a "^i" $PITWALL_HOME/chats/$KID.log | grep -c "\"decision\"" ; }
+  allowed() { grep -c "\"behavior\":\"allow\"" $PITWALL_HOME/chats/$ID.log; }
+  pane "key allow" >/dev/null; sleep 1
+  check "⌘⇧⏎ in the chat answers only the chat's ($(allowed) $(answered))" '[[ $(allowed) == 1 && $(answered) == 0 ]]'
+  pane other >/dev/null; sleep 0.4; pane "key allow" >/dev/null; sleep 1
+  check "and in the agent's pane the agent's ($(answered))" '[[ $(answered) == 1 ]]'
+  $H ui archivestop $KID >/dev/null; sleep 1; P=$(pane)
+  check "archiving the agent leaves the chat, with the cursor ($P)" '[[ $(f side) == none && $(f cursor) == 0 ]]'
   unset PITWALL_CLAUDE_BIN PITWALL_CODEX_BIN
   stop_app
 }
@@ -1505,7 +1662,7 @@ scenario_remote() {
   stop_app
 }
 
-if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal workspace composer drafts mentions subagents harness longchat archive away miniapp phone aws tabs mesh remote); fi
+if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal workspace composer drafts mentions subagents split harness longchat archive away miniapp phone aws tabs mesh remote); fi
 for s in $scenarios; do scenario_$s; done
 reset
 echo; [[ $FAILED == 0 ]] && echo "All UI scenarios passed. Screenshots: $OUT/" || { echo "Some UI scenarios FAILED. See $OUT/"; exit 1; }

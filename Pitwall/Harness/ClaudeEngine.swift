@@ -362,7 +362,7 @@ final class ClaudeEngine: ChatEngine {
             // Still working while a subagent it started runs on.
             let failed = interrupted || o["is_error"] as? Bool == true
             s.setState(interrupted ? .idle : failed ? .error : s.runningSubagents ? .working : .done)
-            s.reportDelegatedTurn(o["result"] as? String ?? (failed ? "The turn stopped." : s.currentAnswer), failed: failed)
+            s.reportDelegatedTurn(o["result"] as? String ?? (failed ? "The turn stopped." : s.currentAnswer), failed: failed, stopped: interrupted)
             if let text = o["result"] as? String, !text.isEmpty {
                 s.updateSummary(preview: text)
             }

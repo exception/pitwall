@@ -216,8 +216,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             .separator(),
             // As in Mail. A chat that's still working stays put (its row's Archive asks first).
             key(MenuAction("Archive Chat", key: "a") {
-                guard model.board.currentMode == .harness, let s = model.selectedSession,
-                      model.archiveChat(s.id) else { NSSound.beep(); return }
+                guard model.board.currentMode == .harness, let id = model.focusedChat,
+                      model.archiveChat(id) else { NSSound.beep(); return }
             }, [.command, .control]),
         ])
 
@@ -254,10 +254,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         layoutsItem.submenu = layouts
         menuNeedsUpdate(layouts)
 
+        // ⇧F6 too. With two panes, back is the same as forward.
+        let otherPaneBack = key(MenuAction("Focus Previous Pane", key: "\u{F709}") { if !model.focusOtherPane() { NSSound.beep() } }, .shift)
+        otherPaneBack.isHidden = true
+        otherPaneBack.allowsKeyEquivalentWhenHidden = true
         menu("View", [
             MenuAction("Harness", key: "1") { model.setMode(.harness) },
             MenuAction("Code", key: "2") { model.setMode(.code) },
             MenuAction("Workflow Insights") { model.showInsights() },
+            key(MenuAction("Focus Other Pane", key: "\u{F709}") { if !model.focusOtherPane() { NSSound.beep() } }, []),
+            otherPaneBack,
             .separator(),
             MenuAction("Zoom In", key: "=") { ctl.setZoom(min(CanvasView.maxZoom, ctl.canvas.viewport.zoom * 1.25)) },
             MenuAction("Zoom Out", key: "-") { ctl.setZoom(max(CanvasView.minZoom, ctl.canvas.viewport.zoom / 1.25)) },
@@ -265,7 +271,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             key(MenuAction("Zoom to Fit", key: "0") { ctl.zoomToFit() }, [.command, .shift]),
             MenuAction("Overview", key: "\\") { ctl.setZoom(0.35) },
             .separator(),
-            MenuAction("Center Stage", key: "\r") { if let id = ctl.focusedTileID { ctl.flyTo(tileID: id, fill: true) } },
+            MenuAction("Center Stage", key: "\r") { if model.board.currentMode != .harness, let id = ctl.focusedTileID { ctl.flyTo(tileID: id, fill: true) } },
             key(MenuAction("Full Screen Tile", key: "f") { ctl.toggleFullScreen() }, [.command, .shift]),
             key(MenuAction("Tidy Up", key: "\\") { ctl.tidy() }, [.command, .shift]),
             layoutsItem,

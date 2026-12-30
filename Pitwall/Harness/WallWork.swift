@@ -29,6 +29,7 @@ struct WallMessage {
     }
 
     var failed: Bool { isReport && text.contains(") stopped with an error.") }
+    var stopped: Bool { isReport && text.contains(") was stopped before it finished.") }
 }
 
 /// An agent report with a shortcut to the original conversation or tile.
@@ -48,7 +49,7 @@ struct WallMessageCard: View {
                     Image(systemName: message.isChat ? "bubble.left" : "rectangle.on.rectangle.angled")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                 }
-                Text(message.failed ? "Agent failed" : chat?.agent?.name ?? (message.isChat ? "From chat" : "From the wall"))
+                Text(message.failed ? "Agent failed" : message.stopped ? "Agent stopped" : chat?.agent?.name ?? (message.isChat ? "From chat" : "From the wall"))
                     .font(.system(size: 12, weight: .semibold))
                 Text(chat?.chat.displayTitle ?? message.from)
                     .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
@@ -80,7 +81,7 @@ struct WallMessageCard: View {
                 }
                 HStack {
                     Button("Review changes") { AppModel.current?.inspect(chat.chat.id) }
-                    Button("Open chat") { AppModel.current?.inspect(chat.chat.id, chat: true) }
+                    Button("View chat") { AppModel.current?.revealChat(chat.chat.id) }
                 }.buttonStyle(.action(.secondary))
             }
         }
@@ -121,7 +122,7 @@ struct WorkList: View {
                     .font(.system(size: 12)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
             }
             ForEach(children) { child in
-                Button { model.selectSession(child.id) } label: {
+                Button { model.revealChat(child.id) } label: {
                     HStack(spacing: 8) {
                         if let agent = model.harness.agent(child.agentID) { PickerIcon.engine(agent.engine).image(size: 15) }
                         Text(child.displayTitle).font(.system(size: 12.5, weight: .medium)).lineLimit(1)

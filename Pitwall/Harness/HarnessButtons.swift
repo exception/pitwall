@@ -70,6 +70,7 @@ extension ButtonStyle where Self == ActionButtonStyle {
 struct ApprovalBar: View {
     let ask: PermissionAsk
     @ObservedObject var session: HarnessSession
+    @Environment(\.answerKeys) private var keys
 
     var body: some View {
         HStack(spacing: 6) {
@@ -83,8 +84,8 @@ struct ApprovalBar: View {
                     .help("Allow this and anything like it for the rest of this chat")
             }
             Button("Allow") { session.answer(ask.requestID, .allow) }
-                .buttonStyle(.action(.primary, hint: "⌘⇧⏎"))
-                .keyboardShortcut(.return, modifiers: [.command, .shift])
+                .buttonStyle(.action(.primary, hint: keys ? "⌘⇧⏎" : nil))
+                .keyboardShortcut(keys ? KeyboardShortcut(.return, modifiers: [.command, .shift]) : nil)
                 .help("Allow once")
         }
     }

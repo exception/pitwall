@@ -507,15 +507,68 @@ final class ControlServer {
                 return ok(.string(s.chosenPermissionMode ?? ""))
             case "subagent":
                 // Tests: "open" the open chat's latest subagent or background command,
-                // "say <text>" to it, "stop" it, or "close" its pane.
+                // "attach <file>" to its box, "say <text>" to it, "stop" it, or "close" its pane.
                 guard let s = model.selectedSession,
                       let id = s.items.last(where: { i in s.subagent(i.id).map { !$0.sub.shell || $0.sub.background } ?? false })?.id
                 else { return fail("no subagent") }
-                if text.hasPrefix("say ") { s.messageSubagent(id, String(text.dropFirst(4))) }
+                if text.hasPrefix("attach ") {
+                    guard let f = Attachments.importFile(URL(fileURLWithPath: String(text.dropFirst(7))), chat: s.id) else { return fail("no such file") }
+                    model.toolDraft(SubagentRef(chat: s.id, id: id)).files.append(f)
+                } else if text.hasPrefix("say ") { s.messageSubagent(id, String(text.dropFirst(4))) }
                 else if text == "stop" { s.stopSubagent(id) }
-                else if text == "close" { model.closeSubagent() }
+                else if text == "close" { model.closeSide() }
                 else { model.showSubagent(id, in: s.id) }
                 return ok(.string(id))
+            case "pane":
+                // Tests: the split. "open <chat>", "close", "full", "split", "other" (F6), "esc",
+                // "draft <text>" types into the box with the cursor; always prints the layout.
+                let p = text.split(separator: " ", maxSplits: 1).map(String.init)
+                switch p.first ?? "" {
+                case "open": model.revealChat(p.count > 1 ? p[1] : "")
+                case "close": model.closeSide()
+                case "full": model.setSideFull(true)
+                case "split": model.setSideFull(false)
+                case "other": _ = model.focusOtherPane()
+                case "esc": _ = model.escapeSide()
+                case "key":
+                    // The real path: the window's shortcuts, then the menus, then the box with the cursor.
+                    let keys: [String: (String, UInt16, NSEvent.ModifierFlags)] = [
+                        "f6": ("\u{F709}", 97, .function), "shift-f6": ("\u{F709}", 97, [.function, .shift]), "esc": ("\u{1B}", 53, []),
+                        "enter": ("\r", 36, []), "allow": ("\r", 36, [.command, .shift]), "stop": (".", 47, .command)]
+                    guard p.count > 1, let k = keys[p[1]], let w = ctl.canvas.window,
+                          let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: k.2, timestamp: ProcessInfo.processInfo.systemUptime,
+                                                   windowNumber: w.windowNumber, context: nil, characters: k.0, charactersIgnoringModifiers: k.0,
+                                                   isARepeat: false, keyCode: k.1) else { return fail("ui pane key f6|shift-f6|esc|allow|stop") }
+                    if !w.performKeyEquivalent(with: e), NSApp.mainMenu?.performKeyEquivalent(with: e) != true { w.sendEvent(e) }
+                case "key?": return ok(.string(ctl.canvas.window?.isKeyWindow == true ? "yes" : "no"))
+                case "where":
+                    // How far a row of the chat is from the top, or "gone".
+                    return ok(.string(model.readers[.main]?.rows[p.count > 1 ? p[1] : ""].map { "\(Int($0.minY.rounded()))" } ?? "gone"))
+                case "draft":
+                    guard let tv = ctl.canvas.window?.firstResponder as? NSTextView, tv.isEditable else { return fail("no box has the cursor") }
+                    tv.insertText(p.count > 1 ? p[1] : "", replacementRange: tv.selectedRange())
+                default: break
+                }
+                let root = ctl.canvas.window?.contentView
+                func sensors(_ v: NSView) -> [PaneSensor.Sensor] { (v as? PaneSensor.Sensor).map { [$0] } ?? v.subviews.flatMap(sensors) }
+                let shown = root.map(sensors)?.filter { $0.visibleRect.width > 1 }.map { $0.convert($0.visibleRect, to: nil) }
+                    .sorted { $0.minX < $1.minX } ?? []
+                let cursor = (ctl.canvas.window?.firstResponder as? NSTextView).flatMap { tv -> Int? in
+                    guard tv.isEditable else { return nil }
+                    let at = tv.convert(tv.bounds, to: nil)
+                    return shown.firstIndex { $0.contains(CGPoint(x: at.midX, y: at.midY)) }
+                }
+                let target = switch model.sidePane?.target {
+                case .chat(let id)?: id
+                case .tool(let ref)?: ref.chat + "/" + ref.id
+                case nil: "none"
+                }
+                return ok(.string("main=\(model.harness.selectedSessionID ?? "none") side=\(target) active=\(model.activeSide) "
+                    + "covered=\(model.coveredSide.map { "\($0)" } ?? "none") widths=\(shown.map { "\(Int($0.width.rounded()))" }.joined(separator: ",")) "
+                    + "cursor=\(cursor.map(String.init) ?? "none") keys=\(model.takesAnswerKeys(ChatPlace(side: .main, paired: model.sidePane != nil)) ? "main" : "")"
+                    + "\(model.sidePane != nil && model.takesAnswerKeys(ChatPlace(side: .side, paired: true)) ? "side" : "") "
+                    + "at=\(model.readers[.main].flatMap { ReadingPlace.anchor($0.current, height: $0.height).map { "\($0.id)" } } ?? "none") "
+                    + "draft=\((ctl.canvas.window?.firstResponder as? NSTextView)?.string ?? "")"))
             case "answer":
                 // Tests: answer the open chat's first pending approval: allow|always|deny.
                 guard let s = model.selectedSession,
@@ -928,7 +981,7 @@ final class ControlServer {
                     for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
                         guard let e = NSEvent.mouseEvent(with: type, location: loc, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                                                          windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { continue }
-                        w.sendEvent(e)
+                        NSApp.sendEvent(e)   // through the app, so its event monitors see it
                     }
                     return ok(.string("\(loc.x),\(loc.y)"))
                 }

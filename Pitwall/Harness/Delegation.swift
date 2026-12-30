@@ -79,17 +79,31 @@ extension HarnessSession {
 struct ChildRequests: View {
     @ObservedObject var model: AppModel
     let parent: String
+    /// Open beside this chat: requests are answered there, with a way to get to them here.
+    var beside: Companion?
     var body: some View {
         let waiting = model.harness.descendants(parent).filter { $0.needsYou == true || $0.state == .waiting }
-        if !waiting.isEmpty {
-            ScrollView {
-                VStack(spacing: 8) {
-                    ForEach(waiting) { child in
-                        if let live = HarnessSessions.shared.existing(child.id) {
-                            ChildRequest(model: model, child: live, title: child.displayTitle)
-                        }
-                    }
+            .compactMap { r in HarnessSessions.shared.existing(r.id).map { (title: r.displayTitle, live: $0) } }
+        let here = waiting.filter { !model.asks(of: $0.live, besides: beside).isEmpty }
+        if let beside, let there = waiting.first(where: { $0.live.openAsks.count > model.asks(of: $0.live, besides: beside).count }) {
+            Button { model.openBeside(beside) } label: {
+                HStack(spacing: 7) {
+                    Circle().fill(Color(ns: Theme.amber)).frame(width: 7, height: 7)
+                    Text("\(there.title) needs you, in the pane beside").lineLimit(1)
+                    Image(systemName: "arrow.right").font(.system(size: 10, weight: .semibold))
+                    Spacer(minLength: 0)
                 }
+                .font(.system(size: 12, weight: .medium)).foregroundStyle(Color(ns: Theme.amberText))
+                .padding(.horizontal, 12).padding(.vertical, 7).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+        }
+        if !here.isEmpty {
+            let cards = VStack(spacing: 8) {
+                ForEach(here, id: \.live.id) { ChildRequest(model: model, child: $0.live, title: $0.title, beside: beside) }
+            }
+            ViewThatFits(in: .vertical) {
+                cards
+                ScrollView { cards }
             }.frame(maxHeight: 205)
         }
     }
@@ -99,10 +113,11 @@ private struct ChildRequest: View {
     @ObservedObject var model: AppModel
     @ObservedObject var child: HarnessSession
     let title: String
+    let beside: Companion?
     var body: some View {
-        if let ask = child.openAsks.first {
+        if let ask = model.asks(of: child, besides: beside).first {
             VStack(alignment: .leading, spacing: 6) {
-                Button { model.selectSession(child.id) } label: {
+                Button { model.revealChat(child.id) } label: {
                     HStack {
                         PickerIcon.engine(child.engine.kind).image(size: 14)
                         Text(title).lineLimit(1)

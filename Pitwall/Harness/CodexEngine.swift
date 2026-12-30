@@ -208,7 +208,7 @@ final class CodexEngine: ChatEngine {
             s.setState(status == "failed" ? .error : status == "interrupted" ? .idle : .done)
             let failed = status == "failed" || status == "interrupted"
             let answer = failed ? (t["error"] as? [String: Any])?["message"] as? String : s.currentAnswer
-            s.reportDelegatedTurn(answer, failed: failed)
+            s.reportDelegatedTurn(answer, failed: failed, stopped: status == "interrupted")
             if let answer { s.updateSummary(preview: answer) }
             flushQueue(s)
         case "item/started":

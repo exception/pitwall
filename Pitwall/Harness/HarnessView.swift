@@ -108,26 +108,21 @@ extension AppModel {
             m.openChat(board: board, session: session)   // open in another tab
             return
         }
-        store.update(board) { b in
-            b.mode = .harness
-            b.harness?.selectedSessionID = session
-            if let i = b.harness?.sessions.firstIndex(where: { $0.id == session }), b.harness!.sessions[i].state == .done {
-                b.harness!.sessions[i].state = .idle
-            }
-        }
-        harnessFocusToken += 1
+        store.update(board) { $0.mode = .harness }
+        revealChat(session)
     }
 
     /// A chat needs the user; tell them unless they're looking at it.
     func chatNeedsYou(_ s: HarnessSession) {
         let isKey = controller?.canvas.window?.isKeyWindow ?? true
         let looking = NSApp.isActive && isKey && s.boardID == boardID && board.currentMode == .harness
-            && harness.selectedSessionID == s.id
+            && chatsOnScreen.contains(s.id)
+        // On a card of the chat that started it, which has to be on screen itself.
         let inline = s.boardID == boardID && board.currentMode == .harness && settingsSection == nil &&
-            harness.selectedSessionID.map { harness.descendants($0).contains(where: { $0.id == s.id }) } == true
+            chatsOnScreen.contains { harness.isBelow(s.id, $0) }
         if looking || (inline && isKey && NSApp.isActive) { return }
         // Open on screen (the app just isn't frontmost): the card is already there.
-        let onScreen = settingsSection == nil && s.boardID == boardID && board.currentMode == .harness && harness.selectedSessionID == s.id
+        let onScreen = settingsSection == nil && s.boardID == boardID && board.currentMode == .harness && chatsOnScreen.contains(s.id)
         let title = [s.agent?.name, s.record?.displayTitle].compactMap { $0 }.joined(separator: "  ")
         let body = s.openAsks.first.map { "Wants to use \($0.tool): \($0.summary)" } ?? "Needs your input"
         let prefs = Prefs.shared
@@ -201,17 +196,24 @@ extension AppModel {
         }
     }
 
+    /// Shows a chat on the left, with whatever was open beside it.
     func selectSession(_ id: String) {
-        openSubagent = nil
-        store.update(boardID) { b in
-            b.harness?.selectedSessionID = id
-            // Opening a finished chat is seeing it.
-            if let i = b.harness?.sessions.firstIndex(where: { $0.id == id }), b.harness!.sessions[i].state == .done {
+        focusedSide = .main
+        if sidePanes[id]?.full == true { sidePanes[id]?.full = false }
+        store.update(boardID) { b in b.harness?.selectedSessionID = id }
+        markSeen(id)
+        harnessFocusToken += 1
+    }
+
+    /// Opening a finished chat is seeing it.
+    func markSeen(_ id: String) {
+        if harness.session(id)?.state == .done {
+            store.update(boardID) { b in
+                guard let i = b.harness?.sessions.firstIndex(where: { $0.id == id }) else { return }
                 b.harness!.sessions[i].state = .idle
             }
         }
         toasts.removeAll { $0.chatSessionID == id }
-        harnessFocusToken += 1
     }
 
     /// Deletes a chat: stops its engine, forgets it, and removes its transcript.
@@ -259,25 +261,22 @@ extension AppModel {
 struct HarnessView: View {
     @ObservedObject var model: AppModel
 
-    @AppStorage("reviewFraction", store: UserDefaults.pitwall) private var fraction = 0.5
+    @AppStorage("reviewFraction", store: UserDefaults.pitwall) private var reviewFraction = 0.5
+    @AppStorage("subagentFraction", store: UserDefaults.pitwall) private var agentFraction = 0.5
     @GestureState private var drag: CGFloat = 0
 
-    private func reviewWidth(_ width: CGFloat, delta: CGFloat) -> CGFloat {
-        min(width - 335, max(310, width * fraction - delta))
-    }
-
-    private func handle(_ width: CGFloat) -> some View {
+    private func handle(_ width: CGFloat, _ rule: SplitRule, _ fraction: Binding<Double>, _ label: String) -> some View {
         Divider()
             .overlay {
                 Color.clear.frame(width: 9).contentShape(Rectangle())
                     .onHover { if $0 { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() } }
                     .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
                         .updating($drag) { event, offset, _ in offset = event.translation.width }
-                        .onEnded { event in fraction = reviewWidth(width, delta: event.translation.width) / width })
-                    .onTapGesture(count: 2) { fraction = 0.5 }
-                    .accessibilityLabel("Review width")
+                        .onEnded { event in fraction.wrappedValue = rule.fraction(width, from: fraction.wrappedValue, delta: event.translation.width) })
+                    .onTapGesture(count: 2) { fraction.wrappedValue = 0.5 }
+                    .accessibilityLabel(label)
                     .accessibilityAdjustableAction { direction in
-                        fraction = reviewWidth(width, delta: direction == .increment ? -30 : 30) / width
+                        fraction.wrappedValue = rule.fraction(width, from: fraction.wrappedValue, delta: direction == .increment ? -30 : 30)
                     }
             }.zIndex(1)
     }
@@ -286,38 +285,9 @@ struct HarnessView: View {
         GeometryReader { area in
             HStack(spacing: 0) {
                 if let s = model.selectedSession {
-                    if let sub = model.openSubagent, sub.chat == s.id {
-                        SubagentPane(model: model, session: s, id: sub.id).id(sub.id)
-                    } else {
-                        // Keep the composer mounted while changing panels. An AppKit split
-                        // can silently collapse a newly inserted pane in a small window.
-                        GeometryReader { proxy in
-                            let width = proxy.size.width
-                            let view = model.inspection.flatMap { $0.owner == s.id && model.panel == nil ? $0 : nil }
-                            let target = view.flatMap { HarnessSessions.shared.session($0.target, boardID: s.boardID) }
-                            let compact = width < 660
-                            let cover = compact && target != nil
-                            let panelWidth = compact ? width : reviewWidth(width, delta: drag)
-                            let chatWidth = max(0, width - (target == nil || compact ? 0 : panelWidth + 1))
-                            let height = proxy.size.height
-                            HStack(spacing: 0) {
-                                ChatPane(model: model, session: s, width: chatWidth, compactLoadout: area.size.width < 720).id(s.id)
-                                    .frame(width: chatWidth, height: height)
-                                    .frame(width: cover ? 0 : chatWidth).clipped()
-                                    .disabled(cover).accessibilityHidden(cover)
-                                if let target, let view {
-                                    if !compact { handle(width).frame(width: 1, height: height) }
-                                    ReviewPanel(model: model, session: target, owner: s, chat: view.chat)
-                                        .id(view).frame(width: panelWidth, height: height).clipped()
-                                }
-                            }
-                            .frame(width: width, height: height, alignment: .topLeading)
-                            .onChange(of: cover) { _, covered in
-                                if !covered { model.harnessFocusToken += 1 }
-                            }
-                        }
-                    }
-                    if area.size.width >= 720 && model.loadoutOpen && model.panel != .insights && model.inspection?.owner != s.id {
+                    let docked = area.size.width >= 720 && model.sidePane == nil
+                    GeometryReader { proxy in split(s, proxy.size, compactLoadout: !docked) }
+                    if docked && model.loadoutOpen && model.panel != .insights && model.inspection?.owner != s.id {
                         Divider().opacity(0.6)
                         LoadoutPanel(model: model, session: s).id(s.id)
                             .transition(.move(edge: .trailing).combined(with: .opacity))
@@ -331,6 +301,76 @@ struct HarnessView: View {
         .padding(.top, model.topShift)
         .background(Color(ns: Theme.canvas))
         .ignoresSafeArea()
+    }
+
+    /// The chat, and beside it an agent or Review. The chat stays mounted
+    /// whatever happens on the right: remounting it would scroll it to the end,
+    /// stop dictation and take the cursor. An AppKit split can silently
+    /// collapse a newly inserted pane in a small window.
+    private func split(_ s: HarnessSession, _ size: CGSize, compactLoadout: Bool) -> some View {
+        let width = size.width
+        let view = model.inspection.flatMap { $0.owner == s.id && model.panel == nil ? $0 : nil }
+        let review = view.flatMap { HarnessSessions.shared.session($0.target, boardID: s.boardID) }
+        let side = model.sidePane
+        let pairing = side != nil && review == nil
+        let rule = pairing ? SplitRule.agent : .review
+        let narrow = width < rule.breakpoint
+        let full = pairing && !narrow && side?.full == true
+        let coverMain = review != nil ? narrow : pairing && (full || narrow && model.activeSide == .side)
+        let coverSide = review != nil || narrow && model.activeSide == .main
+        let right = narrow ? width : rule.trailing(width, fraction: pairing ? agentFraction : reviewFraction, delta: drag)
+        let left = max(0, narrow || (review == nil && !pairing) ? width : width - right - 1)
+        let tabs = pairing && narrow
+        let height = max(0, size.height - (tabs ? 39 : 0))
+        let sideWidth = full || review != nil ? width : right
+        let main = ChatPlace(side: .main, paired: pairing, covered: coverMain, beside: pairing && !coverSide ? side?.target : nil, narrow: narrow)
+        return VStack(spacing: 0) {
+            if tabs {
+                PaneSwitcher(model: model, title: side.map { title($0.target) } ?? "")
+                Divider().opacity(0.6)
+            }
+            HStack(spacing: 0) {
+                ChatPane(model: model, session: s, width: left, compactLoadout: compactLoadout, place: main).id(s.id)
+                    .background(PaneSensor(model: model, side: .main))
+                    .frame(width: left, height: height)
+                    .frame(width: coverMain ? 0 : left).clipped()
+                    .accessibilityElement(children: .contain).accessibilityLabel("Main chat, \(s.record?.displayTitle ?? "")")
+                    .disabled(coverMain).accessibilityHidden(coverMain)
+                if let side {
+                    if pairing && !coverMain && !coverSide {
+                        handle(width, .agent, $agentFraction, "Agent pane width").frame(width: 1, height: height)
+                    }
+                    SideContent(model: model, target: side.target, boardID: s.boardID, width: sideWidth,
+                                place: ChatPlace(side: .side, paired: pairing, covered: coverSide, narrow: narrow))
+                        .id(side.target)
+                        .background(PaneSensor(model: model, side: .side))
+                        .frame(width: sideWidth, height: height)
+                        .frame(width: coverSide ? 0 : sideWidth).clipped()
+                        .accessibilityElement(children: .contain).accessibilityLabel("Agent, \(title(side.target))")
+                        .disabled(coverSide).accessibilityHidden(coverSide)
+                }
+                if let review, let view {
+                    if !narrow { handle(width, .review, $reviewFraction, "Review width").frame(width: 1, height: height) }
+                    ReviewPanel(model: model, session: review, owner: s, chat: view.chat)
+                        .id(view).frame(width: right, height: height).clipped()
+                }
+            }
+            .frame(width: width, height: height, alignment: .topLeading)
+        }
+        .onChange(of: coverMain) { _, covered in if !covered { model.harnessFocusToken += 1 } }
+        // The agent went away by itself (archived, deleted): the cursor returns to the chat.
+        .onChange(of: side == nil) { _, gone in if gone { model.focusedSide = .main; model.harnessFocusToken += 1 } }
+        .onChange(of: coverMain ? ChatSide.main : side != nil && coverSide ? .side : nil, initial: true) { _, c in model.coveredSide = c }
+        .onChange(of: narrow, initial: true) { _, n in model.splitNarrow = n }
+    }
+
+    private func title(_ c: Companion) -> String {
+        switch c {
+        case .chat(let id): return model.harness.session(id)?.displayTitle ?? "Agent"
+        case .tool(let ref):
+            guard let sub = HarnessSessions.shared.existing(ref.chat)?.subagent(ref.id)?.sub else { return "Agent" }
+            return sub.description.isEmpty ? (sub.shell ? "Background command" : "Subagent") : sub.description
+        }
     }
 }
 
@@ -666,8 +706,8 @@ struct HarnessSidebar: View {
                                    collapsed: Set<String>, lastChild: Bool? = nil) -> some View {
         let kids = started[r.id] ?? []
         let children = nested[r.id] ?? []
-        let subs = chats.existing(r.id)?.sidebarSubagents ?? []
-        row(r, agent: agent, selected: model.harness.selectedSessionID == r.id && model.openSubagent == nil, avatar: avatar,
+        let subs = subagents(of: r.id)
+        row(r, agent: agent, selected: model.harness.selectedSessionID == r.id, avatar: avatar,
             children: kids.count + children.count + subs.count, folded: collapsed.contains(r.id), lastChild: lastChild)
         if !collapsed.contains(r.id) {
             ForEach(Array(subs.enumerated()), id: \.element.id) { i, e in
@@ -682,6 +722,15 @@ struct HarnessSidebar: View {
                     .padding(.leading, lastChild == nil ? 0 : 12)
             }
         }
+    }
+
+    /// The open one stays listed after it finishes, until its pane closes.
+    private func subagents(of chat: String) -> [HarnessSession.SubagentEntry] {
+        guard let live = chats.existing(chat) else { return [] }
+        let list = live.sidebarSubagents
+        guard case .tool(let ref)? = model.sidePane?.target, ref.chat == chat, !list.contains(where: { $0.id == ref.id }),
+              let sub = live.subagent(ref.id)?.sub else { return list }
+        return list + [.init(id: ref.id, sub: sub)]
     }
 
     /// A subagent the chat's agent started (Claude's Agent tool), nested under
@@ -717,8 +766,7 @@ struct HarnessSidebar: View {
             }
             .padding(.leading, 18).padding(.trailing, 8).padding(.vertical, 3)
             .frame(minHeight: 26)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.primary.opacity(model.openSubagent == SubagentRef(chat: chat, id: e.id) ? 0.09 : 0)))
+            .background(RowHighlight(mark: model.mark(.tool(SubagentRef(chat: chat, id: e.id))), paired: true))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -738,8 +786,9 @@ struct HarnessSidebar: View {
         let forwarded = r.state == .waiting ? relay.forwarded[r.id] ?? [] : []
         let paired = model.harness.linkedChats(of: r.id)
         let hint = hints.hints[r.id]
+        let mark = model.mark(.chat(r.id))
         return HStack(spacing: 6) {
-            Button { model.selectSession(r.id) } label: {
+            Button { model.revealChat(r.id) } label: {
                 HStack(spacing: 8) {
                     if let lastChild {
                         TreeElbow(last: lastChild).stroke(Color.primary.opacity(0.18), lineWidth: 1).frame(width: 10)
@@ -755,7 +804,7 @@ struct HarnessSidebar: View {
                         stateMark(r.state).frame(width: 11)
                     }
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(r.displayTitle).font(.system(size: 13, weight: selected ? .semibold : .regular)).lineLimit(1)
+                        Text(r.displayTitle).font(.system(size: 13, weight: mark == .active ? .semibold : .regular)).lineLimit(1)
                         let subtitle = r.delegation != nil ? agent?.engine.label : (avatar ? agent?.name : r.preview)
                         if let sub = subtitle, !sub.isEmpty {
                             Text(sub).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
@@ -796,7 +845,7 @@ struct HarnessSidebar: View {
             }
             if !uses.isEmpty {
                 ConnectorStack(uses: uses) { item in
-                    model.selectSession(r.id)
+                    model.revealChat(r.id)
                     live?.revealTool = item
                 }
             }
@@ -842,7 +891,7 @@ struct HarnessSidebar: View {
             }
         }
         .padding(.leading, lastChild != nil ? 18 : avatar ? 8 : 14).padding(.trailing, 10).padding(.vertical, avatar ? 4 : 5)
-        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(selected ? Color.primary.opacity(0.08) : .clear))
+        .background(RowHighlight(mark: mark, paired: model.sidePane != nil && !model.reviewing))
         .contentShape(Rectangle())
         .onHover { hoverRow = $0 ? r.id : (hoverRow == r.id ? nil : hoverRow) }
         // Two fingers left: Archive (slide all the way to archive straight off), Delete.
@@ -856,7 +905,11 @@ struct HarnessSidebar: View {
         .contextMenu {
             if model.harness.selectedSessionID != nil {
                 Button("Review changes") { model.inspect(r.id) }
-                if r.id != model.harness.selectedSessionID { Button("Open beside chat") { model.inspect(r.id, chat: true) } }
+                if r.id != model.harness.selectedSessionID {
+                    if model.harness.parent(of: r.id) != nil {
+                        Button("Full width") { model.revealChat(r.id); model.setSideFull(true) }
+                    } else { Button("Open beside chat") { model.inspect(r.id, chat: true) } }
+                }
             }
             Button(fav ? "Remove from Favorites" : "Add to Favorites") { model.toggleFavorite(r.id) }
             if r.isSnoozed {
@@ -1218,6 +1271,8 @@ struct ChatPane: View {
     @StateObject private var voice = VoiceDraft()
     let composerWidth: CGFloat
     let compactLoadout: Bool
+    let place: ChatPlace
+    @State private var reading = ReadingPlace()
     @State private var showCompactLoadout = false
     private func dictate() {
         let before = draft
@@ -1230,8 +1285,9 @@ struct ChatPane: View {
     /// Why a Pitwall command didn't run ("No model …"), shown in place of the key hints.
     @State private var slashNote: String?
 
-    init(model: AppModel, session: HarnessSession, width: CGFloat, compactLoadout: Bool = false) {
+    init(model: AppModel, session: HarnessSession, width: CGFloat, compactLoadout: Bool = false, place: ChatPlace = ChatPlace()) {
         self.compactLoadout = compactLoadout
+        self.place = place
         self.model = model
         self.session = session
         composerWidth = width
@@ -1256,9 +1312,13 @@ struct ChatPane: View {
     }
 
     private func focusComposer() {
-        guard !focused, model.settingsSection == nil, model.board.currentMode == .harness else { return }
+        guard !focused, model.activeSide == place.side, !place.covered,
+              model.settingsSection == nil, model.board.currentMode == .harness else { return }
         focused = true
     }
+
+    private var active: Bool { !place.paired || model.activeSide == place.side }
+    private var inset: CGFloat { composerWidth < 450 ? 12 : 28 }
 
     var body: some View {
         let record = session.record
@@ -1301,6 +1361,8 @@ struct ChatPane: View {
                                         MessageMenu(item: item, session: session)
                                     }
                                     .arrive(item.id, in: session, eligible: item.arrives && (session.position(of: item.id) ?? 0) >= floor)
+                                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("transcript")) } action: { reading.measure(item.id, $0) }
+                                    .onDisappear { reading.measure(item.id, nil) }
                                     .id(item.id)
                             }
                             ForEach(session.shellRuns) { run in
@@ -1309,18 +1371,22 @@ struct ChatPane: View {
                             LiveReply(output: session.live).id("live")
                             Color.clear.frame(height: 8).id("bottom")
                         }
-                        .padding(.horizontal, 28).padding(.vertical, 20)
+                        .padding(.horizontal, inset).padding(.vertical, 20)
                         .frame(maxWidth: 820)
                         .frame(maxWidth: .infinity)
                     }
                 }
+                .coordinateSpace(.named("transcript"))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { reading.height = $0 }
+                .onChange(of: composerWidth) { _, _ in if !atBottom { reading.hold(proxy) } }
+                .background(ScrollWatch { reading.letGo() })
                 .overlay {
                     if !session.loaded { ChatLoadingView() }
                 }
                 .onChange(of: session.loaded) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
                 .modifier(StickToBottom(stuck: $atBottom) { proxy.scrollTo("bottom", anchor: .bottom) })
-                .onChange(of: atBottom, initial: true) { _, on in session.pinned = on }
+                .onChange(of: atBottom, initial: true) { _, on in session.pinned = on; if on { reading.letGo() } }
                 .modifier(LoadEarlier(session: session, reading: !atBottom, proxy: proxy))
                 .onChange(of: session.items.count) { _, _ in
                     guard session.loaded else { return }
@@ -1344,6 +1410,7 @@ struct ChatPane: View {
                         return
                     }
                     atBottom = false
+                    reading.letGo()
                     session.revealTool = nil
                     DispatchQueue.main.async { proxy.scrollTo(target, anchor: .center) }
                 }
@@ -1367,10 +1434,17 @@ struct ChatPane: View {
                 .animation(Motion.when(Motion.ease(0.18)), value: atBottom)
             }
             .transcriptLinks(session)
-            composer(record, agent)
+            .frame(minHeight: 60)
+            // What's waiting for you, and its buttons, get their height before the transcript.
+            composer(record, agent).layoutPriority(1)
         }
-        .onAppear(perform: focusComposer)
+        .environment(\.beside, place.beside)
+        .environment(\.answerKeys, model.takesAnswerKeys(place))
+        .onAppear { model.readers[place.side] = reading; focusComposer() }
         .onChange(of: model.harnessFocusToken) { _, _ in focusComposer() }
+        .onChange(of: focused) { _, on in
+            if on, place.paired, !place.covered, model.focusedSide != place.side { model.focusedSide = place.side }
+        }
         .onDisappear {
             voice.stop(cancel: true)
             saveDraft()
@@ -1441,8 +1515,9 @@ struct ChatPane: View {
             .popover(isPresented: $showCompactLoadout, arrowEdge: .bottom) {
                 LoadoutPanel(model: model, session: session).frame(height: 430)
             }
+            if place.side == .side { SideButtons(model: model, narrow: place.narrow) }
         }
-        .padding(.leading, 20).padding(.trailing, 16)
+        .padding(.leading, composerWidth < 450 ? 14 : 20).padding(.trailing, place.side == .side ? 10 : 16)
         .frame(height: 56)
     }
 
@@ -1460,7 +1535,7 @@ struct ChatPane: View {
         let shell = draft.hasPrefix("!") && files.isEmpty
         let pink = Color(ns: Theme.shell)
         return VStack(spacing: 4) {
-            if session.loaded { ChildRequests(model: model, parent: session.id) }
+            if session.loaded { ChildRequests(model: model, parent: session.id, beside: place.beside) }
             if busy {
                 ChatActivity(session: session, output: session.live, tint: AgentAvatar.color(a))
             }
@@ -1560,7 +1635,8 @@ struct ChatPane: View {
             .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color(ns: Theme.tile)))
             .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(pink.opacity(shell ? 0.07 : 0)).allowsHitTesting(false))
             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(shell ? pink.opacity(focused ? 0.7 : 0.45) : Color.primary.opacity(focused ? 0.16 : 0.08), lineWidth: shell ? 1.5 : 1))
+                .strokeBorder(shell ? pink.opacity(focused ? 0.7 : 0.45) : focused && place.paired ? Color(ns: Theme.blue).opacity(0.7)
+                              : Color.primary.opacity(focused ? 0.16 : 0.08), lineWidth: shell ? 1.5 : 1))
             .animation(Motion.when(Motion.ease(0.15)), value: shell)
             .shadow(color: .black.opacity(0.06), radius: 10, y: 3)
             .zIndex(1)
@@ -1623,7 +1699,7 @@ struct ChatPane: View {
         .animation(Motion.when(Motion.ease(0.15)), value: symbol)
         .background {
             // ⌘. stops it while a message is being written too.
-            if busy { Button("") { session.interrupt() }.keyboardShortcut(".", modifiers: .command).opacity(0).accessibilityHidden(true) }
+            if busy && active { Button("") { session.interrupt() }.keyboardShortcut(".", modifiers: .command).opacity(0).accessibilityHidden(true) }
         }
     }
 
@@ -1723,7 +1799,7 @@ struct ChatPane: View {
             guard showSlash, let c = selectedSlash else { return false }
             completeSlash(c)
         case .escape:
-            guard showSlash else { return false }
+            guard showSlash else { return model.escapeSide() }
             slashDismissed = true
         // The `/` menu when it's open, else earlier prompts while the composer is empty or shows one.
         case .up, .down:
@@ -2307,7 +2383,7 @@ struct ToolRow: View {
             if let childChat {
                 HStack {
                     Spacer()
-                    Button("Open chat") { AppModel.current?.openChat(board: session.boardID, session: childChat) }
+                    Button("Open chat") { AppModel.current?.revealChat(childChat) }
                         .buttonStyle(.action(.secondary))
                 }
             } else if let tile = wallTile, Store.shared.findTile(tile) != nil {
