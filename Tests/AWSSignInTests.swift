@@ -64,6 +64,16 @@ final class AWSSignInTests: XCTestCase {
         XCTAssertNil(AWSSignIn.link(in: "http://x.test/?user_code=ABCD-EFGH\n"), "https only")
     }
 
+    /// What aws-cli prints since AWS moved the page: no code in the link.
+    func testLinkWithoutTheCode() {
+        let page = "https://sa-east-1.signin.aws/platform/authorize?request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3AAAAA-b_c&identitystore_id=d-1"
+        let output = "Browser will not be automatically opened.\nPlease visit the following URL:\n\n\(page)&first=1\n\nThen enter the code:\n\nWXYZ-1234\n\nAlternatively, you may visit the following URL which will autofill the code upon loading:\n\(page)\n"
+        XCTAssertEqual(AWSSignIn.link(in: output)?.code, "WXYZ-1234")
+        XCTAssertEqual(AWSSignIn.link(in: output)?.url.absoluteString, page)
+        XCTAssertNil(AWSSignIn.link(in: String(output.dropLast())), "the link's line isn't complete yet")
+        XCTAssertNil(AWSSignIn.link(in: "Please visit:\n\(page)\n"), "no code, nothing to match")
+    }
+
     func testSuggested() {
         let t = AWSSignIn.targets(in: config)
         let names = { (s: String) in AWSSignIn.suggested(in: s, targets: t).map(\.name) }

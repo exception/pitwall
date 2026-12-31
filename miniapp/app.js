@@ -428,7 +428,7 @@
         : a.status === "waiting" ? "Asked by " + a.who : (a.profiles || []).join(", ");
       return `<div class="aws-item"><div class="opt"><div class="body"><div>${esc(a.name)}</div><div class="sub${a.status === "failed" ? " aws-err" : ""}">${esc(sub)}</div></div>
         ${open ? "" : a.status === "done" ? '<span class="check">✓</span>' : `<button class="btn small" data-awsgo="${esc(a.name)}">${a.status === "failed" ? "Try again" : "Sign in"}</button>`}</div>
-        ${a.status === "waiting" ? `<div class="aws-wait"><div class="aws-code">${esc(a.code)}</div><div class="aws-note">Approve only if the page shows this code.</div>
+        ${a.status === "waiting" ? `<div class="aws-wait"><div class="aws-code">${esc(a.code)}</div><div class="aws-note">Enter this code if the page asks for it, and approve only if it matches.</div>
           ${a.portal ? `<div class="aws-steps"><button class="btn${awsLogged.has(a.id) ? "" : " primary"}" data-awsopen="${esc(a.portal)}" data-awslogin="${esc(a.id)}">1. Log in to AWS</button><button class="btn${awsLogged.has(a.id) ? " primary" : ""}" data-awsopen="${esc(a.url)}">2. Approve code</button></div>
           <div class="aws-note">Log in first, or Google's login loses the code. Then come back here for step 2.</div>
           <div class="btns end"><button class="btn plain" data-awsstop="${esc(a.id)}">Cancel</button></div>`

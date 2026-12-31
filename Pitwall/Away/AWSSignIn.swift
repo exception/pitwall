@@ -58,6 +58,8 @@ final class AWSSignIn: ObservableObject {
     static let perHour = 5
     /// AWS codes last 10 minutes; this only catches a CLI that hangs.
     static let timeout: TimeInterval = 11 * 60
+    /// A code takes a second or two.
+    static var codeTimeout: TimeInterval { isTestInstance ? 6 : 30 }
 
     func find(_ id: String) -> Attempt? { attempts.values.first { $0.id == id } }
 
@@ -147,14 +149,23 @@ final class AWSSignIn: ObservableObject {
 
     // MARK: The CLI's output
 
-    /// The link with the code filled in, once its whole line has arrived.
+    /// The code, and the link that comes with it, once their whole lines have
+    /// arrived. The CLI prints a link, the code on a line of its own, then a
+    /// link that fills it in. That one used to carry the code
+    /// ("…?user_code=ABCD-EFGH"); since December 2026 it's an opaque request.
     static func link(in output: String) -> (url: URL, code: String)? {
         guard let end = output.lastIndex(where: \.isNewline) else { return nil }
-        for word in output[..<end].split(whereSeparator: \.isWhitespace) where word.hasPrefix("https://") {
+        var code: String?
+        for raw in output[..<end].split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.range(of: "^[A-Z0-9]{4}-[A-Z0-9]{4}$", options: .regularExpression) != nil { code = line; continue }
+            guard line.hasPrefix("https://"), !line.contains(where: \.isWhitespace), let u = URL(string: line) else { continue }
             // awsapps.com puts the query after a "#", so URLComponents doesn't see it.
-            guard let r = word.range(of: "user_code="), let u = URL(string: String(word)) else { continue }
-            let code = word[r.upperBound...].prefix { $0.isLetter || $0.isNumber || $0 == "-" }
-            if !code.isEmpty { return (u, String(code)) }
+            if let r = line.range(of: "user_code=") {
+                let own = line[r.upperBound...].prefix { $0.isLetter || $0.isNumber || $0 == "-" }
+                if !own.isEmpty { return (u, String(own)) }
+            }
+            if let code { return (u, code) }
         }
         return nil
     }
@@ -236,6 +247,11 @@ final class AWSSignIn: ObservableObject {
             let ok = p.terminationStatus == 0
             let error = ok ? nil : Self.failure(in: output)
             DispatchQueue.main.async { self?.finish(id, error: error) }
+        }
+        // Whatever keeps the code from arriving, it mustn't wait for it silently.
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.codeTimeout) { [weak self] in
+            guard self?.find(id)?.status == .starting else { return }
+            self?.cancel(id, why: "AWS didn't give Pitwall a code. Try again, or run this in a terminal: aws sso login \(target.argument)")
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.timeout) { [weak self] in
             self?.cancel(id, why: "The code expired before it was approved")
@@ -328,7 +344,7 @@ final class AWSSignIn: ObservableObject {
         case .starting: return head
         case .waiting:
             let steps = a.target.portal == nil ? "" : "\n\n1. Log in to AWS (with Google, if that's how you do it).\n2. Come back and approve the code."
-            return head + steps + "\n\nApprove it only if the page shows this code:\n" + AwayFormat.code(a.code ?? "")
+            return head + steps + "\n\nEnter this code if the page asks for it, and approve only if it matches:\n" + AwayFormat.code(a.code ?? "")
                 + "\n" + AwayFormat.italic("Expires in 10 minutes. If Google refuses to sign in, open the link in Safari or Chrome.")
         case .done: return head + "\n\n" + AwayFormat.bold("✓ Signed in on your Mac")
         case .failed: return head + "\n\n" + AwayFormat.literal("✕ \(a.error ?? "Failed")")

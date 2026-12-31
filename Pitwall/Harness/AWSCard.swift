@@ -50,6 +50,7 @@ struct AWSCard: View {
                 Text(title(a)).font(.system(size: 12, weight: .semibold))
                 if a?.status == .starting { ProgressView().controlSize(.mini) }
                 Spacer(minLength: 0)
+                if let a, a.status == .starting { Button("Cancel") { aws.cancel(a.id) }.buttonStyle(.action(.secondary)) }
             }
             if let a, a.status == .waiting { waiting(a) }
             if let e = problem ?? (a?.status == .failed ? a?.error : nil) {
@@ -83,7 +84,7 @@ struct AWSCard: View {
     private func waiting(_ a: AWSSignIn.Attempt) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(a.code ?? "").font(.system(size: 22, weight: .semibold, design: .monospaced)).textSelection(.enabled)
-            Text("Approve only if the page shows this code." + (a.target.portal == nil ? "" : " If your login (Google, for example) loses the code, log in to AWS first, then open the page again."))
+            Text("Enter this code if the page asks for it, and approve only if it matches." + (a.target.portal == nil ? "" : " If your login (Google, for example) loses the code, log in to AWS first, then open the page again."))
                 .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 6) {
                 Spacer(minLength: 0)

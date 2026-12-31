@@ -1291,7 +1291,8 @@ scenario_aws() {
   # Prints what aws-cli 2.34 prints, then waits for "approve" or "expire".
   print -r -- "#!/bin/zsh
 print -r -- \"\$*\" >> $FAKE/args
-print 'Browser will not be automatically opened.\nPlease visit the following URL:\n\nhttps://x.awsapps.test/start/#/device\n\nThen enter the code:\n\nABCD-EFGH\n\nAlternatively, you may visit the following URL which will autofill the code upon loading:\nhttps://x.awsapps.test/start/#/device?user_code=ABCD-EFGH'
+[[ -e $FAKE/mute ]] && { print 'Something Pitwall has never seen'; sleep 60; exit 0; }
+print 'Browser will not be automatically opened.\nPlease visit the following URL:\n\nhttps://x.awsapps.test/start/#/device\n\nThen enter the code:\n\nABCD-EFGH\n\nAlternatively, you may visit the following URL which will autofill the code upon loading:\nhttps://x.signin.test/platform/authorize?request_uri=urn%3Aietf%3AAAAA-b_c&identitystore_id=d-1'
 while true; do
   [[ -e $FAKE/approve ]] && { rm $FAKE/approve; print 'Successfully logged into Start URL'; exit 0; }
   [[ -e $FAKE/expire ]] && { rm $FAKE/expire; print -u2 'The pending authorization to retrieve an SSO token has expired.'; exit 255; }
@@ -1324,7 +1325,7 @@ exec python3 $PWD/scripts/fake-engine.py \"$PWD/Tests/Fixtures/harness/claude/04
   sleep 3
   check "aws ran with a device code for that session" 'grep -qx -- "sso login --sso-session=work --use-device-code --no-browser" $FAKE/args'
   check "the CLI shows the link and code" 'grep -q "Code: ABCD-EFGH" $FAKE/out'
-  check "Telegram got the code and a link button" 'tghas sendMessage "Sign in to AWS · work" "ABCD-EFGH" "\"url\": \"https://x.awsapps.test/start/#/device?user_code=ABCD-EFGH\""'
+  check "Telegram got the code and a link button" 'tghas sendMessage "Sign in to AWS · work" "ABCD-EFGH" "\"url\": \"https://x.signin.test/platform/authorize?request_uri=urn%3Aietf%3AAAAA-b_c&identitystore_id=d-1\""'
   check "both say to log in to the AWS portal first" 'grep -q "First log in to AWS in that browser: https://x.awsapps.test/start" $FAKE/out && tghas sendMessage "1. Log in" "2. Approve code" "\"url\": \"https://x.awsapps.test/start\""'
   touch $FAKE/approve
   check "approved: the CLI exits 0" 'wait $CLI'
@@ -1361,10 +1362,15 @@ exec python3 $PWD/scripts/fake-engine.py \"$FAKE/suggest.jsonl\" \"\$@\"" > $FAK
   $H ui snapshot $PWD/$OUT/aws-card.png >/dev/null
   check "the reply's command becomes a sign-in card" '[[ $($H ui awscard) == *work* ]]'
   sleep 2; $H ui snapshot $PWD/$OUT/aws-card-code.png >/dev/null
-  check "pressing it opens the page in the Mac's browser" 'grep -q "user_code=ABCD-EFGH" $PITWALL_HOME/run/aws-opened'
+  check "pressing it opens the page in the Mac's browser" 'grep -q "x.signin.test/platform/authorize?request_uri=" $PITWALL_HOME/run/aws-opened'
   touch $FAKE/approve; sleep 2.5
   check "then the agent is told to carry on" 'grep -q "The user signed in to AWS (work)" $PITWALL_HOME/chats/$CH.log'
   check "and the card is gone" '! $H ui awscard 2>/dev/null'
+
+  # 2c. Output it can't read: an error with a way on, not a spinner for ever.
+  touch $FAKE/mute; $H sso work > $FAKE/out2 2>&1 & CLI=$!
+  sleep 8; rm $FAKE/mute
+  check "no code: it says so and gives up" '! wait $CLI && grep -q "give Pitwall a code" $FAKE/out2'
 
   # 3. From Telegram: only the owner's buttons work; an expired code can be tried again.
   local BEFORE=$(wc -l < $FAKE/args)
