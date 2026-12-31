@@ -163,6 +163,7 @@ struct SubagentPane: View {
             .onChange(of: model.harnessFocusToken) { _, _ in takeFocus() }
             .onChange(of: focused) { _, on in if on && !place.covered { model.focusedSide = .side } }
             .modifier(ComposerAttachments(model: model, chat: session.id, focused: $focused, attach: attach))
+            .modifier(AnnotatesImages(chat: session.id, attach: attach))
             .onDisappear { voice.stop(cancel: true) }
             .onChange(of: sub.status) { old, now in
                 if old == .running, now != .running, !sub.shell, !draft.isEmpty { redirected = true }

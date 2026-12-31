@@ -36,7 +36,12 @@ SW
 
 # Track our own PID: other checkouts may be running test instances too.
 start_app() { $APP/Contents/MacOS/Pitwall >$OUT/app.log 2>&1 & PID=$!; disown; sleep 4; }
-stop_app() { [[ -n ${PID:-} ]] && kill $PID 2>/dev/null; PID=; sleep 1.2; }
+# An app with a sheet open won't quit when asked; left running, it would share the next test's home.
+stop_app() {
+  [[ -n ${PID:-} ]] && kill $PID 2>/dev/null; sleep 1.2
+  if [[ -n ${PID:-} ]] && kill -0 $PID 2>/dev/null; then sleep 3; kill -9 $PID 2>/dev/null; fi
+  PID=
+}
 shot() { screencapture -x -o -l $(build/widpid $PID) $OUT/$1.png; }
 reset() {
   [[ -S $PITWALL_HOME/run/daemon.sock ]] && echo '{"op":"shutdown"}' | nc -U $PITWALL_HOME/run/daemon.sock >/dev/null 2>&1
@@ -437,6 +442,55 @@ CHAT
     done
     $H ui settings close >/dev/null
   fi
+  stop_app
+}
+
+scenario_annotate() {
+  echo "annotate: a click on a picture the agent read opens it for comments, which go back to it"
+  reset
+  local FAKE=$PWD/$OUT/annotate-bin SHOT=$PWD/$OUT/annotate-src/a-1440-fold.png
+  rm -rf $FAKE ${SHOT:h}; mkdir -p $FAKE ${SHOT:h}; cp docs/images/inbox.png $SHOT
+  cat > $FAKE/claude <<FAKECLAUDE
+#!/usr/bin/python3
+import json, sys
+def out(d): print(json.dumps(d), flush=True)
+n = 0
+for line in sys.stdin:
+    if json.loads(line).get("type") != "user": continue
+    n += 1
+    if n == 1:
+        out({"type":"assistant","uuid":"r","message":{"content":[{"type":"tool_use","id":"read1","name":"Read","input":{"file_path":"$SHOT"}}]}})
+        out({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"read1","content":"Read image"}]}})
+    out({"type":"assistant","uuid":"a%d" % n,"message":{"content":[{"type":"text","text":"Here is the page." if n == 1 else "Moving it."}]}})
+    out({"type":"result","subtype":"success","result":"ok"})
+FAKECLAUDE
+  chmod +x $FAKE/claude
+  export PITWALL_CLAUDE_BIN=$FAKE/claude PITWALL_CODEX_BIN=/usr/bin/false
+  start_app
+  $H ui mode harness >/dev/null; $H ui window 1200x800 >/dev/null
+  local ID=$($H ui chat "--agent claude Show me the page" | tr -d '"'); wait_chat done 20; sleep 1.5
+  $H ui snapshot $PWD/$OUT/annotate-row.png >/dev/null
+  local Y=$($H ui pane "where read1" | tr -d '"')
+  $H ui click window 520 $(( Y + 96 )) >/dev/null; sleep 1.5
+  check "clicking the row opens the picture for comments ($Y)" '[[ $($H ui sheet) == *x* ]]'
+  $H ui sheet "click 420 330" >/dev/null; sleep 1
+  check "a click on it starts a comment, ready to type ($($H ui sheet))" '[[ $($H ui sheet) == *cursor=true* ]]'
+  $H ui sheet "type Move this up" >/dev/null; sleep 0.3
+  $H ui sheet "snapshot $PWD/$OUT/annotate-sheet.png" >/dev/null
+  $H ui sheet enter >/dev/null; sleep 0.6; $H ui sheet enter >/dev/null; sleep 2
+  $H ui snapshot $PWD/$OUT/annotate-box.png >/dev/null
+  check "return saves the comment, and again puts it in the message box" '[[ $($H ui sheet) == *none* ]] && ls $PITWALL_HOME/attachments/$ID/*-Annotated.png >/dev/null 2>&1'
+  check "with the cursor there" '[[ $($H ui pane | tr -d "\"") == *"cursor=0"* ]]'
+  $H ui pane "key enter" >/dev/null; sleep 2; $H ui snapshot $PWD/$OUT/annotate-sent.png >/dev/null
+  python3 - $PITWALL_HOME/chats/$ID.log $SHOT <<'SENT'; check "the agent gets the picture, the comment and which file it is" '[[ $? == 0 ]]'
+import json, sys
+sent = [l for l in open(sys.argv[1]) if l.startswith("i\t") and "Move this up" in l]
+c = json.loads(sent[-1][2:])["message"]["content"]
+text = " ".join(b.get("text", "") for b in c)
+assert any(b["type"] == "image" for b in c) and "a marked copy of " + sys.argv[2] in text and "#1" in text, text
+SENT
+  check "the original is untouched" 'cmp -s docs/images/inbox.png $SHOT'
+  unset PITWALL_CLAUDE_BIN PITWALL_CODEX_BIN
   stop_app
 }
 
@@ -1668,7 +1722,7 @@ scenario_remote() {
   stop_app
 }
 
-if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal workspace composer drafts mentions subagents split harness longchat archive away miniapp phone aws tabs mesh remote); fi
+if (( $# )); then scenarios=("$@"); else scenarios=(restore zoom status background fullscreen approvals handoff watch boardtools frames bgoutput portal workspace composer annotate drafts mentions subagents split harness longchat archive away miniapp phone aws tabs mesh remote); fi
 for s in $scenarios; do scenario_$s; done
 reset
 echo; [[ $FAILED == 0 ]] && echo "All UI scenarios passed. Screenshots: $OUT/" || { echo "Some UI scenarios FAILED. See $OUT/"; exit 1; }

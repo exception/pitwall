@@ -118,6 +118,29 @@ final class ConversationTests: XCTestCase {
         XCTAssertEqual(Attachments.split(Attachments.compose("", [copy])).files, [copy.path])
     }
 
+    func testFeedbackNamesTheAgentsOwnFile() throws {
+        let id = FirstDraft().id
+        defer { Attachments.remove(chat: id) }
+        let c = try XCTUnwrap(CGContext(data: nil, width: 80, height: 40, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let picture = try XCTUnwrap(c.makeImage())
+        let own = FileManager.default.temporaryDirectory.appendingPathComponent("fold-\(id).png")
+        defer { try? FileManager.default.removeItem(at: own) }
+        try XCTUnwrap(NSBitmapImageRep(cgImage: picture).representation(using: .png, properties: [:])).write(to: own)
+        // Only drawn on: the agent still hears which file it is.
+        let mark = ImageMarkup.Mark(tool: .arrow, ink: .red, width: 4, points: [.zero, CGPoint(x: 1, y: 1)])
+        let copy = try XCTUnwrap(ImageFeedback.save(picture, source: own, from: own.path, document: .init(marks: [mark]), chat: id))
+        let sent = Attachments.compose("", [copy])
+        XCTAssertTrue(sent.contains("a marked copy of " + own.path))
+        XCTAssertEqual(ImageFeedback.read(copy)?.from, own.path)
+        let shown = Attachments.presentation(Attachments.split(sent))
+        XCTAssertEqual(shown.text, "")
+        XCTAssertEqual(shown.notes.count, 1)
+        // The chat's own attachments need no introduction.
+        let plain = try XCTUnwrap(ImageFeedback.save(picture, source: own, document: .init(marks: [mark]), chat: id))
+        XCTAssertFalse(Attachments.compose("", [plain]).contains("Feedback on"))
+    }
+
     func testImageCommentHistoryAndRegions() {
         let size = CGSize(width: 200, height: 100)
         var history = ImageMarkup()

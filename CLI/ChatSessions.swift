@@ -187,10 +187,15 @@ final class ChatSessions {
         // Lines from the client go to the engine.
         var buf = pending
         var chunk = [UInt8](repeating: 0, count: 65536)
+        // How much of `buf` is known to have no newline. A message with a picture
+        // is megabytes long and comes in small reads; searching it all again for
+        // each one took seconds.
+        var scanned = 0
         while true {
-            while let nl = buf.firstIndex(of: 0x0A) {
+            while let nl = buf[(buf.startIndex + scanned)...].firstIndex(of: 0x0A) {
                 let line = buf.subdata(in: buf.startIndex..<nl)
                 buf = Data(buf[buf.index(after: nl)...])
+                scanned = 0
                 guard !line.isEmpty else { continue }
                 q.sync {
                     guard let chat = chats[id], chat.alive else { return }
@@ -200,6 +205,7 @@ final class ChatSessions {
                     chat.emit("i", line)
                 }
             }
+            scanned = buf.count
             let n = read(fd, &chunk, chunk.count)
             if n < 0 && errno == EINTR { continue }
             if n <= 0 { break }

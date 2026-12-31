@@ -54,6 +54,8 @@ struct ImageComment: Codable, Equatable, Identifiable {
 /// from the original so moving a pin never leaves the old number in the image.
 struct ImageFeedback: Codable {
     let source: String
+    /// Where the agent has the picture, when it wasn't one of the chat's attachments.
+    var from: String?
     let size: CGSize
     let document: ImageMarkup.Document
 
@@ -83,19 +85,19 @@ struct ImageFeedback: Codable {
     }
 
     func prompt(attachment: Int, filename: String) -> String? {
-        guard !document.comments.isEmpty else { return nil }
-        let title = "Feedback on attachment \(attachment) (\(filename), \(Int(size.width))×\(Int(size.height)) px, origin at top left)"
+        guard !document.comments.isEmpty || from != nil && !document.marks.isEmpty else { return nil }
+        let title = "Feedback on attachment \(attachment) (\(filename), \(Int(size.width))×\(Int(size.height)) px, origin at top left)" + (from.map { ", a marked copy of \($0)" } ?? "")
         return ([title] + document.comments.enumerated().map { i, comment in
             "#\(i + 1)  \(comment.location(in: size))  \(comment.text)"
         }).joined(separator: "\n")
     }
 
-    static func save(_ image: CGImage, source: URL, document: ImageMarkup.Document, chat: String) -> URL? {
+    static func save(_ image: CGImage, source: URL, from: String? = nil, document: ImageMarkup.Document, chat: String) -> URL? {
         let directory = Attachments.folder(chat: chat).standardizedFileURL.resolvingSymlinksInPath()
         let file = source.standardizedFileURL.resolvingSymlinksInPath()
         let base = file.deletingLastPathComponent().path == directory.path ? file : Attachments.importFile(file, chat: chat)
         guard let base, let result = ImageMarkup.save(image, chat: chat) else { return nil }
-        let feedback = Self(source: base.lastPathComponent, size: CGSize(width: image.width, height: image.height),
+        let feedback = Self(source: base.lastPathComponent, from: from, size: CGSize(width: image.width, height: image.height),
                             document: document)
         do {
             try JSONEncoder().encode(feedback).write(to: result.appendingPathExtension("feedback.json"), options: .atomic)

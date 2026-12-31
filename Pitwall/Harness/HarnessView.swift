@@ -1451,6 +1451,7 @@ struct ChatPane: View {
             session.pendingFiles = files
         }
         .modifier(ComposerAttachments(model: model, chat: session.id, focused: $focused, attach: attach))
+        .modifier(AnnotatesImages(chat: session.id, attach: attach))
         // Saved a moment after typing stops too, so quitting doesn't lose it.
         .task(id: draft) {
             try? await Task.sleep(for: .milliseconds(800))
@@ -2218,6 +2219,7 @@ private struct UserMessageBody: View {
                     if files.count > 1 {
                         Text("Attachment \(group.id)").font(.caption).foregroundStyle(.secondary)
                     }
+                    if group.comments.isEmpty { Text("Marked on the image").foregroundStyle(.secondary) }
                     ForEach(Array(group.comments.enumerated()), id: \.element.id) { index, note in
                         HStack(alignment: .top, spacing: 6) {
                             CommentNumber(number: index + 1, diameter: 18)

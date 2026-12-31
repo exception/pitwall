@@ -184,6 +184,7 @@ extension View {
 private struct TranscriptFileLinks: ViewModifier {
     @State private var preview: URL?
     @State private var missing: URL?
+    @Environment(\.imageAnnotator) private var annotator
 
     func body(content: Content) -> some View {
         content
@@ -196,7 +197,7 @@ private struct TranscriptFileLinks: ViewModifier {
                     return .handled
                 }
                 if Attachments.isImage(file.path) {
-                    preview = file
+                    if let annotator { annotator.url = file } else { preview = file }
                     return .handled
                 }
                 // A relative Markdown link must never silently execute a script.
@@ -382,6 +383,8 @@ struct ReadImagePreview: View {
     @State private var thumbnail: CGImage?
     @State private var unavailable = false
     @State private var preview: URL?
+    @State private var hovering = false
+    @Environment(\.imageAnnotator) private var annotator
 
     static func load(_ url: URL) async -> CGImage? {
         await Task.detached(priority: .utility) { () -> CGImage? in
@@ -397,35 +400,56 @@ struct ReadImagePreview: View {
         }.value
     }
 
+    /// Clicking opens it for comments where there's a message box to send them
+    /// from, else in Quick Look (the button at the end always does that).
     var body: some View {
-        Button {
-            preview = url
-        } label: {
-            HStack(spacing: 8) {
-                Text("Read").font(.system(size: 12, weight: .semibold))
-                Text(url.lastPathComponent).font(.system(size: 12, design: .monospaced))
-                    .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                Spacer(minLength: 0)
-                if unavailable {
-                    Text("Image unavailable").font(.caption).foregroundStyle(.secondary)
-                } else {
-                    if let thumbnail {
-                        Image(decorative: thumbnail, scale: 2).resizable().scaledToFit()
-                            .frame(maxWidth: 108, maxHeight: 64)
-                            .clipShape(RoundedRectangle(cornerRadius: 5))
+        HStack(spacing: 8) {
+            Button {
+                if let annotator { annotator.url = url } else { preview = url }
+            } label: {
+                HStack(spacing: 8) {
+                    Text("Read").font(.system(size: 12, weight: .semibold))
+                    Text(url.lastPathComponent).font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 0)
+                    if unavailable {
+                        Text("Image unavailable").font(.caption).foregroundStyle(.secondary)
                     } else {
-                        Color.clear.frame(width: 108, height: 64)
+                        if annotator != nil, thumbnail != nil {
+                            Label("Comment", systemImage: "bubble.left").font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(hovering ? Color(ns: Theme.blue) : .secondary)
+                        }
+                        if let thumbnail {
+                            Image(decorative: thumbnail, scale: 2).resizable().scaledToFit()
+                                .frame(maxWidth: 108, maxHeight: 64)
+                                .clipShape(RoundedRectangle(cornerRadius: 5))
+                        } else {
+                            Color.clear.frame(width: 108, height: 64)
+                        }
                     }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering = $0 }
+            .accessibilityLabel((annotator == nil ? "Preview " : "Comment on ") + url.lastPathComponent)
+            .help(unavailable ? url.path : (annotator == nil ? "Quick Look  " : "Comment or draw on a copy of ") + url.path)
+            if !unavailable {
+                Button { preview = url } label: {
                     Image(systemName: "arrow.up.left.and.arrow.down.right")
                         .font(.system(size: 10)).foregroundStyle(.secondary)
+                        .frame(width: 22, height: 28).contentShape(Rectangle())
                 }
+                .buttonStyle(.plain).help("Quick Look").accessibilityLabel("Quick Look " + url.lastPathComponent)
             }
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
         .disabled(thumbnail == nil)
-        .accessibilityLabel("Preview " + url.lastPathComponent)
-        .help(unavailable ? url.path : "Quick Look  " + url.path)
+        .contextMenu {
+            if let annotator { Button("Comment or draw on a copy…") { annotator.url = url } }
+            Button("Quick Look") { preview = url }
+            Button("Open original") { NSWorkspace.shared.open(url) }
+            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+        }
         .quickLookPreview($preview)
         .task(id: url) {
             let image = await Self.load(url)

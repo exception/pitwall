@@ -204,6 +204,28 @@ extension View {
     }
 }
 
+/// Lets a picture anywhere in a chat open for comments, which go to that chat's
+/// message box. One object per pane, so passing it down redraws nothing.
+final class ImageAnnotator: ObservableObject {
+    @Published var url: URL?
+}
+
+extension EnvironmentValues {
+    /// Nil where there's no message box to send comments from.
+    @Entry var imageAnnotator: ImageAnnotator?
+}
+
+struct AnnotatesImages: ViewModifier {
+    let chat: String
+    let attach: ([URL]) -> Void
+    @StateObject private var annotator = ImageAnnotator()
+
+    func body(content: Content) -> some View {
+        content.environment(\.imageAnnotator, annotator)
+            .annotateImage($annotator.url, chat: chat) { _, copy in attach([copy]) }
+    }
+}
+
 private struct ImageFrame: PreferenceKey {
     static var defaultValue: Anchor<CGRect>? { nil }
     static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
@@ -218,6 +240,7 @@ struct MarkupSheet: View {
     @State private var commenting: Bool
     @State private var initial = ImageMarkup.Document()
     @State private var source: URL?
+    @State private var from: String?
     @State private var editing: ImageComment?
     @State private var selection: ImageComment?
     @State private var hovered: UUID?
@@ -433,16 +456,21 @@ struct MarkupSheet: View {
     }
 
     private func load() async {
-        let (file, image, document) = await Task.detached(priority: .userInitiated) { [url] in
+        let (file, image, document, path) = await Task.detached(priority: .userInitiated) { [url] in
             let feedback = ImageFeedback.read(url)
-            guard let feedback else { return (Optional(url), ImageMarkup.load(url), ImageMarkup.Document()) }
+            guard let feedback else {
+                // A file of the agent's, by its own path: that's what it would change.
+                let from = Attachments.isOurs(url.path) == nil ? url.path : nil
+                return (Optional(url), ImageMarkup.load(url), ImageMarkup.Document(), from)
+            }
             let file = feedback.original(for: url)
-            return (file, file.flatMap(ImageMarkup.load), feedback.document)
+            return (file, file.flatMap(ImageMarkup.load), feedback.document, feedback.from)
         }.value
         guard !Task.isCancelled else { return }
         initial = document
         history = ImageMarkup(document)
         source = file
+        from = path
         original = image
         if image == nil { error = "The original image couldn’t be opened." }
     }
@@ -456,8 +484,8 @@ struct MarkupSheet: View {
                 error = "Couldn’t render this image."
                 return
             }
-            let result = await Task.detached(priority: .userInitiated) { [chat, document = history.document] in
-                ImageFeedback.save(image, source: source, document: document, chat: chat)
+            let result = await Task.detached(priority: .userInitiated) { [chat, from, document = history.document] in
+                ImageFeedback.save(image, source: source, from: from, document: document, chat: chat)
             }.value
             saving = false
             if let result { finish(result) }

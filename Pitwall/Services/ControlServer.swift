@@ -934,6 +934,48 @@ final class ControlServer {
                 w.orderOut(nil)
                 guard let png = rep.representation(using: .png, properties: [:]), (try? png.write(to: URL(fileURLWithPath: parts[1]))) != nil else { return fail("couldn't write") }
                 return ok(.string(parts[1]))
+            case "sheet":
+                // Tests: the sheet over the window. "click <x> <y>" (from its top-left),
+                // "type <text>", "enter", "snapshot <path>"; prints its size, or "none".
+                guard let w = ctl.canvas.window?.attachedSheet, let v = w.contentView else { return ok(.string("none")) }
+                let p = text.split(separator: " ", maxSplits: 1).map(String.init), rest = p.count > 1 ? p[1] : ""
+                switch p.first ?? "" {
+                case "click":
+                    let at = rest.split(separator: " ").compactMap { Double($0) }
+                    guard at.count == 2 else { return fail("ui sheet click <x> <y>") }
+                    // An app that isn't active spends a click on becoming so, and tests never
+                    // take the focus: the sheet says it's key while it gets this one.
+                    let real: AnyClass = object_getClass(w)!, name = "PitwallTestKey_\(NSStringFromClass(real))"
+                    var keyed: AnyClass? = NSClassFromString(name)
+                    if keyed == nil, let made = objc_allocateClassPair(real, name, 0) {
+                        let yes: @convention(block) (AnyObject) -> Bool = { _ in true }
+                        class_addMethod(made, #selector(getter: NSWindow.isKeyWindow), imp_implementationWithBlock(yes), "B@:")
+                        objc_registerClassPair(made)
+                        keyed = made
+                    }
+                    if let keyed { object_setClass(w, keyed) }
+                    defer { object_setClass(w, real) }
+                    // The release waits in the queue: a view that tracks the press looks for it there.
+                    for type in [NSEvent.EventType.leftMouseUp, .leftMouseDown] {
+                        guard let e = NSEvent.mouseEvent(with: type, location: CGPoint(x: at[0], y: v.bounds.height - at[1]), modifierFlags: [],
+                                                         timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber,
+                                                         context: nil, eventNumber: 1, clickCount: 1, pressure: 1) else { continue }
+                        if type == .leftMouseUp { NSApp.postEvent(e, atStart: false) } else { w.sendEvent(e) }
+                    }
+                case "type":
+                    guard let tv = w.firstResponder as? NSTextView else { return fail("no box has the cursor") }
+                    tv.insertText(rest, replacementRange: tv.selectedRange())
+                case "enter":
+                    if let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                windowNumber: w.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+                                                isARepeat: false, keyCode: 36), !w.performKeyEquivalent(with: e) { w.sendEvent(e) }
+                case "snapshot":
+                    guard let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return fail("ui sheet snapshot <path>") }
+                    v.cacheDisplay(in: v.bounds, to: rep)
+                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: rest))
+                default: break
+                }
+                return ok(.string("\(Int(v.bounds.width))x\(Int(v.bounds.height)) key=\(w.isKeyWindow) cursor=\(w.firstResponder is NSTextView)"))
             case "snapshot":
                 // Renders the window in-process (no screen-recording permission
                 // needed). Metal-backed terminals may come out blank.

@@ -6,6 +6,7 @@ import SwiftUI
 struct PhoneCard: View {
     let id: String
     @ObservedObject private var sends = PhoneSends.shared
+    @Environment(\.imageAnnotator) private var annotator
 
     /// The send a tool call made (its result names it), once there is one.
     static func sendID(_ call: ToolCall) -> String? {
@@ -57,11 +58,12 @@ struct PhoneCard: View {
                     HStack(spacing: 6) {
                         ForEach(images, id: \.self) { i in
                             if let u = sends.fileURL(p.id, i), let img = NSImage(contentsOf: u) {
-                                Button { NSWorkspace.shared.open(u) } label: {
+                                Button { if let annotator { annotator.url = u } else { NSWorkspace.shared.open(u) } } label: {
                                     Image(nsImage: img).resizable().scaledToFit().frame(maxHeight: 140)
                                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                 }
-                                .buttonStyle(.plain).help(p.files[i].name)
+                                .buttonStyle(.plain).help(annotator == nil ? p.files[i].name : "Comment on " + p.files[i].name)
+                                .contextMenu { Button("Open original") { NSWorkspace.shared.open(u) } }
                             }
                         }
                     }
